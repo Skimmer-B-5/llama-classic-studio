@@ -106,7 +106,7 @@ pub struct StudioApp {
     presets: Arc<[PresetConfig]>,
     chats: Vec<ChatSession>,
     local_models: Arc<[LocalModelInfo]>,
-    quick_rewrite_presets_arc: Arc<[QuickRewritePreset]>,
+    quick_rewrite_presets_arc: Arc<[CustomRewritePreset]>,
     chat_ui: ChatUiState,
     pages_ui: PagesState,
     settings_ui: SettingsUiState,
@@ -220,11 +220,11 @@ impl StudioApp {
             7.36,
             &prefs.default_presets_by_model,
         ));
-        let quick_rewrite_presets_arc: Arc<[QuickRewritePreset]> =
+        let quick_rewrite_presets_arc: Arc<[CustomRewritePreset]> =
             Arc::from(prefs.quick_rewrite_presets.as_slice());
         let mut historical_models = load_historical_models();
         let mut hist_changed = false;
-        for m in &local_models {
+        for m in local_models.iter() {
             if !m.is_mmproj
                 && !historical_models.iter().any(|h| h.path == m.path)
             {
@@ -980,7 +980,7 @@ impl StudioApp {
 
     fn sync_local_models_to_history(&mut self) {
         let mut changed = false;
-        for m in &self.local_models {
+        for m in self.local_models.iter() {
             if m.is_mmproj {
                 continue;
             }
