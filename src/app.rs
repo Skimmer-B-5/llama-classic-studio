@@ -103,9 +103,10 @@ pub struct StudioApp {
     nav: NavTab,
     show_chats_sidebar: bool,
     prefs: AppPreferences,
-    presets: Vec<PresetConfig>,
+    presets: Arc<[PresetConfig]>,
     chats: Vec<ChatSession>,
-    local_models: Vec<LocalModelInfo>,
+    local_models: Arc<[LocalModelInfo]>,
+    quick_rewrite_presets_arc: Arc<[QuickRewritePreset]>,
     chat_ui: ChatUiState,
     pages_ui: PagesState,
     settings_ui: SettingsUiState,
@@ -204,7 +205,7 @@ impl StudioApp {
             }
         }
 
-        let presets = load_presets();
+        let presets: Arc<[PresetConfig]> = Arc::from(load_presets());
         let chats = load_chats();
         let story_folders = load_story_folders();
         let summaries = load_all_summaries();
@@ -213,12 +214,14 @@ impl StudioApp {
             save_preferences(&prefs);
         }
 
-        let local_models = scan_local_models(
+        let local_models: Arc<[LocalModelInfo]> = Arc::from(scan_local_models(
             &prefs.models_dir,
             4096.0,
             7.36,
             &prefs.default_presets_by_model,
-        );
+        ));
+        let quick_rewrite_presets_arc: Arc<[QuickRewritePreset]> =
+            Arc::from(prefs.quick_rewrite_presets.as_slice());
         let mut historical_models = load_historical_models();
         let mut hist_changed = false;
         for m in &local_models {
@@ -310,6 +313,7 @@ impl StudioApp {
             presets,
             chats,
             local_models,
+            quick_rewrite_presets_arc,
             chat_ui: ChatUiState::default(),
             pages_ui: PagesState::new(),
             settings_ui: SettingsUiState::default(),
@@ -767,6 +771,8 @@ impl StudioApp {
             }
             SettingsAction::ResetPrefsToDefaults => {
                 self.prefs = AppPreferences::default();
+                self.quick_rewrite_presets_arc =
+                    Arc::from(self.prefs.quick_rewrite_presets.as_slice());
                 save_preferences(&self.prefs);
                 theme::set_chat_typography(
                     self.prefs.chat_font_size,
@@ -963,12 +969,12 @@ impl StudioApp {
 
     fn rescan_models(&mut self) {
         let tel = self.telemetry.lock().clone();
-        self.local_models = scan_local_models(
+        self.local_models = Arc::from(scan_local_models(
             &self.prefs.models_dir,
             if tel.vram_total_mb > 0.0 { tel.vram_total_mb } else { 4096.0 },
             if tel.ram_total_gb > 0.0 { tel.ram_total_gb } else { 7.36 },
             &self.prefs.default_presets_by_model,
-        );
+        ));
         self.sync_local_models_to_history();
     }
 
@@ -2084,12 +2090,16 @@ impl StudioApp {
                 {
                     let lbl = preset.label.clone();
                     self.prefs.quick_rewrite_presets.push(preset);
+                    self.quick_rewrite_presets_arc =
+                        Arc::from(self.prefs.quick_rewrite_presets.as_slice());
                     save_preferences(&self.prefs);
                     self.set_toast(format!("Added quick rewrite '{lbl}'"));
                 }
             }
             ChatAction::RemoveQuickRewritePreset(id) => {
                 self.prefs.quick_rewrite_presets.retain(|p| p.id != id);
+                self.quick_rewrite_presets_arc =
+                    Arc::from(self.prefs.quick_rewrite_presets.as_slice());
                 save_preferences(&self.prefs);
             }
             ChatAction::ToggleClaudeEasterEgg => {
@@ -2151,7 +2161,7 @@ impl StudioApp {
                     inference_params: inf,
                 };
                 save_preset(&preset);
-                self.presets = load_presets();
+                self.presets = Arc::from(load_presets());
                 self.chats[idx].preset_name = name;
                 save_chat(&self.chats[idx]);
                 self.set_toast("Saved preset");
@@ -2166,7 +2176,7 @@ impl StudioApp {
                     updated.inference_params = self.chats[idx].inference_params.clone();
                     updated.inference_params.pre_prompt = self.chats[idx].system_prompt.clone();
                     save_preset(&updated);
-                    self.presets = load_presets();
+                    self.presets = Arc::from(load_presets());
                     self.set_toast(format!("Updated preset '{pname}'"));
                 }
             }
@@ -2485,7 +2495,7 @@ impl StudioApp {
             }
             PageAction::ImportFromLmStudio => {
                 let (p_cnt, c_cnt) = import_from_lm_studio();
-                self.presets = load_presets();
+                self.presets = Arc::from(load_presets());
                 self.chats = load_chats();
                 self.prefs.imported_from_lm_studio = true;
                 save_preferences(&self.prefs);
@@ -3481,8 +3491,8 @@ impl StudioApp {
                                 .iter()
                                 .find(|m| m.path == loaded_path)
                                 .cloned();
-                            let presets = self.presets.clone();
-                            let all_models = self.local_models.clone();
+                            let presets = Arc::clone(&self.presets);
+                            let all_models = Arc::clone(&self.local_models);
                             let act = render_settings_panel(
                                 ui,
                                 &mut self.chats[idx],
@@ -3515,11 +3525,11 @@ impl StudioApp {
                             .iter()
                             .find(|m| m.path == loaded_path)
                             .cloned();
-                        let all_models = self.local_models.clone();
+                        let all_models = Arc::clone(&self.local_models);
                         let mut render_mode = self.prefs.render_mode;
                         let is_streaming = self.active_abort.is_some();
                         let story_strip = self.build_story_strip_context(&self.chats[idx]);
-                        let quick_rewrites = self.prefs.quick_rewrite_presets.clone();
+                        let quick_rewrites = Arc::clone(&self.quick_rewrite_presets_arc);
                         let act = render_chat_center(
                             ui,
                             &mut self.chats[idx],
@@ -3588,10 +3598,10 @@ impl StudioApp {
                         if tab_opacity < 0.999 {
                             ui.multiply_opacity(tab_opacity);
                         }
-                        let models = self.local_models.clone();
+                        let models = Arc::clone(&self.local_models);
                         let hist_missing = self.missing_historical_models();
                         let dir = self.prefs.models_dir.clone();
-                        let presets = self.presets.clone();
+                        let presets = Arc::clone(&self.presets);
                         let act = render_my_models(
                             ui,
                             &mut self.pages_ui,
@@ -3640,7 +3650,7 @@ impl StudioApp {
                         if tab_opacity < 0.999 {
                             ui.multiply_opacity(tab_opacity);
                         }
-                        let models = self.local_models.clone();
+                        let models = Arc::clone(&self.local_models);
                         let act = render_multi_model(ui, &mut self.pages_ui, &models);
                         self.handle_page_action(act);
                     });
@@ -3659,7 +3669,7 @@ impl StudioApp {
                             ui.multiply_opacity(tab_opacity);
                         }
                         let ctx = ui.ctx().clone();
-                        let models = self.local_models.clone();
+                        let models = Arc::clone(&self.local_models);
                         let act = render_app_settings(
                             ui,
                             &mut self.prefs,
@@ -4218,13 +4228,18 @@ impl eframe::App for StudioApp {
         let tel = self.telemetry.lock().clone();
         self.drive_screenshot_capture(&ctx, tel.ram_total_gb > 0.0);
 
+        let collect_logs = self.nav == NavTab::LocalServer;
         let (srv_status, loaded_path, loaded_name, srv_logs, srv_err) = {
             let g = self.server.lock();
             (
                 g.status,
                 g.loaded_model_path.clone(),
                 g.loaded_model_name.clone(),
-                g.logs.iter().cloned().collect::<Vec<_>>(),
+                if collect_logs {
+                    g.logs.iter().cloned().collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                },
                 g.last_error.clone(),
             )
         };
