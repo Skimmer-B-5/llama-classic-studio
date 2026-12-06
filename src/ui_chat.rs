@@ -783,15 +783,15 @@ fn render_chat_messages(
             }
 
             let rm_key = match render_mode {
-                ChatRenderMode::PlainText => 0u8,
-                ChatRenderMode::Markdown => 1u8,
-                ChatRenderMode::Monospace => 2u8,
+                OutputRenderMode::Plaintext => 0u8,
+                OutputRenderMode::Markdown => 1u8,
+                OutputRenderMode::Monospace => 2u8,
             };
             let cache_key = (
                 chat_id.clone(),
                 (col_w * 10.0).round() as u32,
                 (prose_sz * 10.0).round() as u32,
-                (theme::chat_line_height_mult() * 100.0).round() as u32,
+                (theme::chat_line_height() * 100.0).round() as u32,
                 rm_key,
             );
             if state.msg_height_cache_key != cache_key {
