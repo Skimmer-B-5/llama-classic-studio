@@ -38,6 +38,13 @@ pub struct ChatUiState {
     pub msg_heights: HashMap<(u64, usize, u64), f32>,
     pub scroll_to_msg_id: Option<u64>,
     pub highlight_msg_id: Option<u64>,
+    pub last_tokenized_input: String,
+    pub accurate_input_tokens: Option<usize>,
+    pub input_tokenize_dirty_at: Option<std::time::Instant>,
+    pub input_tokenize_in_flight: bool,
+    pub kv_cache_used_tokens: Option<usize>,
+    pub kv_cache_total_tokens: Option<usize>,
+    pub last_kv_poll_at: Option<std::time::Instant>,
 }
 
 impl Default for ChatUiState {
@@ -73,6 +80,13 @@ impl Default for ChatUiState {
             msg_heights: HashMap::new(),
             scroll_to_msg_id: None,
             highlight_msg_id: None,
+            last_tokenized_input: String::new(),
+            accurate_input_tokens: None,
+            input_tokenize_dirty_at: None,
+            input_tokenize_in_flight: false,
+            kv_cache_used_tokens: None,
+            kv_cache_total_tokens: None,
+            last_kv_poll_at: None,
         }
     }
 }
@@ -2260,16 +2274,24 @@ fn render_chat_composer(
                     if show_full_tok {
                         let tok_str = if server_status != ServerStatus::Ready {
                             "n/a tokens".to_string()
+                        } else if state.last_tokenized_input == state.input_text
+                            && let Some(exact) = state.accurate_input_tokens
+                        {
+                            format!("{exact} tokens")
                         } else {
-                            format!("{} tokens", estimate_tokens(&state.input_text))
+                            format!("~{} tokens", estimate_tokens(&state.input_text))
                         };
                         ui.label(RichText::new(tok_str).size(11.0).color(theme::p().text_muted));
                         ui.add(icons::svg_image(Icon::Info, 12.0, theme::p().text_muted));
                     } else if show_short_tok {
                         let tok_str = if server_status != ServerStatus::Ready {
                             "n/a".to_string()
+                        } else if state.last_tokenized_input == state.input_text
+                            && let Some(exact) = state.accurate_input_tokens
+                        {
+                            format!("{exact}t")
                         } else {
-                            format!("{}t", estimate_tokens(&state.input_text))
+                            format!("~{}t", estimate_tokens(&state.input_text))
                         };
                         ui.label(RichText::new(tok_str).size(10.5).color(theme::p().text_muted));
                     }
@@ -2401,7 +2423,16 @@ fn render_metrics_strip(ui: &mut Ui, chat: &ChatSession, comp_w: f32) {
         ("mlock:", chat.load_params.use_mlock.to_string()),
         (
             "token count:",
-            format!("{total_toks}/{}", chat.load_params.n_ctx),
+            {
+                let total_ctx = state
+                    .kv_cache_total_tokens
+                    .unwrap_or(chat.load_params.n_ctx as usize);
+                if let Some(used_kv) = state.kv_cache_used_tokens {
+                    format!("{used_kv}/{total_ctx}")
+                } else {
+                    format!("~{total_toks}/{total_ctx}")
+                }
+            },
         ),
     ];
 
