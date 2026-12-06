@@ -199,6 +199,7 @@ pub fn begin_double_tap_edit(
     }
 }
 
+#[cfg(test)]
 pub fn apply_edit_key_action(
     state: &mut ChatUiState,
     msg_id: u64,
@@ -1692,8 +1693,7 @@ fn render_message_surface_and_body(
         if bubble_dbl
             && let Some(content) = double_tap_target.or_else(|| msg.current().map(|v| v.content.clone()))
         {
-            state.editing_msg = Some((msg_id, content));
-            state.just_focused_edit_id = Some(msg_id);
+            begin_double_tap_edit(state, msg_id, &content, true);
         }
     }
 

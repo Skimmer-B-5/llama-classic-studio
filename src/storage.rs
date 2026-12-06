@@ -980,4 +980,36 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn atomic_write_and_bak_recovery_survives_corrupt_primary() {
+        let dir = std::env::temp_dir().join(format!(
+            "orchord_atomic_test_{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("prefs.json");
+
+        let mut p1 = crate::types::AppPreferences::default();
+        p1.active_chat_id = "first_good".into();
+        atomic_write_json_pretty(&target, &p1).expect("first atomic write");
+
+        let mut p2 = crate::types::AppPreferences::default();
+        p2.active_chat_id = "second_good".into();
+        atomic_write_json_pretty(&target, &p2).expect("second atomic write");
+
+        let bak = bak_path_for(&target);
+        assert!(bak.exists());
+
+        // Simulate crash-during-save leaving truncated/corrupt JSON in primary file
+        fs::write(&target, b"{corrupt json").unwrap();
+        let _ = take_recovery_notices();
+        let recovered: crate::types::AppPreferences =
+            load_json_with_bak_fallback(&target).expect("recover from .bak");
+        assert_eq!(recovered.active_chat_id, "first_good");
+        let notices = take_recovery_notices();
+        assert!(!notices.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

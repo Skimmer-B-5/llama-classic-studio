@@ -21,20 +21,11 @@ fn query_nvml(nvml: &nvml_wrapper::Nvml) -> Option<(String, f32, f32, Option<f32
     Some((name, used_mb, total_mb, util))
 }
 
-fn query_nvidia_smi() -> Option<(String, f32, f32, Option<f32>)> {
-    let out = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,memory.used,memory.total,utilization.gpu",
-            "--format=csv,noheader,nounits",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    if !out.status.success() {
+fn parse_nvidia_smi_output(text: &str) -> Option<(String, f32, f32, Option<f32>)> {
+    let first_line = text.lines().next()?.trim();
+    if first_line.is_empty() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let first_line = text.lines().next()?.trim();
     let parts: Vec<&str> = first_line.split(',').map(str::trim).collect();
     if parts.len() < 3 {
         return None;
@@ -49,9 +40,12 @@ fn query_nvidia_smi() -> Option<(String, f32, f32, Option<f32>)> {
     Some((name, used, total, util))
 }
 
-fn query_windows_gpu_util() -> Option<f32> {
-    let out = Command::new("typeperf")
-        .args([r"\GPU Engine(*engtype_3D)\Utilization Percentage", "-sc", "1"])
+fn query_nvidia_smi() -> Option<(String, f32, f32, Option<f32>)> {
+    let out = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=name,memory.used,memory.total,utilization.gpu",
+            "--format=csv,noheader,nounits",
+        ])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .ok()?;
@@ -59,6 +53,10 @@ fn query_windows_gpu_util() -> Option<f32> {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
+    parse_nvidia_smi_output(&text)
+}
+
+fn parse_typeperf_gpu_util(text: &str) -> Option<f32> {
     let data_line = text
         .lines()
         .rev()
@@ -78,6 +76,19 @@ fn query_windows_gpu_util() -> Option<f32> {
         }
     }
     found.then_some(sum.clamp(0.0, 100.0))
+}
+
+fn query_windows_gpu_util() -> Option<f32> {
+    let out = Command::new("typeperf")
+        .args([r"\GPU Engine(*engtype_3D)\Utilization Percentage", "-sc", "1"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_typeperf_gpu_util(&text)
 }
 
 pub fn spawn_telemetry_poller(state: Arc<Mutex<SystemTelemetry>>) {
@@ -157,4 +168,25 @@ pub fn spawn_telemetry_poller(state: Arc<Mutex<SystemTelemetry>>) {
             std::thread::sleep(Duration::from_millis(1500));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_nvidia_smi_and_typeperf_outputs_with_fallbacks() {
+        let smi = "NVIDIA GeForce RTX 3050, 1024, 4096, 37\n";
+        let parsed = parse_nvidia_smi_output(smi).expect("valid smi line");
+        assert_eq!(parsed.0, "NVIDIA GeForce RTX 3050");
+        assert_eq!(parsed.1, 1024.0);
+        assert_eq!(parsed.2, 4096.0);
+        assert_eq!(parsed.3, Some(37.0));
+        assert!(parse_nvidia_smi_output("").is_none());
+        assert!(parse_nvidia_smi_output("bad,line").is_none());
+
+        let tp = "\"(PDH-CSV 4.0)\",\"\\\\HOST\\GPU Engine\\Utilization Percentage\"\n\"12/06/2026 23:00:00.000\",\"12.5\",\"4.5\"\n";
+        assert_eq!(parse_typeperf_gpu_util(tp), Some(17.0));
+        assert!(parse_typeperf_gpu_util("\"(PDH-CSV 4.0)\",\"col\"\n").is_none());
+    }
 }

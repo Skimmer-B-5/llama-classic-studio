@@ -255,4 +255,18 @@ mod tests {
         let parsed_scale = parse_cli_args_from(["orchord.exe", "--scale", "1.5"]);
         assert_eq!(parsed_scale.launch.scale_factor, Some(1.5));
     }
+
+    #[test]
+    fn cli_rejects_out_of_range_scale_and_parses_bench_flags() {
+        let bad_scale = parse_cli_args_from(["orchord.exe", "--scale", "9.5"]);
+        assert!(bad_scale.launch.scale_factor.is_none());
+
+        let bench = parse_cli_args_from([
+            "orchord.exe",
+            "--bench-profile",
+            "--bench-out=bench.txt",
+        ]);
+        assert!(bench.launch.bench_profile);
+        assert_eq!(bench.launch.bench_out.as_deref(), Some("bench.txt"));
+    }
 }
