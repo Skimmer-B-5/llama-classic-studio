@@ -165,6 +165,8 @@ pub struct SummarySidebarUi {
     pub renaming_chat_draft: String,
     pub renaming_folder_id: Option<String>,
     pub renaming_folder_draft: String,
+    pub creating_folder: bool,
+    pub new_folder_draft: String,
 }
 
 pub fn render_chat_story_strip(
@@ -426,7 +428,7 @@ pub fn render_story_chats_sidebar(
 ) -> ChatAction {
     let mut action = ChatAction::None;
 
-    // Header bar ("Chats" + "+ New Chat (Ctrl+N)")
+    // Header bar ("Chats" + "+ Folder" + "+ New Chat")
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("Chats")
@@ -442,12 +444,61 @@ pub fn render_story_chats_sidebar(
             .fill(theme::p().bg_input)
             .stroke(Stroke::new(1.0, theme::p().border))
             .corner_radius(4)
-            .min_size(vec2(118.0, 26.0));
+            .min_size(vec2(106.0, 26.0));
             if ui.add(new_btn).clicked() {
                 action = ChatAction::NewChat;
             }
+            let folder_btn = egui::Button::new(
+                RichText::new("+ Folder")
+                    .size(11.0)
+                    .color(theme::p().text_secondary),
+            )
+            .fill(theme::p().bg_input)
+            .stroke(Stroke::new(1.0, theme::p().border))
+            .corner_radius(4)
+            .min_size(vec2(64.0, 26.0));
+            if ui
+                .add(folder_btn)
+                .on_hover_text("Create a Story Folder to organize chats")
+                .clicked()
+            {
+                sidebar_ui.creating_folder = !sidebar_ui.creating_folder;
+                if sidebar_ui.creating_folder {
+                    sidebar_ui.new_folder_draft.clear();
+                }
+            }
         });
     });
+
+    if sidebar_ui.creating_folder {
+        ui.add_space(4.0);
+        Frame::new()
+            .fill(theme::p().bg_panel)
+            .stroke(Stroke::new(1.0, theme::p().border))
+            .corner_radius(4.0)
+            .inner_margin(egui::Margin::symmetric(6, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        TextEdit::singleline(&mut sidebar_ui.new_folder_draft)
+                            .hint_text("Folder name...")
+                            .desired_width((ui.available_width() - 62.0).max(70.0)),
+                    );
+                    let enter = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (ui.small_button("Create").clicked() || enter)
+                        && !sidebar_ui.new_folder_draft.trim().is_empty()
+                    {
+                        action =
+                            ChatAction::CreateStoryFolder(sidebar_ui.new_folder_draft.trim().to_string());
+                        sidebar_ui.new_folder_draft.clear();
+                        sidebar_ui.creating_folder = false;
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        sidebar_ui.creating_folder = false;
+                    }
+                });
+            });
+    }
 
     ui.add_space(6.0);
     ui.separator();
@@ -464,15 +515,12 @@ pub fn render_story_chats_sidebar(
         .show(ui, |ui| {
             let row_w = ui.available_width().max(120.0);
 
-            // 1. Render Story Folders with their grouped chats
+            // 1. Render Story Folders with their grouped chats (render empty folders too so user-created folders stay visible!)
             for folder in folders {
                 let mut folder_members: Vec<&ChatSession> = chats
                     .iter()
                     .filter(|c| c.story_folder_id.as_deref() == Some(folder.id.as_str()))
                     .collect();
-                if folder_members.is_empty() {
-                    continue;
-                }
                 // Sort chronological root first inside a Story Folder, then continuations/branches
                 folder_members.sort_by_key(|c| c.created_at);
 
@@ -546,6 +594,17 @@ pub fn render_story_chats_sidebar(
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if icons::subtle_icon_button(
                                         ui,
+                                        Icon::Delete,
+                                        11.0,
+                                        theme::p().text_muted,
+                                        "Delete story folder (keeps all chats)",
+                                    )
+                                    .clicked()
+                                    {
+                                        action = ChatAction::DeleteStoryFolder(folder.id.clone());
+                                    }
+                                    if icons::subtle_icon_button(
+                                        ui,
                                         Icon::Edit,
                                         11.0,
                                         theme::p().text_muted,
@@ -567,10 +626,18 @@ pub fn render_story_chats_sidebar(
 
                         if !folder.collapsed {
                             ui.add_space(4.0);
+                            if folder_members.is_empty() {
+                                ui.label(
+                                    RichText::new("Empty folder — click folder icon on any chat to move here")
+                                        .size(10.5)
+                                        .color(theme::p().text_muted),
+                                );
+                            }
                             for member in folder_members {
                                 let child_act = render_sidebar_chat_row(
                                     ui,
                                     member,
+                                    folders,
                                     active_chat_id,
                                     summaries.get(member.latest_summary_id.as_deref().unwrap_or("")),
                                     &title_by_id,
@@ -598,6 +665,7 @@ pub fn render_story_chats_sidebar(
                 let row_act = render_sidebar_chat_row(
                     ui,
                     chat,
+                    folders,
                     active_chat_id,
                     summaries.get(chat.latest_summary_id.as_deref().unwrap_or("")),
                     &title_by_id,
@@ -619,6 +687,7 @@ pub fn render_story_chats_sidebar(
 fn render_sidebar_chat_row(
     ui: &mut Ui,
     chat: &ChatSession,
+    folders: &[StoryFolder],
     active_chat_id: &str,
     summary_rec: Option<&ConversationSummaryRecord>,
     title_by_id: &HashMap<String, String>,
@@ -664,7 +733,7 @@ fn render_sidebar_chat_row(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let inner_w = ui.available_width().max(80.0);
-                let actions_w = 82.0;
+                let actions_w = 102.0;
                 let text_max = (inner_w - actions_w - 6.0).max(40.0);
                 let mut clicked_select = false;
                 ui.allocate_ui_with_layout(
@@ -726,6 +795,12 @@ fn render_sidebar_chat_row(
                         format!("Title: {}", chat.title),
                         format!("Turns: {}", chat.messages.len()),
                     ];
+                    if !chat.last_model_path.is_empty() {
+                        info_lines.push(format!(
+                            "Model: {}",
+                            crate::ui_chat::compact_model_badge_name(&chat.last_model_path)
+                        ));
+                    }
                     if let Some(pid) = &chat.continuation_of {
                         let ptitle = title_by_id
                             .get(pid)
@@ -749,21 +824,115 @@ fn render_sidebar_chat_row(
                             rec.mode.label()
                         ));
                     }
-                    if icons::subtle_icon_button(
+
+                    // Folder organizer menu (move chat in/out of Story Folders)
+                    let folder_btn = icons::subtle_icon_button(
+                        ui,
+                        Icon::MyModels,
+                        11.5,
+                        if chat.story_folder_id.is_some() {
+                            theme::p().accent_blue_pill_fg
+                        } else {
+                            theme::p().text_muted
+                        },
+                        "Move to Story Folder",
+                    );
+                    egui::Popup::menu(&folder_btn)
+                        .width(210.0)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .frame(
+                            Frame::new()
+                                .fill(theme::p().bg_panel)
+                                .stroke(Stroke::new(1.0, theme::p().border_strong))
+                                .corner_radius(6)
+                                .inner_margin(8),
+                        )
+                        .show(|ui| {
+                            ui.label(
+                                RichText::new("Story Folder")
+                                    .size(11.0)
+                                    .color(theme::p().text_muted),
+                            );
+                            ui.separator();
+                            if chat.story_folder_id.is_some()
+                                && ui.button("Remove from folder").clicked()
+                            {
+                                action = ChatAction::MoveChatToFolder {
+                                    chat_id: chat.id.clone(),
+                                    folder_id: None,
+                                };
+                                ui.close();
+                            }
+                            if folders.is_empty() {
+                                ui.label(
+                                    RichText::new("No folders yet (click + Folder above)")
+                                        .size(11.0)
+                                        .color(theme::p().text_muted),
+                                );
+                            }
+                            for f in folders {
+                                let in_this =
+                                    chat.story_folder_id.as_deref() == Some(f.id.as_str());
+                                if ui.selectable_label(in_this, &f.name).clicked() {
+                                    action = ChatAction::MoveChatToFolder {
+                                        chat_id: chat.id.clone(),
+                                        folder_id: Some(f.id.clone()),
+                                    };
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("AI Auto-Name Chat").clicked() {
+                                action = ChatAction::AutoNameChat(chat.id.clone());
+                                ui.close();
+                            }
+                            if ui.button("Duplicate / Branch Chat").clicked() {
+                                action = ChatAction::DuplicateChat(chat.id.clone());
+                                ui.close();
+                            }
+                        });
+
+                    // Info button: strictly read-only info popover (never duplicates/branches!)
+                    let info_btn = icons::subtle_icon_button(
                         ui,
                         Icon::Info,
                         11.5,
                         theme::p().text_muted,
                         &info_lines.join("\n"),
-                    )
-                    .clicked()
-                    {
-                        action = ChatAction::DuplicateChat(chat.id.clone());
-                    }
+                    );
+                    egui::Popup::menu(&info_btn)
+                        .width(250.0)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .frame(
+                            Frame::new()
+                                .fill(theme::p().bg_panel)
+                                .stroke(Stroke::new(1.0, theme::p().border_strong))
+                                .corner_radius(6)
+                                .inner_margin(8),
+                        )
+                        .show(|ui| {
+                            ui.label(
+                                RichText::new("Conversation Info")
+                                    .size(11.5)
+                                    .strong()
+                                    .color(theme::p().heading_fg),
+                            );
+                            ui.separator();
+                            for line in &info_lines {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(line)
+                                            .size(11.5)
+                                            .color(theme::p().text_secondary),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        });
                 });
             });
 
-            // Relationship & Summary status sub-tags (kept clearly distinct: Continued vs Branch vs Summary)
+            // Relationship & Summary status sub-tags (neutral pill styling)
             let is_legacy_branch = chat.branched_from.is_none()
                 && chat.continuation_of.is_none()
                 && chat.title.starts_with("Branched from ");
@@ -783,9 +952,9 @@ fn render_sidebar_chat_row(
                         theme::pill_badge_bordered(
                             ui,
                             "Continued",
-                            theme::p().accent_blue_pill_bg,
-                            theme::p().accent_blue_border,
-                            theme::p().accent_blue_pill_fg,
+                            theme::p().tag_bg,
+                            theme::p().tag_border,
+                            theme::p().tag_fg,
                         );
                         ui.label(
                             RichText::new(format!("from {}", truncate_chars(ptitle, 18)))
@@ -801,9 +970,9 @@ fn render_sidebar_chat_row(
                         theme::pill_badge_bordered(
                             ui,
                             "Branch",
-                            theme::p().accent_amber_bg,
-                            theme::p().accent_amber,
-                            theme::p().accent_amber,
+                            theme::p().tag_bg,
+                            theme::p().tag_border,
+                            theme::p().tag_fg,
                         );
                         ui.label(
                             RichText::new(format!("of {}", truncate_chars(btitle, 18)))
@@ -814,18 +983,18 @@ fn render_sidebar_chat_row(
                         theme::pill_badge_bordered(
                             ui,
                             "Branch",
-                            theme::p().accent_amber_bg,
-                            theme::p().accent_amber,
-                            theme::p().accent_amber,
+                            theme::p().tag_bg,
+                            theme::p().tag_border,
+                            theme::p().tag_fg,
                         );
                     }
                     if summary_rec.is_some() {
                         theme::pill_badge_bordered(
                             ui,
                             "Summary",
-                            theme::p().accent_teal_bg,
-                            theme::p().accent_teal,
-                            theme::p().accent_teal_fg,
+                            theme::p().tag_bg,
+                            theme::p().tag_border,
+                            theme::p().tag_fg,
                         );
                     }
                 });

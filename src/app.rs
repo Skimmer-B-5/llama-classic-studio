@@ -59,7 +59,7 @@ fn active_chat_export_messages(chat: &ChatSession) -> Vec<(Role, String, Vec<Cha
         .collect()
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct LaunchOptions {
     pub screenshot_out: Option<String>,
     pub initial_page: Option<NavTab>,
@@ -69,6 +69,7 @@ pub struct LaunchOptions {
     pub story_demo: bool,
     pub feature_demo: bool,
     pub open_downloads: bool,
+    pub scale_factor: Option<f32>,
 }
 
 enum AsyncMsg {
@@ -85,6 +86,10 @@ enum AsyncMsg {
         text: String,
         tps: Option<f32>,
         finished: bool,
+    },
+    ChatTitleGenerated {
+        chat_id: String,
+        title: String,
     },
     Toast(String),
 }
@@ -144,6 +149,9 @@ pub struct StudioApp {
     stats_last_activity: std::time::Instant,
     stats_last_saved: std::time::Instant,
     middle_scroll: MiddleScrollState,
+    scale_override: Option<f32>,
+    prev_server_status: ServerStatus,
+    auto_title_in_flight: std::collections::HashSet<String>,
 }
 
 #[derive(Debug, Default)]
@@ -271,6 +279,9 @@ impl StudioApp {
             theme::set_chat_typography(prefs.chat_font_size, prefs.chat_line_height_mult);
             theme::apply_theme(&cc.egui_ctx, prefs.theme);
         }
+        if let Some(scale) = launch.scale_factor {
+            cc.egui_ctx.set_pixels_per_point(scale);
+        }
         let screenshot_start = launch
             .screenshot_out
             .as_ref()
@@ -331,6 +342,9 @@ impl StudioApp {
             stats_last_activity: now_inst,
             stats_last_saved: now_inst,
             middle_scroll: MiddleScrollState::default(),
+            scale_override: launch.scale_factor,
+            prev_server_status: ServerStatus::Stopped,
+            auto_title_in_flight: std::collections::HashSet::new(),
         };
 
         // Restore persisted search query, sort, filters, and cached lists immediately.
@@ -473,7 +487,7 @@ impl StudioApp {
                     id: 2,
                     role: Role::Assistant,
                     versions: vec![MessageVersion {
-                        content: "Vane stops with one gloved hand on the rusted iron latch. \"If someone waits inside, do not draw first.\"".into(),
+                        content: "Vane stops with one gloved hand on the rusted iron latch. *fiercely* No lantern burned inside the stairwell.\n\nGeetanjali: *she* listened carefully to the tide below. ***Do not* draw yet** until the floodgate seals.".into(),
                         reasoning: None,
                         attachments: Vec::new(),
                         tokens_per_sec: Some(41.2),
@@ -1315,10 +1329,18 @@ impl StudioApp {
                             saved_content = Some(ver.content.clone());
                         }
                         save_chat(chat);
+                        let should_auto_title = (chat.auto_title
+                            || looks_like_raw_snippet(&chat.title, &chat.messages))
+                            && chat.continuation_of.is_none()
+                            && chat.messages.len() >= 2;
+                        let cid_for_title = chat.id.clone();
                         if let Some(content) = saved_content {
                             self.stats
                                 .observe_message(&content, Role::Assistant, &ctitle, is_cont);
                             self.stats_dirty = true;
+                        }
+                        if should_auto_title {
+                            self.maybe_spawn_auto_title(cid_for_title);
                         }
                     }
                 }
@@ -1431,6 +1453,17 @@ impl StudioApp {
                         if finished {
                             self.pages_ui.multi_running = false;
                         }
+                    }
+                }
+                AsyncMsg::ChatTitleGenerated { chat_id, title } => {
+                    self.auto_title_in_flight.remove(&chat_id);
+                    if let Some(clean) = sanitize_generated_title(&title)
+                        && let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id)
+                        && (chat.auto_title || looks_like_raw_snippet(&chat.title, &chat.messages))
+                    {
+                        chat.title = clean;
+                        chat.auto_title = false;
+                        save_chat(chat);
                     }
                 }
                 AsyncMsg::Toast(msg) => {
@@ -1734,6 +1767,8 @@ impl StudioApp {
                     copy.id = format!("{}", chrono::Utc::now().timestamp_millis());
                     copy.created_at = chrono::Utc::now().timestamp_millis();
                     copy.title = format!("Branched from {}", orig.title);
+                    copy.branched_from = Some(orig.id.clone());
+                    copy.auto_title = false;
                     save_chat(&copy);
                     self.prefs.active_chat_id = copy.id.clone();
                     save_preferences(&self.prefs);
@@ -1761,6 +1796,8 @@ impl StudioApp {
                     branched.id = format!("{}", chrono::Utc::now().timestamp_millis());
                     branched.created_at = chrono::Utc::now().timestamp_millis();
                     branched.title = format!("Branched from {}", orig.title);
+                    branched.branched_from = Some(orig.id.clone());
+                    branched.auto_title = false;
                     branched.messages.truncate(pos + 1);
                     save_chat(&branched);
                     self.prefs.active_chat_id = branched.id.clone();
@@ -1782,8 +1819,8 @@ impl StudioApp {
                 let now = chrono::Utc::now().timestamp_millis();
 
                 if self.chats[idx].messages.is_empty() && !text.is_empty() {
-                    let short: String = text.chars().take(42).collect();
-                    self.chats[idx].title = short.replace('\n', " ");
+                    self.chats[idx].title = smart_fallback_title(&text);
+                    self.chats[idx].auto_title = true;
                 }
 
                 self.chats[idx].messages.push(ChatMessage {
@@ -2222,6 +2259,7 @@ impl StudioApp {
             ChatAction::RenameChat { chat_id, title } => {
                 if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
                     c.title = title;
+                    c.auto_title = false;
                     save_chat(c);
                 }
             }
@@ -2236,6 +2274,48 @@ impl StudioApp {
                     f.name = name;
                     save_story_folders(&self.story_folders);
                 }
+            }
+            ChatAction::CreateStoryFolder(name) => {
+                let clean = name.trim().to_string();
+                if !clean.is_empty() {
+                    let mut folder = StoryFolder::default();
+                    folder.name = clean.clone();
+                    self.story_folders.insert(0, folder);
+                    save_story_folders(&self.story_folders);
+                    self.set_toast(format!("Created story folder '{clean}'"));
+                }
+            }
+            ChatAction::MoveChatToFolder { chat_id, folder_id } => {
+                if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
+                    c.story_folder_id = folder_id.clone();
+                    save_chat(c);
+                    let fname = folder_id
+                        .as_deref()
+                        .and_then(|fid| self.story_folders.iter().find(|f| f.id == fid))
+                        .map(|f| f.name.as_str());
+                    if let Some(name) = fname {
+                        self.set_toast(format!("Moved chat to '{name}'"));
+                    } else {
+                        self.set_toast("Removed chat from folder");
+                    }
+                }
+            }
+            ChatAction::DeleteStoryFolder(folder_id) => {
+                self.story_folders.retain(|f| f.id != folder_id);
+                for c in &mut self.chats {
+                    if c.story_folder_id.as_deref() == Some(folder_id.as_str()) {
+                        c.story_folder_id = None;
+                        save_chat(c);
+                    }
+                }
+                save_story_folders(&self.story_folders);
+                self.set_toast("Deleted story folder (all chats kept)");
+            }
+            ChatAction::AutoNameChat(chat_id) => {
+                if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
+                    c.auto_title = true;
+                }
+                self.maybe_spawn_auto_title(chat_id);
             }
         }
     }
@@ -2933,11 +3013,12 @@ impl StudioApp {
                                     ui.add_space(tel_gap);
                                 }
 
+                                let short_loaded = crate::ui_chat::compact_model_badge_name(loaded_name);
                                 let selected_label = match srv_status {
-                                    ServerStatus::Starting => format!("Loading {loaded_name}..."),
-                                    ServerStatus::Ready => loaded_name.to_string(),
+                                    ServerStatus::Starting => format!("Loading {short_loaded}..."),
+                                    ServerStatus::Ready => short_loaded,
                                     ServerStatus::Error => {
-                                        format!("Error loading {loaded_name}")
+                                        format!("Error loading {short_loaded}")
                                     }
                                     ServerStatus::Stopped => "Select a model to load".to_string(),
                                 };
@@ -2949,6 +3030,11 @@ impl StudioApp {
                                 if selector_resp.hovered() {
                                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
+                                let selector_resp = if loaded_name.is_empty() {
+                                    selector_resp
+                                } else {
+                                    selector_resp.on_hover_text(loaded_name)
+                                };
                                 let model_popup = egui::Popup::menu(&selector_resp)
                                     .width(selector_w.max(260.0))
                                     .gap(4.0)
@@ -3022,14 +3108,16 @@ impl StudioApp {
                                         let mut count = 0usize;
                                         for m in self.local_models.iter().filter(|m| !m.is_mmproj) {
                                             count += 1;
+                                            let short = crate::ui_chat::compact_model_badge_name(&m.display_name);
                                             let lbl = format!(
                                                 "{}  [{} • {}]",
-                                                m.display_name,
+                                                short,
                                                 m.quant,
                                                 format_bytes(m.size_bytes)
                                             );
                                             if ui
                                                 .selectable_label(loaded_path == m.path, lbl)
+                                                .on_hover_text(&m.display_name)
                                                 .clicked()
                                             {
                                                 model_to_load = Some(m.clone());
@@ -3805,6 +3893,11 @@ impl eframe::App for StudioApp {
         }
 
         self.tick_passive_stats(&ctx, downloading_now);
+        if let Some(scale) = self.scale_override
+            && (ctx.pixels_per_point() - scale).abs() > 0.01
+        {
+            ctx.set_pixels_per_point(scale);
+        }
         self.active_chat_gen_flag
             .store(self.active_abort.is_some(), Ordering::Relaxed);
         if self.summary_ui.is_running || downloading_now > 0 {
@@ -3824,6 +3917,20 @@ impl eframe::App for StudioApp {
                 g.last_error.clone(),
             )
         };
+        if self.prev_server_status != srv_status {
+            self.prev_server_status = srv_status;
+            if srv_status == ServerStatus::Ready && self.screenshot_out.is_none() {
+                let idx = self.active_chat_index();
+                let chat = &self.chats[idx];
+                if !chat.messages.is_empty()
+                    && chat.continuation_of.is_none()
+                    && (chat.auto_title || looks_like_raw_snippet(&chat.title, &chat.messages))
+                {
+                    let cid = chat.id.clone();
+                    self.maybe_spawn_auto_title(cid);
+                }
+            }
+        }
 
         self.render_bottom_bar(ui, srv_status, &loaded_name, downloading_now, completed_now);
         self.render_nav_rail(ui);
@@ -3858,5 +3965,179 @@ impl eframe::App for StudioApp {
             srv_status == ServerStatus::Ready,
         );
         self.handle_summary_modal_action(sum_act);
+    }
+}
+
+impl StudioApp {
+    fn maybe_spawn_auto_title(&mut self, chat_id: String) {
+        let ready = self
+            .server
+            .lock()
+            .map(|g| g.status == ServerStatus::Ready)
+            .unwrap_or(false);
+        if !ready || self.auto_title_in_flight.contains(&chat_id) {
+            return;
+        }
+        let Some(chat) = self.chats.iter().find(|c| c.id == chat_id).cloned() else {
+            return;
+        };
+        if chat.messages.is_empty() {
+            return;
+        }
+        let excerpt: Vec<String> = chat
+            .messages
+            .iter()
+            .take(4)
+            .filter_map(|m| {
+                let txt = m.current()?.content.trim();
+                if txt.is_empty() {
+                    return None;
+                }
+                let role_lbl = match m.role {
+                    Role::User => "User",
+                    Role::Assistant => "Assistant",
+                    Role::System => "System",
+                };
+                let clip: String = txt.chars().take(280).collect();
+                Some(format!("{role_lbl}: {clip}"))
+            })
+            .collect();
+        if excerpt.is_empty() {
+            return;
+        }
+
+        self.auto_title_in_flight.insert(chat_id.clone());
+        let host = self.prefs.server_host.clone();
+        let port = self.prefs.server_port;
+        let tx = self.async_tx.clone();
+        self.rt.spawn(async move {
+            let url = format!("http://{host}:{port}/v1/chat/completions");
+            let body = serde_json::json!({
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": "Respond ONLY with a concise, natural 3 to 6 word title summarizing the topic or story of this chat. No quotes, no punctuation at end, no prefix."
+                    },
+                    {
+                        "role": "user",
+                        "content": excerpt.join("\n\n")
+                    }
+                ],
+                "stream": false,
+                "temperature": 0.2,
+                "max_tokens": 24
+            });
+            let client = reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(3))
+                .timeout(std::time::Duration::from_secs(12))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new());
+            if let Ok(resp) = client.post(&url).json(&body).send().await
+                && resp.status().is_success()
+                && let Ok(val) = resp.json::<serde_json::Value>().await
+                && let Some(raw) = val
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c0| c0.get("message"))
+                    .and_then(|m| m.get("content"))
+                    .and_then(|t| t.as_str())
+            {
+                let _ = tx.send(AsyncMsg::ChatTitleGenerated {
+                    chat_id,
+                    title: raw.to_string(),
+                });
+            }
+        });
+    }
+}
+
+fn smart_fallback_title(raw: &str) -> String {
+    let cleaned = raw
+        .replace('\n', " ")
+        .replace('\r', " ")
+        .trim()
+        .trim_start_matches(|c: char| matches!(c, '*' | '#' | '>' | '"' | '\'' | '(' | '[' | '.' | ',' | ':' | ';'))
+        .trim()
+        .to_string();
+    if cleaned.is_empty() {
+        return "Untitled Chat".to_string();
+    }
+    let mut out = String::new();
+    for word in cleaned.split_whitespace() {
+        let next_len = if out.is_empty() {
+            word.chars().count()
+        } else {
+            out.chars().count() + 1 + word.chars().count()
+        };
+        if next_len > 36 && !out.is_empty() {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    let trimmed: String = out.chars().take(38).collect();
+    let trimmed = trimmed.trim_end_matches(|c: char| matches!(c, ',' | ';' | ':' | '-')).trim();
+    if trimmed.is_empty() {
+        "Untitled Chat".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn looks_like_raw_snippet(title: &str, messages: &[ChatMessage]) -> bool {
+    let t = title.trim();
+    if t.is_empty() || t == "Untitled Chat" {
+        return true;
+    }
+    if let Some(first_msg) = messages.first().and_then(|m| m.current()) {
+        let raw_flat = first_msg.content.replace('\n', " ");
+        let raw42: String = raw_flat.chars().take(42).collect();
+        let raw40: String = raw_flat.chars().take(40).collect();
+        if t == raw42.trim() || t == raw40.trim() {
+            return true;
+        }
+    }
+    false
+}
+
+fn sanitize_generated_title(raw: &str) -> Option<String> {
+    let (_, clean_answer) = crate::server::extract_think_blocks(raw, None);
+    let candidate = if clean_answer.trim().is_empty() {
+        raw.trim()
+    } else {
+        clean_answer.trim()
+    };
+    let line = candidate.lines().next().unwrap_or("").trim();
+    let line = line
+        .strip_prefix("Title:")
+        .or_else(|| line.strip_prefix("title:"))
+        .unwrap_or(line)
+        .trim();
+    let unquoted = line.trim_matches(|c: char| matches!(c, '"' | '\'' | '*' | '`')).trim();
+    let collapsed = unquoted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clipped: String = collapsed.chars().take(48).collect();
+    if clipped.trim().is_empty() {
+        None
+    } else {
+        Some(clipped.trim().to_string())
+    }
+}
+
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+
+    #[test]
+    fn title_helpers_avoid_midword_truncation_and_sanitize() {
+        assert_eq!(
+            smart_fallback_title("Geetanjali and Rohan were walking through the rainy market together"),
+            "Geetanjali and Rohan were walking"
+        );
+        assert_eq!(
+            sanitize_generated_title("<think>thinking</think>\n\"Rainy Market Walk\"").as_deref(),
+            Some("Rainy Market Walk")
+        );
     }
 }

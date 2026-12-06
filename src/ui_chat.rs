@@ -121,6 +121,13 @@ pub enum ChatAction {
         folder_id: String,
         name: String,
     },
+    CreateStoryFolder(String),
+    MoveChatToFolder {
+        chat_id: String,
+        folder_id: Option<String>,
+    },
+    DeleteStoryFolder(String),
+    AutoNameChat(String),
 }
 
 pub fn attach_image_from_path(path: &Path) -> Option<ChatAttachment> {
@@ -375,14 +382,27 @@ pub fn compact_model_badge_name(raw: &str) -> String {
     let mut cut_at = stem.len();
     let mut i = 1usize;
     while i + 1 < bytes.len() {
-        if bytes[i] == b'-' || bytes[i] == b'_' {
-            let rest = &lower[i + 1..];
+        let rest = &lower[i + 1..];
+        let is_dash_or_us = bytes[i] == b'-' || bytes[i] == b'_';
+        let is_dot_quant = bytes[i] == b'.'
+            && (rest.starts_with("q2_")
+                || rest.starts_with("q3_")
+                || rest.starts_with("q4_")
+                || rest.starts_with("q5_")
+                || rest.starts_with("q6_")
+                || rest.starts_with("q8_")
+                || rest.starts_with("iq")
+                || rest.starts_with("i1")
+                || rest.starts_with("fp16")
+                || rest.starts_with("bf16"));
+        if is_dash_or_us || is_dot_quant {
             let rbytes = rest.as_bytes();
             let mut j = 0usize;
             while j < rbytes.len() && (rbytes[j].is_ascii_digit() || rbytes[j] == b'.') {
                 j += 1;
             }
-            if j > 0
+            if is_dash_or_us
+                && j > 0
                 && j < rbytes.len()
                 && (rbytes[j] == b'b' || rbytes[j] == b'm')
                 && (j + 1 == rbytes.len() || !rbytes[j + 1].is_ascii_alphanumeric())
@@ -394,6 +414,7 @@ pub fn compact_model_badge_name(raw: &str) -> String {
                 || rest.starts_with("instruct")
                 || rest.starts_with("chat")
                 || rest.starts_with("i1-")
+                || rest.starts_with("i1.")
                 || rest == "i1"
                 || rest.starts_with("q2_")
                 || rest.starts_with("q3_")
@@ -3214,8 +3235,10 @@ pub fn render_settings_panel(
                                             dirty = true;
                                         }
                                         for m in all_models.iter().filter(|m| !m.is_mmproj && !m.is_embedding) {
+                                            let short = compact_model_badge_name(&m.display_name);
                                             if ui
-                                                .selectable_value(&mut chat.load_params.draft_model_path, m.path.clone(), &m.display_name)
+                                                .selectable_value(&mut chat.load_params.draft_model_path, m.path.clone(), short)
+                                                .on_hover_text(&m.display_name)
                                                 .changed()
                                             {
                                                 dirty = true;
@@ -3468,6 +3491,18 @@ mod tests {
                 "C:\\models\\DeepSeek-R1-Distill-Qwen-14B-Q5_K_M.gguf"
             ),
             "DeepSeek-R1-Distill-Qwen"
+        );
+        assert_eq!(
+            compact_model_badge_name(
+                "nomic-ai/nomic-embed-text-v1.5-GGUF/nomic-embed-text-v1.5.Q8_0.gguf"
+            ),
+            "nomic-embed-text-v1.5"
+        );
+        assert_eq!(
+            compact_model_badge_name(
+                "mradermacher/MN-Violet-Lotus-12B-i1-GGUF/MN-Violet-Lotus-12B.i1-IQ3_M.gguf"
+            ),
+            "MN-Violet-Lotus"
         );
     }
 }
