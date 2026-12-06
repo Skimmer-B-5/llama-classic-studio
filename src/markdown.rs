@@ -1089,6 +1089,7 @@ mod tests {
 
     #[test]
     fn serif_reply_keeps_inline_code_monospace_and_real_italic_family() {
+        let _guard = theme::theme_test_guard();
         let ctx = egui::Context::default();
         theme::apply_theme(&ctx, crate::types::AppTheme::OrchordMidnight);
         let mut elements =
@@ -1116,6 +1117,7 @@ mod tests {
 
     #[test]
     fn regression_italic_followed_by_roman_preserves_space() {
+        let _guard = theme::theme_test_guard();
         let ctx = egui::Context::default();
         theme::apply_theme(&ctx, crate::types::AppTheme::OrchordLight);
         for md in ["*fiercely* No", "*fiercely*\nNo"] {
@@ -1141,6 +1143,7 @@ mod tests {
 
     #[test]
     fn regression_name_colon_followed_by_italic_preserves_space() {
+        let _guard = theme::theme_test_guard();
         let ctx = egui::Context::default();
         theme::apply_theme(&ctx, crate::types::AppTheme::OrchordMidnight);
         let md = "Geetanjali: *she* looked back quietly.";
@@ -1170,6 +1173,7 @@ mod tests {
 
     #[test]
     fn regression_nested_emphasis_preserves_spans_and_spaces() {
+        let _guard = theme::theme_test_guard();
         let ctx = egui::Context::default();
         theme::apply_theme(&ctx, crate::types::AppTheme::OrchordMidnight);
         let md = "She whispered ***never* again** and *kept **watching** silently*.";
@@ -1199,6 +1203,7 @@ mod tests {
 
     #[test]
     fn regression_wrapping_across_font_changes_preserves_spaces() {
+        let _guard = theme::theme_test_guard();
         let ctx = egui::Context::default();
         theme::apply_theme(&ctx, crate::types::AppTheme::OrchordLight);
         let md = "Geetanjali: *she paused fiercely* No word escaped *across the lantern-lit* courtyard.";

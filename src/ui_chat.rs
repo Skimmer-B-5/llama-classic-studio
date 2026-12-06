@@ -2823,7 +2823,7 @@ pub fn render_settings_panel(
         |ui| {
             ui.label(RichText::new("Settings").size(14.0).color(theme::p().text_primary));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::green_outline_button(ui, reset_lbl).clicked() {
+                if theme::outline_button(ui, reset_lbl).clicked() {
                     action = ChatAction::ResetDefaults;
                 }
             });
@@ -3016,7 +3016,7 @@ pub fn render_settings_panel(
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("GPU Acceleration").size(12.0).color(theme::p().accent_blue_pill_fg));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if theme::green_outline_button(ui, "4GB Fast Profile").clicked() {
+                                    if theme::outline_button(ui, "4GB Fast Profile").clicked() {
                                         action = ChatAction::ApplyFourGbFastProfile;
                                     }
                                 });
@@ -3342,7 +3342,7 @@ pub fn render_settings_panel(
                                     state.new_preset_name.clear();
                                 }
                             });
-                            if theme::green_outline_button(ui, "Export Preset JSON").clicked() {
+                            if theme::outline_button(ui, "Export Preset JSON").clicked() {
                                 action = ChatAction::ExportPresetJson;
                             }
                         });

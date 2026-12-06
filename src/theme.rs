@@ -1207,7 +1207,10 @@ pub fn pill_badge_bordered(
         .corner_radius(4.0)
         .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).color(fg));
+            ui.add(
+                egui::Label::new(RichText::new(text).size(11.0).color(fg))
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            );
         });
 }
 
@@ -1267,6 +1270,7 @@ pub fn indigo_button(ui: &mut Ui, label: &str) -> egui::Response {
     )
 }
 
+#[allow(dead_code)]
 pub fn green_outline_button(ui: &mut Ui, label: &str) -> egui::Response {
     let c = p();
     styled_button(
@@ -1366,6 +1370,12 @@ pub fn fit_badge_colors(fit: FitStatus) -> (Color32, Color32, Color32) {
         }
         FitStatus::TooLarge => (c.accent_red_bg, c.accent_red, c.accent_red),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn theme_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -1497,6 +1507,7 @@ mod tests {
 
     #[test]
     fn dark_theme_tokens_and_visuals_match_spec() {
+        let _guard = theme_test_guard();
         let classic = palette_for(AppTheme::LmStudioClassic);
         assert_eq!(classic.bg_main, Color32::from_rgb(0x16, 0x1B, 0x25));
         assert_eq!(classic.bg_nav, Color32::from_rgb(0x0D, 0x11, 0x16));
