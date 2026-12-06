@@ -604,6 +604,16 @@ pub fn prose_font(size: f32, prefer_serif: bool) -> FontId {
     }
 }
 
+pub fn ui_italic_family() -> FontFamily {
+    if is_orchord_theme() {
+        FontFamily::Name("ui-italic".into())
+    } else if is_claude_theme() {
+        FontFamily::Proportional
+    } else {
+        FontFamily::Proportional
+    }
+}
+
 pub fn thought_font(size: f32) -> FontId {
     if is_orchord_theme() {
         FontId::new(size, reading_italic_family())
@@ -684,6 +694,12 @@ pub fn install_fonts_for_theme(ctx: &egui::Context, kind: AppTheme) {
         "DMSans".to_owned(),
         Arc::new(FontData::from_static(include_bytes!(
             "../assets/fonts/DMSans-Regular.ttf"
+        ))),
+    );
+    fonts.font_data.insert(
+        "DMSansItalic".to_owned(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "../assets/fonts/DMSans-Italic.ttf"
         ))),
     );
     fonts.font_data.insert(
@@ -829,6 +845,14 @@ pub fn install_fonts_for_theme(ctx: &egui::Context, kind: AppTheme) {
             mono.push("SegoeUISymbol".to_owned());
         }
         mono.insert(0, "IBMPlexMono".to_owned());
+
+        fonts
+            .families
+            .insert(FontFamily::Name("ui-italic".into()), vec![
+                "DMSansItalic".to_owned(),
+                "DMSans".to_owned(),
+                "Inter".to_owned(),
+            ]);
 
         let (serif_regular, serif_italic) = if profile_code == 2 {
             ("SourceSerif4Text", "SourceSerif4TextItalic")

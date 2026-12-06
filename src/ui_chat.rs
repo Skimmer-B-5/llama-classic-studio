@@ -928,7 +928,17 @@ fn render_chat_messages(
             let total_msgs = chat.messages.len();
             let avail_w = scroll_avail_w;
             let margin_x = if avail_w > 540.0 { 24.0 } else { 10.0 };
-            let max_col_w = if theme::is_orchord_theme() { 790.0 } else { 820.0 };
+            let prose_sz = theme::chat_prose_size();
+            let ch_w = ui
+                .fonts_mut(|f| f.glyph_width(&theme::prose_font(prose_sz, true), '0'))
+                .max(prose_sz * 0.50);
+            let target_measure_w = 64.0 * ch_w;
+            let max_col_w = if theme::is_classic_theme() {
+                820.0
+            } else {
+                // ~64ch reading measure inside bubble margin (36px) + badge/actions chrome (180px)
+                (target_measure_w + 36.0 + 180.0).clamp(620.0, 920.0)
+            };
             let col_w = (avail_w - margin_x * 2.0).clamp(avail_w.min(100.0), max_col_w);
             let side_pad = ((avail_w - col_w) * 0.5).max(0.0);
 
@@ -1593,11 +1603,10 @@ fn render_message_surface_and_body(
                                 egui::Label::new(
                                     RichText::new(&think_text)
                                         .font(theme::thought_font(if theme::is_orchord_theme() {
-                                            15.0
+                                            15.5
                                         } else {
                                             13.0
                                         }))
-                                        .italics()
                                         .color(theme::p().text_primary.gamma_multiply(0.70)),
                                 )
                                 .wrap()

@@ -16,10 +16,11 @@ struct ProseBlock {
     job: egui::text::LayoutJob,
     char_len: usize,
     links: Vec<LinkSpan>,
+    prefer_serif: bool,
 }
 
 impl ProseBlock {
-    fn new(max_width: f32, rtl: bool) -> Self {
+    fn new(max_width: f32, rtl: bool, prefer_serif: bool) -> Self {
         let mut job = egui::text::LayoutJob::default();
         job.wrap.max_width = max_width;
         if rtl {
@@ -29,6 +30,7 @@ impl ProseBlock {
             job,
             char_len: 0,
             links: Vec::new(),
+            prefer_serif,
         }
     }
 
@@ -66,21 +68,40 @@ impl ProseBlock {
             p.text_primary
         };
 
-        let mut fmt = egui::TextFormat {
-            font_id: if style.mono {
-                FontId::monospace(12.5)
-            } else if style.heading > 0 {
-                theme::display_font(size)
+        let (font_id, use_synthetic_slant) = if style.mono {
+            (
+                FontId::monospace((base * 0.78).round().max(11.5)),
+                false,
+            )
+        } else if style.heading > 0 {
+            (theme::display_font(size), false)
+        } else if style.italic && theme::is_orchord_theme() {
+            let fam = if self.prefer_serif {
+                theme::reading_italic_family()
             } else {
-                FontId::proportional(size)
-            },
+                theme::ui_italic_family()
+            };
+            // Real italic static font registered per family; never apply synthetic slant.
+            (FontId::new(size, fam), false)
+        } else if self.prefer_serif && theme::has_reading_serif() {
+            let fam = theme::reading_serif_family();
+            (FontId::new(size, fam), style.italic && theme::is_claude_theme())
+        } else {
+            (
+                FontId::proportional(size),
+                style.italic && theme::is_classic_theme(),
+            )
+        };
+
+        let mut fmt = egui::TextFormat {
+            font_id,
             line_height: if style.heading == 0 {
                 Some(theme::chat_line_height())
             } else {
                 None
             },
             color,
-            italics: style.italic,
+            italics: use_synthetic_slant,
             ..Default::default()
         };
         if style.mono {
@@ -93,6 +114,7 @@ impl ProseBlock {
             fmt.strikethrough = Stroke::new(1.0, color);
         }
 
+        // Preserve leading and trailing whitespace verbatim across span transitions.
         self.job.append(text, 0.0, fmt);
         self.char_len += text.chars().count();
     }
@@ -223,7 +245,17 @@ fn find_next_url_start(s: &str) -> Option<usize> {
     }
 }
 
+#[allow(dead_code)]
 fn parse_markdown_elements(md: &str, max_width: f32, rtl: bool) -> Vec<MdElement> {
+    parse_markdown_elements_styled(md, max_width, rtl, false)
+}
+
+fn parse_markdown_elements_styled(
+    md: &str,
+    max_width: f32,
+    rtl: bool,
+    prefer_serif: bool,
+) -> Vec<MdElement> {
     let opts = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
@@ -232,10 +264,10 @@ fn parse_markdown_elements(md: &str, max_width: f32, rtl: bool) -> Vec<MdElement
     let parser = Parser::new_ext(md, opts);
 
     let mut elements = Vec::new();
-    let mut prose = ProseBlock::new(max_width, rtl);
+    let mut prose = ProseBlock::new(max_width, rtl, prefer_serif);
 
-    let mut bold = false;
-    let mut italic = false;
+    let mut bold_depth: usize = 0;
+    let mut italic_depth: usize = 0;
     let mut strikethrough = false;
     let mut heading: u8 = 0;
     let mut quote_depth: usize = 0;
@@ -255,11 +287,11 @@ fn parse_markdown_elements(md: &str, max_width: f32, rtl: bool) -> Vec<MdElement
     let mut table_headers: Vec<FinalizedProse> = Vec::new();
     let mut table_rows: Vec<Vec<FinalizedProse>> = Vec::new();
     let mut current_row: Vec<FinalizedProse> = Vec::new();
-    let mut cell_prose = ProseBlock::new(260.0, rtl);
+    let mut cell_prose = ProseBlock::new(260.0, rtl, prefer_serif);
     let mut in_table_cell = false;
 
     let flush_prose = |prose: &mut ProseBlock, elements: &mut Vec<MdElement>| {
-        let finished = std::mem::replace(prose, ProseBlock::new(max_width, rtl));
+        let finished = std::mem::replace(prose, ProseBlock::new(max_width, rtl, prefer_serif));
         if let Some(p) = finished.finalize() {
             elements.push(MdElement::Prose(p));
         }
@@ -297,17 +329,21 @@ fn parse_markdown_elements(md: &str, max_width: f32, rtl: bool) -> Vec<MdElement
                 }
                 Tag::TableCell => {
                     in_table_cell = true;
-                    cell_prose = ProseBlock::new(260.0, rtl);
+                    cell_prose = ProseBlock::new(260.0, rtl, prefer_serif);
                 }
                 Tag::Heading { level, .. } => {
                     if !prose.is_empty() {
-                        prose.ensure_trailing_newlines(2);
+                        flush_prose(&mut prose, &mut elements);
                     }
                     heading = level as u8;
                 }
                 Tag::Paragraph => {
-                    if !prose.is_empty() && list_stack.is_empty() && quote_depth == 0 {
-                        prose.ensure_trailing_newlines(2);
+                    if !in_table_cell
+                        && list_stack.is_empty()
+                        && quote_depth == 0
+                        && !prose.is_empty()
+                    {
+                        flush_prose(&mut prose, &mut elements);
                     }
                 }
                 Tag::BlockQuote(kind) => {
@@ -368,8 +404,8 @@ fn parse_markdown_elements(md: &str, max_width: f32, rtl: bool) -> Vec<MdElement
                         },
                     );
                 }
-                Tag::Strong => bold = true,
-                Tag::Emphasis => italic = true,
+                Tag::Strong => bold_depth += 1,
+                Tag::Emphasis => italic_depth += 1,
                 Tag::Strikethrough => strikethrough = true,
                 Tag::Link { dest_url, .. } => {
                     let target = if in_table_cell { &cell_prose } else { &prose };
@@ -413,26 +449,29 @@ fn parse_markdown_elements(md: &str, max_width: f32, rtl: bool) -> Vec<MdElement
                 }
                 TagEnd::TableCell => {
                     in_table_cell = false;
-                    let finalized = std::mem::replace(&mut cell_prose, ProseBlock::new(260.0, rtl))
-                        .finalize()
-                        .unwrap_or_else(|| {
-                            let mut empty = ProseBlock::new(260.0, rtl);
-                            empty.append_formatted("", InlineStyle::default());
-                            FinalizedProse {
-                                job: empty.job,
-                                links: Vec::new(),
-                            }
-                        });
+                    let finalized = std::mem::replace(
+                        &mut cell_prose,
+                        ProseBlock::new(260.0, rtl, prefer_serif),
+                    )
+                    .finalize()
+                    .unwrap_or_else(|| {
+                        let mut empty = ProseBlock::new(260.0, rtl, prefer_serif);
+                        empty.append_formatted("", InlineStyle::default());
+                        FinalizedProse {
+                            job: empty.job,
+                            links: Vec::new(),
+                        }
+                    });
                     current_row.push(finalized);
                 }
                 TagEnd::Heading(_) => {
                     heading = 0;
-                    prose.ensure_trailing_newlines(2);
+                    flush_prose(&mut prose, &mut elements);
                 }
                 TagEnd::Paragraph => {
                     if !in_table_cell {
                         if list_stack.is_empty() && quote_depth == 0 {
-                            prose.ensure_trailing_newlines(2);
+                            flush_prose(&mut prose, &mut elements);
                         } else {
                             prose.ensure_trailing_newlines(1);
                         }
@@ -440,19 +479,23 @@ fn parse_markdown_elements(md: &str, max_width: f32, rtl: bool) -> Vec<MdElement
                 }
                 TagEnd::BlockQuote(_) => {
                     quote_depth = quote_depth.saturating_sub(1);
-                    prose.ensure_trailing_newlines(if quote_depth == 0 { 2 } else { 1 });
+                    if quote_depth == 0 {
+                        flush_prose(&mut prose, &mut elements);
+                    } else {
+                        prose.ensure_trailing_newlines(1);
+                    }
                 }
                 TagEnd::List(_) => {
                     list_stack.pop();
                     if list_stack.is_empty() {
-                        prose.ensure_trailing_newlines(2);
+                        flush_prose(&mut prose, &mut elements);
                     }
                 }
                 TagEnd::Item => {
                     prose.ensure_trailing_newlines(1);
                 }
-                TagEnd::Strong => bold = false,
-                TagEnd::Emphasis => italic = false,
+                TagEnd::Strong => bold_depth = bold_depth.saturating_sub(1),
+                TagEnd::Emphasis => italic_depth = italic_depth.saturating_sub(1),
                 TagEnd::Strikethrough => strikethrough = false,
                 TagEnd::Link => {
                     if let Some((start_char, url)) = link_stack.pop() {
@@ -464,8 +507,8 @@ fn parse_markdown_elements(md: &str, max_width: f32, rtl: bool) -> Vec<MdElement
                         if target.char_len == start_char && !url.is_empty() {
                             // Link had no visible text (e.g. badge image without alt); show compact URL
                             let style = InlineStyle {
-                                bold,
-                                italic,
+                                bold: bold_depth > 0,
+                                italic: italic_depth > 0,
                                 strikethrough,
                                 heading,
                                 quote: quote_depth > 0,
@@ -498,8 +541,8 @@ fn parse_markdown_elements(md: &str, max_width: f32, rtl: bool) -> Vec<MdElement
                     }
                     let active_url = link_stack.last().map(|(_, u)| u.as_str());
                     let style = InlineStyle {
-                        bold: bold || (in_table_cell && in_table_head),
-                        italic,
+                        bold: (bold_depth > 0) || (in_table_cell && in_table_head),
+                        italic: italic_depth > 0,
                         strikethrough,
                         heading,
                         quote: quote_depth > 0,
@@ -516,8 +559,8 @@ fn parse_markdown_elements(md: &str, max_width: f32, rtl: bool) -> Vec<MdElement
             Event::Code(c) => {
                 let active_url = link_stack.last().map(|(_, u)| u.as_str());
                 let style = InlineStyle {
-                    bold: bold || (in_table_cell && in_table_head),
-                    italic,
+                    bold: (bold_depth > 0) || (in_table_cell && in_table_head),
+                    italic: italic_depth > 0,
                     strikethrough,
                     heading,
                     quote: quote_depth > 0,
@@ -529,7 +572,7 @@ fn parse_markdown_elements(md: &str, max_width: f32, rtl: bool) -> Vec<MdElement
                 } else {
                     &mut prose
                 };
-                target.append_formatted(&format!(" {c} "), style);
+                target.append_formatted(&c, style);
             }
             Event::TaskListMarker(checked) => {
                 let marker = if checked { "[x] " } else { "[ ] " };
@@ -541,7 +584,30 @@ fn parse_markdown_elements(md: &str, max_width: f32, rtl: bool) -> Vec<MdElement
                     },
                 );
             }
-            Event::SoftBreak | Event::HardBreak => {
+            Event::SoftBreak => {
+                if in_metadata {
+                    metadata_buf.push('\n');
+                } else if in_code_block {
+                    code_buf.push('\n');
+                } else if in_table_cell {
+                    cell_prose.append_formatted(" ", InlineStyle::default());
+                } else {
+                    let active_url = link_stack.last().map(|(_, u)| u.as_str());
+                    prose.append_formatted(
+                        " ",
+                        InlineStyle {
+                            bold: bold_depth > 0,
+                            italic: italic_depth > 0,
+                            strikethrough,
+                            heading,
+                            quote: quote_depth > 0,
+                            mono: false,
+                            link_url: active_url,
+                        },
+                    );
+                }
+            }
+            Event::HardBreak => {
                 if in_metadata {
                     metadata_buf.push('\n');
                 } else if in_code_block {
@@ -825,41 +891,9 @@ fn render_table_block(
         });
 }
 
-fn apply_serif_sections(prose: &mut FinalizedProse, serif_family: egui::FontFamily) {
-    for sec in &mut prose.job.sections {
-        if sec.format.font_id.family == egui::FontFamily::Proportional {
-            sec.format.font_id.family = serif_family.clone();
-        }
-    }
-}
-
-fn parse_markdown_elements_styled(
-    md: &str,
-    max_width: f32,
-    rtl: bool,
-    prefer_serif: bool,
-) -> Vec<MdElement> {
-    let mut elements = parse_markdown_elements(md, max_width, rtl);
-    if prefer_serif && theme::has_reading_serif() {
-        let serif_family = theme::reading_serif_family();
-        for el in &mut elements {
-            match el {
-                MdElement::Prose(p) => apply_serif_sections(p, serif_family.clone()),
-                MdElement::Table { headers, rows } => {
-                    for h in headers {
-                        apply_serif_sections(h, serif_family.clone());
-                    }
-                    for r in rows {
-                        for cell in r {
-                            apply_serif_sections(cell, serif_family.clone());
-                        }
-                    }
-                }
-                MdElement::Code { .. } | MdElement::Metadata(_) | MdElement::Rule => {}
-            }
-        }
-    }
-    elements
+#[allow(dead_code)]
+fn apply_serif_sections(_prose: &mut FinalizedProse, _serif_family: egui::FontFamily) {
+    // Styles and font families (reading / reading-italic) are applied per span during assembly.
 }
 
 #[allow(dead_code)]
@@ -883,41 +917,66 @@ pub fn render_message_body_styled(
 ) {
     let max_w = ui.available_width().max(40.0);
     ui.set_max_width(max_w);
+    let para_gap = theme::chat_prose_size() * 0.6;
 
     match mode {
         OutputRenderMode::Plaintext => {
-            let mut lbl = egui::Label::new(
-                RichText::new(text)
-                    .color(theme::p().text_primary)
-                    .font(theme::prose_font(theme::chat_prose_size(), prefer_serif)),
-            )
-            .wrap()
-            .selectable(true);
-            if rtl {
-                lbl = lbl.halign(egui::Align::RIGHT);
+            let paras: Vec<&str> = text.split("\n\n").collect();
+            let total = paras.len();
+            let font_id = theme::prose_font(theme::chat_prose_size(), prefer_serif);
+            let lh = theme::chat_line_height();
+            let color = theme::p().text_primary;
+            for (idx, para) in paras.into_iter().enumerate() {
+                let mut job = egui::text::LayoutJob::default();
+                job.wrap.max_width = max_w;
+                if rtl {
+                    job.halign = egui::Align::RIGHT;
+                }
+                job.append(
+                    para,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: font_id.clone(),
+                        line_height: Some(lh),
+                        color,
+                        ..Default::default()
+                    },
+                );
+                ui.add(egui::Label::new(job).selectable(true));
+                if idx + 1 < total {
+                    ui.add_space(para_gap);
+                }
             }
-            ui.add(lbl);
         }
         OutputRenderMode::Monospace => {
-            let mut lbl = egui::Label::new(
-                RichText::new(text)
-                    .font(FontId::monospace(12.5))
-                    .color(theme::p().text_primary),
-            )
-            .wrap()
-            .selectable(true);
+            let mut job = egui::text::LayoutJob::default();
+            job.wrap.max_width = max_w;
             if rtl {
-                lbl = lbl.halign(egui::Align::RIGHT);
+                job.halign = egui::Align::RIGHT;
             }
-            ui.add(lbl);
+            job.append(
+                text,
+                0.0,
+                egui::TextFormat {
+                    font_id: FontId::monospace((theme::chat_prose_size() * 0.78).round().max(11.5)),
+                    line_height: Some(theme::chat_line_height()),
+                    color: theme::p().text_primary,
+                    ..Default::default()
+                },
+            );
+            ui.add(egui::Label::new(job).selectable(true));
         }
         OutputRenderMode::Markdown => {
             let elements = parse_markdown_elements_styled(text, max_w, rtl, prefer_serif);
+            let total = elements.len();
             for (idx, el) in elements.into_iter().enumerate() {
+                let has_next = idx + 1 < total;
                 match el {
                     MdElement::Prose(prose) => {
                         render_prose_block(ui, prose);
-                        ui.add_space(4.0);
+                        if has_next {
+                            ui.add_space(para_gap);
+                        }
                     }
                     MdElement::Code { lang, code } => {
                         render_code_block(
@@ -927,11 +986,15 @@ pub fn render_message_body_styled(
                             max_w,
                             &format!("{id_salt}_code_{idx}"),
                         );
-                        ui.add_space(6.0);
+                        if has_next {
+                            ui.add_space(para_gap);
+                        }
                     }
                     MdElement::Metadata(yaml) => {
                         render_metadata_block(ui, &yaml, max_w);
-                        ui.add_space(6.0);
+                        if has_next {
+                            ui.add_space(para_gap);
+                        }
                     }
                     MdElement::Table { headers, rows } => {
                         render_table_block(
@@ -941,7 +1004,9 @@ pub fn render_message_body_styled(
                             max_w,
                             &format!("{id_salt}_tbl_{idx}"),
                         );
-                        ui.add_space(6.0);
+                        if has_next {
+                            ui.add_space(para_gap);
+                        }
                     }
                     MdElement::Rule => {
                         ui.add_space(2.0);
@@ -952,7 +1017,9 @@ pub fn render_message_body_styled(
                             y,
                             Stroke::new(1.0, theme::p().border),
                         );
-                        ui.add_space(6.0);
+                        if has_next {
+                            ui.add_space(para_gap);
+                        }
                     }
                 }
             }
@@ -962,7 +1029,7 @@ pub fn render_message_body_styled(
 
 #[cfg(test)]
 fn build_markdown_job(md: &str, max_width: f32, rtl: bool) -> egui::text::LayoutJob {
-    for el in parse_markdown_elements(md, max_width, rtl) {
+    for el in parse_markdown_elements_styled(md, max_width, rtl, false) {
         if let MdElement::Prose(p) = el {
             return p.job;
         }
@@ -973,16 +1040,29 @@ fn build_markdown_job(md: &str, max_width: f32, rtl: bool) -> egui::text::Layout
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::epaint::text::ByteRangeExt;
 
     #[test]
     fn layout_job_sections_stay_in_bounds() {
         let md = "Hello **world**!\n\nSecond paragraph with `code`.\n\n- item 1\n- item 2\n";
-        let job = build_markdown_job(md, 400.0, false);
-        assert!(!job.text.ends_with('\n'));
-        for sec in &job.sections {
-            assert!(sec.byte_range.start <= sec.byte_range.end);
-            assert!(sec.byte_range.end <= egui::text::ByteIndex(job.text.len()));
-            let _ = &job.text[sec.byte_range.start.0..sec.byte_range.end.0];
+        let elements = parse_markdown_elements_styled(md, 400.0, false, true);
+        let jobs: Vec<_> = elements
+            .into_iter()
+            .filter_map(|e| match e {
+                MdElement::Prose(p) => Some(p.job),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(jobs.len(), 3, "expected one LayoutJob per paragraph/list block");
+        assert_eq!(jobs[0].text, "Hello world!");
+        assert_eq!(jobs[1].text, "Second paragraph with code.");
+        for job in &jobs {
+            assert!(!job.text.ends_with('\n'));
+            for sec in &job.sections {
+                assert!(sec.byte_range.start <= sec.byte_range.end);
+                assert!(sec.byte_range.end <= egui::text::ByteIndex(job.text.len()));
+                let _ = &job.text[sec.byte_range.start.0..sec.byte_range.end.0];
+            }
         }
     }
 
@@ -993,11 +1073,12 @@ mod tests {
         assert!(matches!(elements.first(), Some(MdElement::Metadata(_))));
         let prose = elements
             .iter()
-            .find_map(|e| match e {
+            .filter_map(|e| match e {
                 MdElement::Prose(p) => Some(p),
                 _ => None,
             })
-            .expect("expected prose block");
+            .nth(1)
+            .expect("expected list prose block after heading");
         assert!(prose.job.text.contains("1. First Repo"));
         assert!(prose.job.text.contains("2. Second https://example.com/docs"));
         assert_eq!(prose.links.len(), 2);
@@ -1007,22 +1088,147 @@ mod tests {
     }
 
     #[test]
-    fn serif_rewrite_keeps_inline_code_monospace() {
-        let mut elements = parse_markdown_elements("Reply with **serif** and `mono_code`.", 400.0, false);
-        let Some(MdElement::Prose(mut prose)) = elements.pop() else {
+    fn serif_reply_keeps_inline_code_monospace_and_real_italic_family() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx, crate::types::AppTheme::OrchordMidnight);
+        let mut elements =
+            parse_markdown_elements_styled("Reply with *italic* **serif** and `mono_code`.", 400.0, false, true);
+        let Some(MdElement::Prose(prose)) = elements.pop() else {
             panic!("expected prose block");
         };
-        let serif_family = egui::FontFamily::Name("OrchordReading".into());
-        apply_serif_sections(&mut prose, serif_family.clone());
+        assert_eq!(prose.job.text, "Reply with italic serif and mono_code.");
         assert!(prose
             .job
             .sections
             .iter()
-            .any(|s| s.format.font_id.family == serif_family));
+            .any(|s| s.format.font_id.family == theme::reading_serif_family()));
+        assert!(prose
+            .job
+            .sections
+            .iter()
+            .any(|s| s.format.font_id.family == theme::reading_italic_family() && !s.format.italics));
         assert!(prose
             .job
             .sections
             .iter()
             .any(|s| s.format.font_id.family == egui::FontFamily::Monospace));
+    }
+
+    #[test]
+    fn regression_italic_followed_by_roman_preserves_space() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx, crate::types::AppTheme::OrchordLight);
+        for md in ["*fiercely* No", "*fiercely*\nNo"] {
+            let job = build_markdown_job(md, 500.0, false);
+            assert_eq!(job.text, "fiercely No", "failed on `{md}`");
+            let mut elements = parse_markdown_elements_styled(md, 500.0, false, true);
+            let Some(MdElement::Prose(p)) = elements.pop() else {
+                panic!("expected prose");
+            };
+            assert_eq!(p.job.text, "fiercely No");
+            let galley = ctx.fonts_mut(|f| f.layout_job(p.job));
+            assert_eq!(galley.text(), "fiercely No");
+            let y_glyph = &galley.rows[0].row.glyphs[7];
+            let space_glyph = &galley.rows[0].row.glyphs[8];
+            let n_glyph = &galley.rows[0].row.glyphs[9];
+            assert_eq!(space_glyph.chr, ' ');
+            assert!(
+                n_glyph.pos.x > y_glyph.max_x() + 1.0,
+                "space collapsed between italic and roman"
+            );
+        }
+    }
+
+    #[test]
+    fn regression_name_colon_followed_by_italic_preserves_space() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx, crate::types::AppTheme::OrchordMidnight);
+        let md = "Geetanjali: *she* looked back quietly.";
+        let mut elements = parse_markdown_elements_styled(md, 500.0, false, true);
+        let Some(MdElement::Prose(p)) = elements.pop() else {
+            panic!("expected prose");
+        };
+        assert_eq!(p.job.text, "Geetanjali: she looked back quietly.");
+        assert_eq!(p.job.sections.len(), 3);
+        assert_eq!(&p.job.text[p.job.sections[0].byte_range.as_usize()], "Geetanjali: ");
+        assert_eq!(&p.job.text[p.job.sections[1].byte_range.as_usize()], "she");
+        assert_eq!(
+            p.job.sections[1].format.font_id.family,
+            theme::reading_italic_family()
+        );
+        assert!(!p.job.sections[1].format.italics);
+        let galley = ctx.fonts_mut(|f| f.layout_job(p.job));
+        assert_eq!(galley.text(), "Geetanjali: she looked back quietly.");
+        let colon_g = &galley.rows[0].row.glyphs[10];
+        let sp_g = &galley.rows[0].row.glyphs[11];
+        let s_g = &galley.rows[0].row.glyphs[12];
+        assert_eq!(colon_g.chr, ':');
+        assert_eq!(sp_g.chr, ' ');
+        assert_eq!(s_g.chr, 's');
+        assert!(s_g.pos.x > colon_g.max_x() + 1.0);
+    }
+
+    #[test]
+    fn regression_nested_emphasis_preserves_spans_and_spaces() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx, crate::types::AppTheme::OrchordMidnight);
+        let md = "She whispered ***never* again** and *kept **watching** silently*.";
+        let mut elements = parse_markdown_elements_styled(md, 520.0, false, true);
+        let Some(MdElement::Prose(p)) = elements.pop() else {
+            panic!("expected prose");
+        };
+        assert_eq!(
+            p.job.text,
+            "She whispered never again and kept watching silently."
+        );
+        let has_silently_italic = p.job.sections.iter().any(|s| {
+            let sub = &p.job.text[s.byte_range.as_usize()];
+            sub.contains("silently")
+                && s.format.font_id.family == theme::reading_italic_family()
+                && !s.format.italics
+        });
+        assert!(has_silently_italic, "outer italic lost after inner bold close");
+        let has_never_italic = p.job.sections.iter().any(|s| {
+            let sub = &p.job.text[s.byte_range.as_usize()];
+            sub.contains("never")
+                && s.format.font_id.family == theme::reading_italic_family()
+                && s.format.color == theme::p().heading_fg
+        });
+        assert!(has_never_italic, "triple emphasis missing bold color + real italic");
+    }
+
+    #[test]
+    fn regression_wrapping_across_font_changes_preserves_spaces() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx, crate::types::AppTheme::OrchordLight);
+        let md = "Geetanjali: *she paused fiercely* No word escaped *across the lantern-lit* courtyard.";
+        let mut elements = parse_markdown_elements_styled(md, 210.0, false, true);
+        let Some(MdElement::Prose(p)) = elements.pop() else {
+            panic!("expected prose");
+        };
+        let expected = "Geetanjali: she paused fiercely No word escaped across the lantern-lit courtyard.";
+        assert_eq!(p.job.text, expected);
+        let galley = ctx.fonts_mut(|f| f.layout_job(p.job));
+        assert!(galley.rows.len() >= 3, "expected multiple wrapped lines at 210px width");
+        let row_strings: Vec<String> = galley
+            .rows
+            .iter()
+            .map(|r| r.row.glyphs.iter().map(|g| g.chr).collect::<String>())
+            .collect();
+        let rejoined_words: Vec<&str> = row_strings
+            .iter()
+            .flat_map(|s| s.split_whitespace())
+            .collect();
+        let expected_words: Vec<&str> = expected.split_whitespace().collect();
+        assert_eq!(
+            rejoined_words, expected_words,
+            "wrapped rows altered words/boundaries: {row_strings:?}"
+        );
+        // Ensure zero merged words across font-family boundaries on any row
+        let raw_joined = row_strings.join(" ");
+        assert!(!raw_joined.contains("Geetanjali:she"));
+        assert!(!raw_joined.contains("fiercelyNo"));
+        assert!(!raw_joined.contains("escapedacross"));
+        assert!(!raw_joined.contains("lantern-litcourtyard"));
     }
 }
