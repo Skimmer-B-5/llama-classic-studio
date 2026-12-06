@@ -439,31 +439,23 @@ fn render_tab_body(
                 let mut theme_cards = vec![
                     (
                         AppTheme::OrchordMidnight,
-                        "Orchord Midnight (Default)",
-                        "Obsidian-midnight studio (#0D1017), luminous cyan-indigo accents (#467BF6), Instrument Sans UI + Newsreader serif replies + Fraunces headings + Commit Mono stats.",
-                        Color32::from_rgb(0x0D, 0x10, 0x17),
-                        Color32::from_rgb(0x46, 0x7B, 0xF6),
+                        "Orchord Dark (Default)",
+                        "Warm charcoal canvas (#1C1B19), softly elevated card bubbles (#242320), indigo-lavender accents (#8A93F0), DM Sans UI + Source Serif 4 SmText replies + IBM Plex Mono stats.",
                     ),
                     (
                         AppTheme::OrchordLight,
-                        "Orchord White",
-                        "Crisp gallery white canvas (#FFFFFF), slate ink typography, cobalt-indigo orchid accents (#2563EB), Instrument Sans + Newsreader + Fraunces + Commit Mono.",
-                        Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                        Color32::from_rgb(0x25, 0x63, 0xEB),
+                        "Orchord Light",
+                        "Warm paper canvas (#F5F2EB), parchment sidebar & rail (#EDE9E0), soft ivory cards (#FAF8F3), indigo accent (#4B55C8), DM Sans UI + Source Serif 4 Text replies.",
                     ),
                     (
                         AppTheme::OrchordMidnightBlue,
                         "Orchord Midnight Blue (Gradient)",
-                        "Atmospheric multi-stop midnight blue gradient canvas (#050C1F -> #11265A), translucent navy glass cards, electric cyan highlights, full Orchord font stack.",
-                        Color32::from_rgb(0x0A, 0x17, 0x3B),
-                        Color32::from_rgb(0x38, 0xCA, 0xFF),
+                        "Atmospheric multi-stop midnight blue gradient canvas, translucent navy cards, sky-blue highlights, Orchord typography stack.",
                     ),
                     (
                         AppTheme::LmStudioClassic,
                         "LM Studio Classic",
-                        "Original slate blue-grey workspace (#161B25), compact Inter/Segoe UI typography, high information density, blue/indigo controls.",
-                        Color32::from_rgb(0x16, 0x1B, 0x25),
-                        Color32::from_rgb(0x31, 0x59, 0xD7),
+                        "Original slate blue-grey workspace, compact Inter typography, high information density.",
                     ),
                 ];
 
@@ -473,20 +465,18 @@ fn render_tab_body(
                     theme_cards.push((
                         AppTheme::ClaudeDark,
                         "Claude Dark (Easter Egg)",
-                        "Warm charcoal canvas (#181817), terracotta highlights (#D97757), Anthropic typography stack & Ollama llama mascot.",
-                        Color32::from_rgb(0x18, 0x18, 0x17),
-                        Color32::from_rgb(0xD9, 0x77, 0x57),
+                        "Warm charcoal canvas, terracotta highlights, Anthropic typography stack & Ollama llama mascot.",
                     ));
                     theme_cards.push((
                         AppTheme::ClaudeLight,
                         "Claude Light (Easter Egg)",
-                        "Warm cream ivory (#FAF9F5), parchment sidebars, restrained terracotta (#C96442), Anthropic typography stack & Ollama llama mascot.",
-                        Color32::from_rgb(0xFA, 0xF9, 0xF5),
-                        Color32::from_rgb(0xC9, 0x64, 0x42),
+                        "Warm cream ivory, parchment sidebars, restrained terracotta, Anthropic typography stack & Ollama llama mascot.",
                     ));
                 }
 
-                for (kind, title, desc, bg_swatch, acc_swatch) in theme_cards {
+                for (kind, title, desc) in theme_cards {
+                    let pal = theme::palette_for(kind);
+                    let (bg_swatch, acc_swatch) = (pal.bg_main, pal.accent_blue);
                     let active = prefs.theme == kind;
                     let card_resp = Frame::new()
                         .fill(if active {

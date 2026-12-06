@@ -1,7 +1,7 @@
 use crate::theme;
 use crate::types::{ChatSession, Role};
 use chrono::Timelike;
-use egui::{vec2, Align, Color32, Frame, Layout, RichText, ScrollArea, Stroke, Ui};
+use egui::{vec2, Align, Frame, Layout, RichText, ScrollArea, Stroke, Ui};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -598,7 +598,7 @@ pub fn render_stats_page(
                                 egui::Button::new(
                                     RichText::new("Confirm Reset")
                                         .size(12.0)
-                                        .color(Color32::WHITE),
+                                        .color(theme::p().text_on_danger),
                                 )
                                 .fill(theme::p().accent_red)
                                 .corner_radius(4),

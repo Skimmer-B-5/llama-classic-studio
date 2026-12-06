@@ -167,6 +167,7 @@ impl Drop for StudioApp {
 impl StudioApp {
     pub fn new(cc: &eframe::CreationContext<'_>, launch: LaunchOptions) -> Self {
         let mut prefs = load_preferences();
+        theme::set_chat_typography(prefs.chat_font_size, prefs.chat_line_height_mult);
         theme::apply_theme(&cc.egui_ctx, prefs.theme);
         egui_extras::install_image_loaders(&cc.egui_ctx);
 
@@ -267,6 +268,7 @@ impl StudioApp {
         let initial_nav = launch.initial_page.unwrap_or(prefs.startup_page);
         if let Some(theme_override) = launch.theme {
             prefs.theme = theme_override;
+            theme::set_chat_typography(prefs.chat_font_size, prefs.chat_line_height_mult);
             theme::apply_theme(&cc.egui_ctx, prefs.theme);
         }
         let screenshot_start = launch
@@ -661,6 +663,10 @@ impl StudioApp {
             SettingsAction::ResetPrefsToDefaults => {
                 self.prefs = AppPreferences::default();
                 save_preferences(&self.prefs);
+                theme::set_chat_typography(
+                    self.prefs.chat_font_size,
+                    self.prefs.chat_line_height_mult,
+                );
                 theme::apply_theme(ctx, self.prefs.theme);
                 self.set_toast("Reset application preferences to defaults");
             }
@@ -2626,20 +2632,15 @@ impl StudioApp {
                                     bar_rect.min + egui::vec2(1.0, 1.0),
                                     egui::vec2(fill_w, (bar_rect.height() - 2.0).max(1.0)),
                                 );
-                                let dark_blue = if theme::p().is_dark {
-                                    Color32::from_rgb(0x1D, 0x3D, 0x8F)
-                                } else {
-                                    theme::p().selected_blue
-                                };
-                                p.rect_filled(fill_rect, 3.0, dark_blue);
+                                p.rect_filled(fill_rect, 3.0, theme::p().progress_fill);
                             }
                             let lbl = if downloading_now > 0 {
                                 format!("Downloading  {pct_int}%")
                             } else {
                                 format!("Paused  {pct_int}%")
                             };
-                            let text_col = if theme::p().is_dark || pct >= 0.45 {
-                                Color32::WHITE
+                            let text_col = if pct >= 0.45 {
+                                theme::p().progress_fg
                             } else {
                                 theme::p().text_primary
                             };
@@ -2768,21 +2769,13 @@ impl StudioApp {
                     ] {
                         let active = self.nav == tab;
                         let fill = if active {
-                            theme::p().selected_blue
+                            theme::p().selected_chat_bg
                         } else {
                             Color32::TRANSPARENT
                         };
-                        let stroke = if active {
-                            Stroke::new(1.0, theme::p().accent_blue)
-                        } else {
-                            Stroke::NONE
-                        };
+                        let stroke = Stroke::NONE;
                         let tint = if active {
-                            if theme::p().is_dark {
-                                theme::p().text_primary
-                            } else {
-                                theme::p().accent_blue
-                            }
+                            theme::p().accent_blue
                         } else {
                             theme::p().text_secondary
                         };
@@ -3677,9 +3670,9 @@ impl StudioApp {
         let layer = egui::LayerId::new(egui::Order::Foreground, reticle_id);
         let p = ctx.layer_painter(layer);
         let c = self.middle_scroll.origin;
-        p.circle_filled(c, 13.0, Color32::from_black_alpha(175));
-        p.circle_stroke(c, 13.0, Stroke::new(1.5, theme::p().accent_blue_pill_fg));
-        p.circle_filled(c, 2.2, Color32::WHITE);
+        p.circle_filled(c, 13.0, theme::p().overlay_scrim);
+        p.circle_stroke(c, 13.0, Stroke::new(1.5, theme::p().accent_blue));
+        p.circle_filled(c, 2.2, theme::p().text_primary);
         let up_col = if scroll_y > 0.0 {
             theme::p().accent_blue_pill_fg
         } else {
