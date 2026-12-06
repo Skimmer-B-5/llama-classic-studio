@@ -3391,8 +3391,7 @@ impl StudioApp {
                     (313.0, 295.0, 350.0)
                 };
 
-                let bench_t0 = std::time::Instant::now();
-        let ctx = ui.ctx().clone();
+                let ctx = ui.ctx().clone();
                 let chats_t = if self.screenshot_out.is_some() {
                     if self.show_chats_sidebar { 1.0 } else { 0.0 }
                 } else {
@@ -3436,8 +3435,7 @@ impl StudioApp {
                                 &active_id,
                                 &mut self.sidebar_story_ui,
                             );
-                            let bench_t0 = std::time::Instant::now();
-        let ctx = ui.ctx().clone();
+                            let ctx = ui.ctx().clone();
                             self.handle_chat_action(&ctx, act);
                         }
                     });
@@ -3493,8 +3491,7 @@ impl StudioApp {
                                 &all_models,
                                 &mut self.chat_ui,
                             );
-                            let bench_t0 = std::time::Instant::now();
-        let ctx = ui.ctx().clone();
+                            let ctx = ui.ctx().clone();
                             self.handle_chat_action(&ctx, act);
                         }
                     });
@@ -3540,8 +3537,7 @@ impl StudioApp {
                             self.prefs.render_mode = render_mode;
                             save_preferences(&self.prefs);
                         }
-                        let bench_t0 = std::time::Instant::now();
-        let ctx = ui.ctx().clone();
+                        let ctx = ui.ctx().clone();
                         self.handle_chat_action(&ctx, act);
                     });
             }
@@ -3662,8 +3658,7 @@ impl StudioApp {
                         if tab_opacity < 0.999 {
                             ui.multiply_opacity(tab_opacity);
                         }
-                        let bench_t0 = std::time::Instant::now();
-        let ctx = ui.ctx().clone();
+                        let ctx = ui.ctx().clone();
                         let models = self.local_models.clone();
                         let act = render_app_settings(
                             ui,
