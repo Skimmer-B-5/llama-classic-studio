@@ -1969,9 +1969,17 @@ impl StudioApp {
                 if text.is_empty() && atts.is_empty() {
                     return;
                 }
-                self.chat_ui.input_text.clear();
-
                 let idx = self.active_chat_index();
+                if self.chat_ui.input_role == Role::User
+                    && let Err(err) = crate::server::validate_structured_output(
+                        self.chats[idx].inference_params.structured_output_mode,
+                        &self.chats[idx].inference_params.structured_output_spec,
+                    )
+                {
+                    self.set_toast(err);
+                    return;
+                }
+                self.chat_ui.input_text.clear();
                 let next_id = self.chats[idx].messages.iter().map(|m| m.id).max().unwrap_or(0) + 1;
                 let now = chrono::Utc::now().timestamp_millis();
 
@@ -2052,6 +2060,13 @@ impl StudioApp {
             }
             ChatAction::ContinueLast => {
                 let idx = self.active_chat_index();
+                if let Err(err) = crate::server::validate_structured_output(
+                    self.chats[idx].inference_params.structured_output_mode,
+                    &self.chats[idx].inference_params.structured_output_spec,
+                ) {
+                    self.set_toast(err);
+                    return;
+                }
                 if let Some(last) = self.chats[idx].messages.last()
                     && last.role == Role::Assistant
                 {
@@ -2072,6 +2087,13 @@ impl StudioApp {
             }
             ChatAction::RegenerateFrom(msg_id) => {
                 let idx = self.active_chat_index();
+                if let Err(err) = crate::server::validate_structured_output(
+                    self.chats[idx].inference_params.structured_output_mode,
+                    &self.chats[idx].inference_params.structured_output_spec,
+                ) {
+                    self.set_toast(err);
+                    return;
+                }
                 if let Some(pos) = self.chats[idx].messages.iter().position(|m| m.id == msg_id) {
                     self.chats[idx].messages.truncate(pos + 1);
                     let snapshot = {
@@ -2112,6 +2134,13 @@ impl StudioApp {
                 preset,
             } => {
                 let idx = self.active_chat_index();
+                if let Err(err) = crate::server::validate_structured_output(
+                    self.chats[idx].inference_params.structured_output_mode,
+                    &self.chats[idx].inference_params.structured_output_spec,
+                ) {
+                    self.set_toast(err);
+                    return;
+                }
                 if let Some(pos) = self.chats[idx].messages.iter().position(|m| m.id == msg_id)
                     && self.chats[idx].messages[pos].role == Role::Assistant
                 {

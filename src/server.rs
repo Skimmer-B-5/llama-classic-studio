@@ -555,6 +555,36 @@ pub fn format_raw_prompt(
 }
 
 /// Builds the OpenAI-compatible `/v1/chat/completions` JSON payload for this chat.
+pub fn validate_structured_output(
+    mode: StructuredOutputMode,
+    spec: &str,
+) -> Result<(), String> {
+    let trimmed = spec.trim();
+    match mode {
+        StructuredOutputMode::None => Ok(()),
+        StructuredOutputMode::JsonSchema => {
+            if trimmed.is_empty() {
+                return Err("JSON Schema cannot be empty when JSON Schema mode is selected.".into());
+            }
+            let val: Value = serde_json::from_str(trimmed)
+                .map_err(|e| format!("Invalid JSON Schema: {e}"))?;
+            if !val.is_object() && !val.is_boolean() {
+                return Err("JSON Schema must be a JSON object or boolean schema.".into());
+            }
+            Ok(())
+        }
+        StructuredOutputMode::Gbnf => {
+            if trimmed.is_empty() {
+                return Err("GBNF grammar cannot be empty when GBNF mode is selected.".into());
+            }
+            if !trimmed.contains("::=") {
+                return Err("GBNF grammar must contain at least one `::=` rule (e.g. root ::= ...).".into());
+            }
+            Ok(())
+        }
+    }
+}
+
 pub fn build_chat_api_payload(
     chat: &ChatSession,
     messages: &[(Role, String, Vec<ChatAttachment>)],
@@ -637,6 +667,30 @@ pub fn build_chat_api_payload(
         if continue_last {
             obj.insert("continue_final_message".to_string(), json!(true));
             obj.insert("add_generation_prompt".to_string(), json!(false));
+        }
+        match inf.structured_output_mode {
+            StructuredOutputMode::None => {}
+            StructuredOutputMode::JsonSchema => {
+                if let Ok(schema_val) = serde_json::from_str::<Value>(inf.structured_output_spec.trim()) {
+                    obj.insert(
+                        "response_format".to_string(),
+                        json!({
+                            "type": "json_schema",
+                            "json_schema": {
+                                "name": "structured_output",
+                                "strict": true,
+                                "schema": schema_val,
+                            }
+                        }),
+                    );
+                }
+            }
+            StructuredOutputMode::Gbnf => {
+                let g = inf.structured_output_spec.trim();
+                if !g.is_empty() {
+                    obj.insert("grammar".to_string(), json!(g));
+                }
+            }
         }
     }
     b
