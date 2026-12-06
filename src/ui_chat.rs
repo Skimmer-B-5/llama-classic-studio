@@ -3610,7 +3610,6 @@ mod tests {
         // Shift+Enter should NOT be treated as plain Enter
         let ctx = egui::Context::default();
         let mut shift_enter_raw = egui::RawInput::default();
-        shift_enter_raw.modifiers = egui::Modifiers::SHIFT;
         shift_enter_raw.events.push(egui::Event::Key {
             key: egui::Key::Enter,
             physical_key: None,
@@ -3620,6 +3619,7 @@ mod tests {
         });
         let mut plain_on_shift = true;
         let _ = ctx.run_ui(shift_enter_raw, |ui| {
+            ui.ctx().input_mut(|i| i.modifiers = egui::Modifiers::SHIFT);
             plain_on_shift = ui.input(is_plain_enter);
         });
         assert!(!plain_on_shift);
