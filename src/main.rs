@@ -110,6 +110,21 @@ where
             i += 1;
             continue;
         }
+        if arg == "--bench-profile" {
+            launch.bench_profile = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--bench-out" && i + 1 < args.len() {
+            launch.bench_out = Some(args[i + 1].clone());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--bench-out=") {
+            launch.bench_out = Some(val.to_string());
+            i += 1;
+            continue;
+        }
         if arg == "--scale" && i + 1 < args.len() {
             if let Ok(s) = args[i + 1].parse::<f32>()
                 && (0.5..=3.0).contains(&s)
