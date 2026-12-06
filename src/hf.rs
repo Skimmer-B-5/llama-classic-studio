@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -548,7 +549,8 @@ pub fn start_model_download(
     // Reuse an existing matching task instead of spawning duplicate concurrent writers to the same file.
     let mut existing_action: Option<(u64, u64, String, HfModelFile, String, Arc<tokio::sync::Mutex<()>>)> = None;
     let mut already_active_id: Option<u64> = None;
-    if let Ok(mut guard) = tasks.lock() {
+    {
+        let mut guard = tasks.lock();
         if let Some(existing) = guard
             .iter_mut()
             .find(|t| t.repo_id == repo_id && t.label == file.label && t.models_root == models_root)
@@ -635,9 +637,7 @@ pub fn resume_model_download(
     task_id: u64,
 ) {
     let info = {
-        let Ok(mut guard) = tasks.lock() else {
-            return;
-        };
+        let mut guard = tasks.lock();
         let Some(task) = guard.iter_mut().find(|t| t.id == task_id) else {
             return;
         };
@@ -660,8 +660,8 @@ pub fn resume_model_download(
 }
 
 pub fn pause_model_download(tasks: &Arc<Mutex<Vec<DownloadTask>>>, task_id: u64) {
-    if let Ok(mut guard) = tasks.lock()
-        && let Some(t) = guard.iter_mut().find(|t| t.id == task_id)
+    let mut guard = tasks.lock();
+    if let Some(t) = guard.iter_mut().find(|t| t.id == task_id)
         && t.state == DownloadState::Downloading
     {
         t.state = DownloadState::Paused;
@@ -671,9 +671,7 @@ pub fn pause_model_download(tasks: &Arc<Mutex<Vec<DownloadTask>>>, task_id: u64)
 
 pub fn stop_model_download(tasks: &Arc<Mutex<Vec<DownloadTask>>>, task_id: u64) {
     let cleanup = {
-        let Ok(mut guard) = tasks.lock() else {
-            return;
-        };
+        let mut guard = tasks.lock();
         let Some(t) = guard.iter_mut().find(|t| t.id == task_id) else {
             return;
         };
@@ -699,15 +697,13 @@ pub fn stop_model_download(tasks: &Arc<Mutex<Vec<DownloadTask>>>, task_id: u64) 
 
 pub fn remove_download_task(tasks: &Arc<Mutex<Vec<DownloadTask>>>, task_id: u64) {
     stop_model_download(tasks, task_id);
-    if let Ok(mut guard) = tasks.lock() {
-        guard.retain(|t| t.id != task_id);
-    }
+    tasks.lock().retain(|t| t.id != task_id);
 }
 
 pub fn clear_inactive_downloads(tasks: &Arc<Mutex<Vec<DownloadTask>>>) {
-    if let Ok(mut guard) = tasks.lock() {
-        guard.retain(|t| matches!(t.state, DownloadState::Downloading | DownloadState::Paused));
-    }
+    tasks
+        .lock()
+        .retain(|t| matches!(t.state, DownloadState::Downloading | DownloadState::Paused));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -755,13 +751,14 @@ fn spawn_download_worker(
             }
         }
         let mut cumulative_done: u64 = 0;
-        if pre_existing > 0
-            && let Ok(mut guard) = tasks.lock()
-            && let Some(t) = guard
+        if pre_existing > 0 {
+            let mut guard = tasks.lock();
+            if let Some(t) = guard
                 .iter_mut()
                 .find(|x| x.id == task_id && x.worker_gen == worker_gen)
-        {
-            t.downloaded_bytes = pre_existing;
+            {
+                t.downloaded_bytes = pre_existing;
+            }
         }
         let mut speed_window_start = Instant::now();
         let mut speed_window_bytes: u64 = 0;
@@ -900,14 +897,13 @@ fn spawn_download_worker(
                 && let Some(clen) = resp.content_length()
             {
                 let real_total = if append { existing + clen } else { clen };
-                if let Ok(mut guard) = tasks.lock()
-                    && let Some(t) = guard
-                        .iter_mut()
-                        .find(|x| x.id == task_id && x.worker_gen == worker_gen)
+                let mut guard = tasks.lock();
+                if let Some(t) = guard
+                    .iter_mut()
+                    .find(|x| x.id == task_id && x.worker_gen == worker_gen)
+                    && t.total_bytes == 0
                 {
-                    if t.total_bytes == 0 {
-                        t.total_bytes = real_total;
-                    }
+                    t.total_bytes = real_total;
                 }
             }
 
@@ -970,10 +966,10 @@ fn spawn_download_worker(
                                 speed_window_bytes = 0;
                             }
                         }
-                        if let Ok(mut guard) = tasks.lock()
-                            && let Some(t) = guard
-                                .iter_mut()
-                                .find(|x| x.id == task_id && x.worker_gen == worker_gen)
+                        let mut guard = tasks.lock();
+                        if let Some(t) = guard
+                            .iter_mut()
+                            .find(|x| x.id == task_id && x.worker_gen == worker_gen)
                         {
                             t.downloaded_bytes = cumulative_done;
                             t.speed_bps = ewma_speed_bps;
@@ -1009,15 +1005,17 @@ fn spawn_download_worker(
             }
         }
 
-        if let Ok(mut guard) = tasks.lock()
-            && let Some(t) = guard
+        {
+            let mut guard = tasks.lock();
+            if let Some(t) = guard
                 .iter_mut()
                 .find(|x| x.id == task_id && x.worker_gen == worker_gen)
-            && t.state == DownloadState::Downloading
-        {
-            t.state = DownloadState::Completed;
-            t.downloaded_bytes = t.total_bytes.max(cumulative_done);
-            t.speed_bps = 0.0;
+                && t.state == DownloadState::Downloading
+            {
+                t.state = DownloadState::Completed;
+                t.downloaded_bytes = t.total_bytes.max(cumulative_done);
+                t.speed_bps = 0.0;
+            }
         }
     });
 }
@@ -1035,9 +1033,7 @@ fn poll_worker_control(
     id: u64,
     worker_gen: u64,
 ) -> WorkerControl {
-    let Ok(guard) = tasks.lock() else {
-        return WorkerControl::Cancelled;
-    };
+    let guard = tasks.lock();
     let Some(t) = guard.iter().find(|t| t.id == id) else {
         return WorkerControl::Cancelled;
     };
@@ -1062,9 +1058,8 @@ fn mark_failed_if_gen(
     worker_gen: u64,
     msg: String,
 ) {
-    if let Ok(mut g) = tasks.lock()
-        && let Some(t) = g.iter_mut().find(|t| t.id == id && t.worker_gen == worker_gen)
-    {
+    let mut g = tasks.lock();
+    if let Some(t) = g.iter_mut().find(|t| t.id == id && t.worker_gen == worker_gen) {
         t.state = DownloadState::Failed;
         t.speed_bps = 0.0;
         t.error = Some(msg);
@@ -1223,7 +1218,7 @@ mod tests {
             fit_status: FitStatus::FullGpuOffload,
         };
         {
-            let mut g = tasks.lock().unwrap();
+            let mut g = tasks.lock();
             g.push(DownloadTask::new(
                 1,
                 "org/demo".into(),
@@ -1241,12 +1236,12 @@ mod tests {
         // Resume paused task via Range request -> completes cleanly & merges HELLO_ + WORLD
         resume_model_download(&rt, Arc::clone(&tasks), 1);
         for _ in 0..80 {
-            if tasks.lock().unwrap()[0].state == DownloadState::Completed {
+            if tasks.lock()[0].state == DownloadState::Completed {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        assert_eq!(tasks.lock().unwrap()[0].state, DownloadState::Completed);
+        assert_eq!(tasks.lock()[0].state, DownloadState::Completed);
         let merged = fs::read(repo_dir.join("model.gguf")).unwrap();
         assert_eq!(&merged, b"HELLO_WORLD");
         let _ = rt.block_on(srv);
@@ -1256,7 +1251,7 @@ mod tests {
         assert_eq!(part2.file_name().unwrap().to_str().unwrap(), "other.v1.5.gguf.part");
         fs::write(&part2, b"PARTIAL").unwrap();
         {
-            let mut g = tasks.lock().unwrap();
+            let mut g = tasks.lock();
             g.push(DownloadTask::new(
                 2,
                 "org/demo".into(),
@@ -1280,11 +1275,11 @@ mod tests {
             ));
         }
         pause_model_download(&tasks, 2);
-        assert_eq!(tasks.lock().unwrap()[1].state, DownloadState::Paused);
+        assert_eq!(tasks.lock()[1].state, DownloadState::Paused);
         assert!(part2.exists());
 
         stop_model_download(&tasks, 2);
-        assert_eq!(tasks.lock().unwrap()[1].state, DownloadState::Cancelled);
+        assert_eq!(tasks.lock()[1].state, DownloadState::Cancelled);
         assert!(!part2.exists());
 
         // Deduplicated start_model_download returns existing task id rather than cloning

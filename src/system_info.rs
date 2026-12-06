@@ -1,7 +1,8 @@
 use crate::types::SystemTelemetry;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::Duration;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
@@ -113,20 +114,20 @@ pub fn spawn_telemetry_poller(state: Arc<Mutex<SystemTelemetry>>) {
                 .unwrap_or(0.0);
             let cpu_percent = sys.global_cpu_usage();
 
-            if let Ok(mut guard) = state.lock() {
-                guard.ram_total_gb = ram_total_gb;
-                guard.ram_used_gb = ram_used_gb;
-                guard.app_ram_mb = app_ram_mb;
-                guard.cpu_percent = cpu_percent;
-                if let Some((name, used, total, util)) = &cached_gpu {
-                    guard.gpu_name = name.clone();
-                    guard.vram_used_mb = *used;
-                    guard.vram_total_mb = *total;
-                    guard.gpu_load_percent = *util;
-                } else if cached_win_gpu_util.is_some() {
-                    guard.gpu_load_percent = cached_win_gpu_util;
-                }
+            let mut guard = state.lock();
+            guard.ram_total_gb = ram_total_gb;
+            guard.ram_used_gb = ram_used_gb;
+            guard.app_ram_mb = app_ram_mb;
+            guard.cpu_percent = cpu_percent;
+            if let Some((name, used, total, util)) = &cached_gpu {
+                guard.gpu_name = name.clone();
+                guard.vram_used_mb = *used;
+                guard.vram_total_mb = *total;
+                guard.gpu_load_percent = *util;
+            } else if cached_win_gpu_util.is_some() {
+                guard.gpu_load_percent = cached_win_gpu_util;
             }
+            drop(guard);
 
             std::thread::sleep(Duration::from_millis(1500));
         }

@@ -6,7 +6,8 @@ use std::io::{BufRead, BufReader};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -254,28 +255,26 @@ pub fn launch_server(
 ) {
     let exe_opt = resolve_backend_exe(load.backend_kind, &load.custom_server_path);
     let Some(exe) = exe_opt else {
-        if let Ok(mut g) = handle.lock() {
-            g.status = ServerStatus::Error;
-            g.last_error = Some(format!(
-                "Could not locate llama-server.exe for {:?}. Check backends/ folder or set Custom Binary path.",
-                load.backend_kind
-            ));
-        }
+        let mut g = handle.lock();
+        g.status = ServerStatus::Error;
+        g.last_error = Some(format!(
+            "Could not locate llama-server.exe for {:?}. Check backends/ folder or set Custom Binary path.",
+            load.backend_kind
+        ));
         return;
     };
 
     let args = build_server_args(&model, &load, &inf, &host, port, cors);
     {
-        if let Ok(mut g) = handle.lock() {
-            g.stop();
-            g.status = ServerStatus::Starting;
-            g.loaded_model_path = model.path.clone();
-            g.loaded_model_name = model.display_name.clone();
-            g.port = port;
-            g.host = host.clone();
-            g.last_error = None;
-            g.push_log(format!("> {} {}", exe.display(), args.join(" ")));
-        }
+        let mut g = handle.lock();
+        g.stop();
+        g.status = ServerStatus::Starting;
+        g.loaded_model_path = model.path.clone();
+        g.loaded_model_name = model.display_name.clone();
+        g.port = port;
+        g.host = host.clone();
+        g.last_error = None;
+        g.push_log(format!("> {} {}", exe.display(), args.join(" ")));
     }
 
     let mut cmd = Command::new(&exe);
@@ -294,9 +293,7 @@ pub fn launch_server(
                 std::thread::spawn(move || {
                     let reader = BufReader::new(stdout);
                     for line in reader.lines().map_while(Result::ok) {
-                        if let Ok(mut g) = h_out.lock() {
-                            g.push_log(line);
-                        }
+                        h_out.lock().push_log(line);
                     }
                 });
             }
@@ -305,15 +302,11 @@ pub fn launch_server(
                 std::thread::spawn(move || {
                     let reader = BufReader::new(stderr);
                     for line in reader.lines().map_while(Result::ok) {
-                        if let Ok(mut g) = h_err.lock() {
-                            g.push_log(line);
-                        }
+                        h_err.lock().push_log(line);
                     }
                 });
             }
-            if let Ok(mut g) = handle.lock() {
-                g.child = Some(child);
-            }
+            handle.lock().child = Some(child);
 
             // Poll /health until ready or exited
             let h_health = Arc::clone(&handle);
@@ -324,9 +317,7 @@ pub fn launch_server(
                 for _ in 0..180 {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     let still_same = {
-                        let Ok(mut g) = h_health.lock() else {
-                            return;
-                        };
+                        let mut g = h_health.lock();
                         if g.loaded_model_path != target_path || g.status == ServerStatus::Stopped {
                             return;
                         }
@@ -346,27 +337,24 @@ pub fn launch_server(
                     if let Ok(resp) = client.get(&url).send().await
                         && resp.status().is_success()
                     {
-                        if let Ok(mut g) = h_health.lock()
-                            && g.loaded_model_path == target_path
-                        {
+                        let mut g = h_health.lock();
+                        if g.loaded_model_path == target_path {
                             g.status = ServerStatus::Ready;
                         }
                         return;
                     }
                 }
-                if let Ok(mut g) = h_health.lock()
-                    && g.status == ServerStatus::Starting
-                {
+                let mut g = h_health.lock();
+                if g.status == ServerStatus::Starting {
                     g.status = ServerStatus::Error;
                     g.last_error = Some("Timed out waiting for llama-server /health".to_string());
                 }
             });
         }
         Err(e) => {
-            if let Ok(mut g) = handle.lock() {
-                g.status = ServerStatus::Error;
-                g.last_error = Some(format!("Failed to launch llama-server: {e}"));
-            }
+            let mut g = handle.lock();
+            g.status = ServerStatus::Error;
+            g.last_error = Some(format!("Failed to launch llama-server: {e}"));
         }
     }
 }
