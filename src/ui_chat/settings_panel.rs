@@ -374,6 +374,20 @@ pub fn render_settings_panel(
                             );
                             dirty |= param_row_f32(ui, "Presence Penalty", "presence_penalty", &mut chat.inference_params.presence_penalty, 0.02);
                             dirty |= param_row_f32(ui, "DRY Multiplier", "dry_multiplier", &mut chat.inference_params.dry_multiplier, 0.05);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .checkbox(
+                                        &mut chat.inference_params.thinking_enabled,
+                                        "Enable Thinking / Reasoning",
+                                    )
+                                    .changed()
+                                {
+                                    dirty = true;
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    theme::param_key_pill(ui, "thinking");
+                                });
+                            });
                             dirty |= param_row_i32(ui, "Reasoning Budget", "reasoning_budget", &mut chat.inference_params.reasoning_budget);
 
                             ui.add_space(6.0);

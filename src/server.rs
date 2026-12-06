@@ -53,6 +53,7 @@ pub struct ServerHandle {
     pub logs: VecDeque<String>,
     pub last_error: Option<String>,
     pub last_tok_per_sec: Option<f32>,
+    pub loading_stage: Option<String>,
 }
 
 impl Default for ServerHandle {
@@ -67,12 +68,43 @@ impl Default for ServerHandle {
             logs: VecDeque::with_capacity(600),
             last_error: None,
             last_tok_per_sec: None,
+            loading_stage: None,
         }
     }
 }
 
+fn parse_loading_stage(line: &str) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("main: model loaded") || lower.contains("server is listening") {
+        return Some("Model loaded, warming up...".to_string());
+    }
+    if lower.contains("load_tensors:") && lower.contains("offload") {
+        let trimmed = line.split("load_tensors:").nth(1).unwrap_or(line).trim();
+        return Some(trimmed.to_string());
+    }
+    if lower.contains("assigned to device") {
+        if let Some(pos) = lower.find("layer") {
+            let sub = line[pos..].trim();
+            return Some(format!("Loading {sub}"));
+        }
+    }
+    if lower.contains("llama_context:") || lower.contains("kv_cache") || lower.contains("allocating") {
+        return Some("Allocating KV cache & context...".to_string());
+    }
+    if lower.contains("llama_model_load") || lower.contains("llm_load_print_meta") {
+        return Some("Reading model metadata & tensors...".to_string());
+    }
+    if lower.contains("loading model") {
+        return Some("Loading model into memory...".to_string());
+    }
+    None
+}
+
 impl ServerHandle {
     pub fn push_log(&mut self, line: String) {
+        if let Some(stage) = parse_loading_stage(&line) {
+            self.loading_stage = Some(stage);
+        }
         if self.logs.len() >= 500 {
             self.logs.pop_front();
         }
@@ -88,6 +120,7 @@ impl ServerHandle {
         self.loaded_model_path.clear();
         self.loaded_model_name.clear();
         self.last_error = None;
+        self.loading_stage = None;
     }
 }
 
@@ -269,6 +302,7 @@ pub fn launch_server(
         let mut g = handle.lock();
         g.stop();
         g.status = ServerStatus::Starting;
+        g.loading_stage = Some("Starting llama-server...".to_string());
         g.loaded_model_path = model.path.clone();
         g.loaded_model_name = model.display_name.clone();
         g.port = port;
@@ -340,6 +374,7 @@ pub fn launch_server(
                         let mut g = h_health.lock();
                         if g.loaded_model_path == target_path {
                             g.status = ServerStatus::Ready;
+                            g.loading_stage = None;
                         }
                         return;
                     }
@@ -661,8 +696,20 @@ pub fn build_chat_api_payload(
         if inf.seed >= 0 {
             obj.insert("seed".to_string(), json!(inf.seed));
         }
-        if inf.reasoning_budget >= 0 {
-            obj.insert("reasoning_budget".to_string(), json!(inf.reasoning_budget));
+        if !inf.thinking_enabled {
+            obj.insert("reasoning_budget".to_string(), json!(0));
+            obj.insert(
+                "chat_template_kwargs".to_string(),
+                json!({ "enable_thinking": false }),
+            );
+        } else {
+            obj.insert(
+                "chat_template_kwargs".to_string(),
+                json!({ "enable_thinking": true }),
+            );
+            if inf.reasoning_budget >= 0 {
+                obj.insert("reasoning_budget".to_string(), json!(inf.reasoning_budget));
+            }
         }
         if continue_last {
             obj.insert("continue_final_message".to_string(), json!(true));

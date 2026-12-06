@@ -16,7 +16,7 @@ pub struct ChatUiState {
     pub pending_attachments: Vec<ChatAttachment>,
     pub editing_msg: Option<(u64, String)>,
     pub just_focused_edit_id: Option<u64>,
-    pub expanded_thinks: HashSet<(String, u64)>,
+    pub collapsed_thinks: HashSet<(String, u64)>,
     pub show_settings_panel: bool,
     pub open_params: bool,
     pub open_gpu_settings: bool,
@@ -57,7 +57,7 @@ impl Default for ChatUiState {
             pending_attachments: Vec::new(),
             editing_msg: None,
             just_focused_edit_id: None,
-            expanded_thinks: HashSet::new(),
+            collapsed_thinks: HashSet::new(),
             show_settings_panel: true,
             // Collapse parameter groups on startup to keep clean System Prompt + Tools height.
             open_params: false,
@@ -739,6 +739,47 @@ fn render_chat_toolbar(
                                 }
                             }
                         });
+                    ui.add_space(6.0);
+                    let think_on = chat.inference_params.thinking_enabled;
+                    let think_lbl = if compact {
+                        if think_on { "Think" } else { "No Think" }
+                    } else if think_on {
+                        "Thinking: On"
+                    } else {
+                        "Thinking: Off"
+                    };
+                    let think_btn = egui::Button::new(
+                        RichText::new(think_lbl)
+                            .size(if compact { 10.5 } else { 11.5 })
+                            .color(if think_on {
+                                theme::p().accent_blue_pill_fg
+                            } else {
+                                theme::p().text_muted
+                            }),
+                    )
+                    .fill(if think_on {
+                        theme::p().selected_chat_bg
+                    } else {
+                        theme::p().bg_input
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if think_on {
+                            theme::p().accent_blue
+                        } else {
+                            theme::p().border
+                        },
+                    ))
+                    .corner_radius(4.0)
+                    .min_size(vec2(if compact { 56.0 } else { 88.0 }, 24.0));
+                    if ui
+                        .add(think_btn)
+                        .on_hover_text("Toggle Thinking / Reasoning mode for thinking models")
+                        .clicked()
+                    {
+                        chat.inference_params.thinking_enabled = !think_on;
+                        action = ChatAction::SaveChatsDirty;
+                    }
                 });
             });
         });
@@ -868,7 +909,7 @@ fn render_chat_messages(
                 let msg_id = chat.messages[idx].id;
                 let sel_ver = chat.messages[idx].selected_version;
                 let is_editing_this = state.editing_msg.as_ref().is_some_and(|(id, _)| *id == msg_id);
-                let is_expanded_think = state.expanded_thinks.contains(&(chat_id.clone(), msg_id));
+                let is_expanded_think = !state.collapsed_thinks.contains(&(chat_id.clone(), msg_id));
                 let msg_hash = hash_msg_for_height(
                     chat.messages[idx].current(),
                     is_editing_this,
@@ -1573,7 +1614,7 @@ fn render_message_surface_and_body(
 
             if let Some(think_text) = thoughts {
                 let key = (chat_id.to_string(), msg_id);
-                let expanded = state.expanded_thinks.contains(&key);
+                let expanded = !state.collapsed_thinks.contains(&key);
                 Frame::new()
                     .fill(theme::p().bg_input)
                     .stroke(Stroke::new(1.0, theme::p().border))
@@ -1591,7 +1632,7 @@ fn render_message_surface_and_body(
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Reasoning / <think>")
+                                        RichText::new("Thinking")
                                             .size(11.5)
                                             .color(theme::p().text_muted),
                                     )
@@ -1601,9 +1642,9 @@ fn render_message_surface_and_body(
                                 .clicked()
                             {
                                 if expanded {
-                                    state.expanded_thinks.remove(&key);
+                                    state.collapsed_thinks.insert(key.clone());
                                 } else {
-                                    state.expanded_thinks.insert(key.clone());
+                                    state.collapsed_thinks.remove(&key);
                                 }
                             }
                         });
@@ -2152,7 +2193,7 @@ fn render_chat_composer(
         let composer_margin = if theme::is_classic_theme() {
             egui::Margin::symmetric(8, 7)
         } else {
-            egui::Margin::symmetric(12, 9)
+            egui::Margin::symmetric(10, 7)
         };
         Frame::new()
             .fill(theme::p().bg_input)
@@ -2160,10 +2201,10 @@ fn render_chat_composer(
             .corner_radius(composer_corner)
             .inner_margin(composer_margin)
             .show(ui, |ui| {
-                let inner_w = (input_outer_w - 16.0).max(60.0);
+                let inner_w = (input_outer_w - 20.0).max(60.0);
                 ui.set_min_size(vec2(inner_w, 24.0));
                 ui.set_max_width(inner_w);
-                ui.with_layout(Layout::left_to_right(Align::BOTTOM), |ui| {
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let show_full_tok = input_outer_w >= 210.0;
                     let show_short_tok = !show_full_tok && input_outer_w >= 145.0;
@@ -2347,7 +2388,7 @@ fn render_chat_composer(
                 "Stop",
                 15.0,
                 12.0,
-                [send_w, 36.0],
+                [send_w, 38.0],
                 theme::p().accent_red,
                 Stroke::NONE,
                 theme::p().text_on_accent,
@@ -2387,7 +2428,7 @@ fn render_chat_composer(
                     lbl,
                     14.0,
                     12.0,
-                    [send_w, 36.0],
+                    [send_w, 38.0],
                     fill,
                     stroke,
                     send_fg,
@@ -2422,8 +2463,8 @@ fn render_metrics_strip(ui: &mut Ui, chat: &ChatSession, state: &ChatUiState, co
 
     let items = [
         (
-            if comp_w < 500.0 {
-                "first token:"
+            if comp_w < 780.0 {
+                "ttft:"
             } else {
                 "time to first token:"
             },

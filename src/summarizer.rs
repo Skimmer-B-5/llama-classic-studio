@@ -40,6 +40,10 @@ pub enum SummaryProgressMsg {
         fraction: f32,
         label: String,
     },
+    LiveText {
+        job_id: u64,
+        content: String,
+    },
     ChunkCompleted {
         job_id: u64,
         summary_id: String,
@@ -986,6 +990,7 @@ async fn run_llm_prompt(
     let mut line_buf = String::new();
     let mut received_chunks: usize = 0;
     let mut last_progress_report = std::time::Instant::now();
+    let mut last_live_text_report = std::time::Instant::now();
 
     loop {
         let chunk_res = tokio::time::timeout(Duration::from_secs(90), resp.chunk())
@@ -1003,6 +1008,7 @@ async fn run_llm_prompt(
         line_buf.push_str(&s);
 
         let mut hit_done = false;
+        let mut got_content = false;
         while let Some(nl) = line_buf.find('\n') {
             let line = line_buf[..nl].trim().to_string();
             line_buf.drain(..=nl);
@@ -1010,6 +1016,9 @@ async fn run_llm_prompt(
                 continue;
             };
             if let Some((c, r, done)) = parse_sse_data_payload(data)? {
+                if !c.is_empty() {
+                    got_content = true;
+                }
                 out.push_str(&c);
                 reasoning_buf.push_str(&r);
                 received_chunks += 1;
@@ -1020,18 +1029,31 @@ async fn run_llm_prompt(
             }
         }
 
-        if let Some((tx, job_id, f0, f1, label_prefix)) = progress
-            && (received_chunks % 8 == 1 || last_progress_report.elapsed() >= Duration::from_millis(450))
-        {
-            last_progress_report = std::time::Instant::now();
-            let approx_gen_tok = ((out.len() + reasoning_buf.len()) / 4).max(1);
-            let est_ratio = (approx_gen_tok as f32 / max_tokens.max(120) as f32).clamp(0.02, 0.96);
-            let frac = f0 + (f1 - f0) * est_ratio;
-            let _ = tx.send(SummaryProgressMsg::Stage {
-                job_id,
-                fraction: frac,
-                label: format!("{label_prefix} (~{approx_gen_tok} tokens generated)..."),
-            });
+        if let Some((tx, job_id, f0, f1, label_prefix)) = progress {
+            if (got_content && last_live_text_report.elapsed() >= Duration::from_millis(65))
+                || hit_done
+            {
+                last_live_text_report = std::time::Instant::now();
+                let (_, clean_live) = crate::server::extract_think_blocks(&out, None);
+                if !clean_live.trim().is_empty() {
+                    let _ = tx.send(SummaryProgressMsg::LiveText {
+                        job_id,
+                        content: clean_live,
+                    });
+                }
+            }
+            if received_chunks % 8 == 1 || last_progress_report.elapsed() >= Duration::from_millis(450)
+            {
+                last_progress_report = std::time::Instant::now();
+                let approx_gen_tok = ((out.len() + reasoning_buf.len()) / 4).max(1);
+                let est_ratio = (approx_gen_tok as f32 / max_tokens.max(120) as f32).clamp(0.02, 0.96);
+                let frac = f0 + (f1 - f0) * est_ratio;
+                let _ = tx.send(SummaryProgressMsg::Stage {
+                    job_id,
+                    fraction: frac,
+                    label: format!("{label_prefix} (~{approx_gen_tok} tokens generated)..."),
+                });
+            }
         }
 
         if hit_done {

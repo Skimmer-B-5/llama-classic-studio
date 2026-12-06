@@ -328,6 +328,12 @@ pub struct InferenceParams {
     pub antiprompt: Vec<String>,
     pub structured_output_mode: StructuredOutputMode,
     pub structured_output_spec: String,
+    #[serde(default = "default_true")]
+    pub thinking_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for InferenceParams {
@@ -357,6 +363,7 @@ impl Default for InferenceParams {
             antiprompt: vec!["<|im_start|>".to_string(), "<|im_end|>".to_string()],
             structured_output_mode: StructuredOutputMode::None,
             structured_output_spec: String::new(),
+            thinking_enabled: true,
         }
     }
 }
