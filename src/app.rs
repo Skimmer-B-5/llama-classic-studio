@@ -1,7 +1,7 @@
 use crate::backend_updates::{
-    detect_all_backends, fetch_official_releases, parse_llama_build_number,
-    spawn_llama_backend_update, spawn_ollama_winget_upgrade, spawn_rollback_backend,
-    UpdateProgressMsg,
+    detect_all_backends, detect_gpu_backend_target, fetch_official_releases,
+    parse_llama_build_number, spawn_first_run_backend_install, spawn_llama_backend_update,
+    spawn_ollama_winget_upgrade, spawn_rollback_backend, UpdateProgressMsg,
 };
 use crate::gguf::{format_bytes, infer_quant_from_name};
 use crate::hf::{
