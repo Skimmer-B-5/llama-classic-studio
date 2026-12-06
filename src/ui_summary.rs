@@ -536,93 +536,94 @@ pub fn render_story_chats_sidebar(
         .map(|c| (c.id.clone(), c.title.clone()))
         .collect();
 
-    ScrollArea::vertical()
-        .id_salt("chats_sidebar_story_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let row_w = ui.available_width().max(120.0);
+    let row_w = ui.available_width().max(120.0);
 
-            // 1. Render Story Folders with their grouped chats (render empty folders too so user-created folders stay visible!)
-            for folder in folders {
-                let mut folder_members: Vec<&ChatSession> = chats
-                    .iter()
-                    .filter(|c| c.story_folder_id.as_deref() == Some(folder.id.as_str()))
-                    .collect();
-                // Sort chronological root first inside a Story Folder, then continuations/branches
-                folder_members.sort_by_key(|c| c.created_at);
+    // 1. Render Story Folders with their grouped chats above the virtualized unfoldered list.
+    if !folders.is_empty() {
+        ScrollArea::vertical()
+            .id_salt("chats_sidebar_folders_scroll")
+            .max_height((ui.available_height() * 0.45).max(120.0))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for folder in folders {
+                    let mut folder_members: Vec<&ChatSession> = chats
+                        .iter()
+                        .filter(|c| c.story_folder_id.as_deref() == Some(folder.id.as_str()))
+                        .collect();
+                    folder_members.sort_by_key(|c| c.created_at);
 
-                let is_renaming_folder =
-                    sidebar_ui.renaming_folder_id.as_deref() == Some(folder.id.as_str());
+                    let is_renaming_folder =
+                        sidebar_ui.renaming_folder_id.as_deref() == Some(folder.id.as_str());
 
-                Frame::new()
-                    .fill(theme::p().bg_panel)
-                    .stroke(Stroke::new(1.0, theme::p().border_subtle))
-                    .corner_radius(5.0)
-                    .inner_margin(egui::Margin::symmetric(6, 5))
-                    .show(ui, |ui| {
-                        ui.set_min_width((row_w - 14.0).max(80.0));
-                        let hdr_w = ui.available_width().max(80.0);
-                        ui.allocate_ui_with_layout(
-                            vec2(hdr_w, 20.0),
-                            Layout::right_to_left(Align::Center),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                if !is_renaming_folder {
-                                    if icons::subtle_icon_button(
-                                        ui,
-                                        Icon::Delete,
-                                        11.0,
-                                        theme::p().text_muted,
-                                        "Delete story folder (keeps all chats)",
-                                    )
-                                    .clicked()
-                                    {
-                                        action = ChatAction::DeleteStoryFolder(folder.id.clone());
-                                    }
-                                    if icons::subtle_icon_button(
-                                        ui,
-                                        Icon::Edit,
-                                        11.0,
-                                        theme::p().text_muted,
-                                        "Rename story folder (keeps independent folder name)",
-                                    )
-                                    .clicked()
-                                    {
-                                        sidebar_ui.renaming_folder_id = Some(folder.id.clone());
-                                        sidebar_ui.renaming_folder_draft = folder.name.clone();
-                                    }
-                                    ui.add_space(2.0);
-                                    ui.label(
-                                        RichText::new(format!("{}", folder_members.len()))
-                                            .size(10.0)
-                                            .color(theme::p().text_muted),
-                                    );
-                                    ui.add_space(4.0);
-                                }
-                                let left_w = ui.available_width().max(32.0);
-                                ui.allocate_ui_with_layout(
-                                    vec2(left_w, 20.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        ui.set_max_width(left_w);
-                                        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        let chev = if folder.collapsed {
-                                            Icon::ChevronRight
-                                        } else {
-                                            Icon::ChevronDown
-                                        };
+                    Frame::new()
+                        .fill(theme::p().bg_panel)
+                        .stroke(Stroke::new(1.0, theme::p().border_subtle))
+                        .corner_radius(5.0)
+                        .inner_margin(egui::Margin::symmetric(6, 5))
+                        .show(ui, |ui| {
+                            ui.set_min_width((row_w - 14.0).max(80.0));
+                            let hdr_w = ui.available_width().max(80.0);
+                            ui.allocate_ui_with_layout(
+                                vec2(hdr_w, 20.0),
+                                Layout::right_to_left(Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    if !is_renaming_folder {
                                         if icons::subtle_icon_button(
                                             ui,
-                                            chev,
-                                            12.0,
+                                            Icon::Delete,
+                                            11.0,
                                             theme::p().text_muted,
-                                            if folder.collapsed {
-                                                "Expand story folder"
-                                            } else {
-                                                "Collapse story folder"
-                                            },
+                                            "Delete story folder (keeps all chats)",
                                         )
+                                        .clicked()
+                                        {
+                                            action = ChatAction::DeleteStoryFolder(folder.id.clone());
+                                        }
+                                        if icons::subtle_icon_button(
+                                            ui,
+                                            Icon::Edit,
+                                            11.0,
+                                            theme::p().text_muted,
+                                            "Rename story folder (keeps independent folder name)",
+                                        )
+                                        .clicked()
+                                        {
+                                            sidebar_ui.renaming_folder_id = Some(folder.id.clone());
+                                            sidebar_ui.renaming_folder_draft = folder.name.clone();
+                                        }
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            RichText::new(format!("{}", folder_members.len()))
+                                                .size(10.0)
+                                                .color(theme::p().text_muted),
+                                        );
+                                        ui.add_space(4.0);
+                                    }
+                                    let left_w = ui.available_width().max(32.0);
+                                    ui.allocate_ui_with_layout(
+                                        vec2(left_w, 20.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.set_max_width(left_w);
+                                            ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            let chev = if folder.collapsed {
+                                                Icon::ChevronRight
+                                            } else {
+                                                Icon::ChevronDown
+                                            };
+                                            if icons::subtle_icon_button(
+                                                ui,
+                                                chev,
+                                                12.0,
+                                                theme::p().text_muted,
+                                                if folder.collapsed {
+                                                    "Expand story folder"
+                                                } else {
+                                                    "Collapse story folder"
+                                                },
+                                            )
                                         .clicked()
                                         {
                                             action = ChatAction::ToggleStoryFolder(folder.id.clone());
@@ -698,18 +699,29 @@ pub fn render_story_chats_sidebar(
                             }
                         }
                     });
-                ui.add_space(5.0);
-            }
-
-            // 2. Render unfoldered chats (those whose story_folder_id is None or missing folder)
-            let valid_folder_ids: std::collections::HashSet<&str> =
-                folders.iter().map(|f| f.id.as_str()).collect();
-            for chat in chats.iter() {
-                if let Some(fid) = &chat.story_folder_id
-                    && valid_folder_ids.contains(fid.as_str())
-                {
-                    continue;
+                    ui.add_space(5.0);
                 }
+            });
+    }
+
+    // 2. Render unfoldered chats using ScrollArea::show_rows (uniform 30px rows)
+    let valid_folder_ids: std::collections::HashSet<&str> =
+        folders.iter().map(|f| f.id.as_str()).collect();
+    let unfoldered: Vec<&ChatSession> = chats
+        .iter()
+        .filter(|chat| {
+            !chat
+                .story_folder_id
+                .as_ref()
+                .is_some_and(|fid| valid_folder_ids.contains(fid.as_str()))
+        })
+        .collect();
+
+    ScrollArea::vertical()
+        .id_salt("chats_sidebar_story_scroll")
+        .auto_shrink([false, false])
+        .show_rows(ui, 30.0, unfoldered.len(), |ui, row_range| {
+            for chat in &unfoldered[row_range] {
                 let row_act = render_sidebar_chat_row(
                     ui,
                     chat,
@@ -724,9 +736,6 @@ pub fn render_story_chats_sidebar(
                     action = row_act;
                 }
             }
-
-            // Apply inline chat rename mutation cleanly if pending
-            // Handled via ChatAction::RenameChat or direct mutation below
         });
 
     action
