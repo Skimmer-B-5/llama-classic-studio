@@ -736,7 +736,7 @@ async fn run_llama_backend_update(
                 });
             }
         }
-    });
+    }
 }
 
 pub fn spawn_ollama_winget_upgrade(
