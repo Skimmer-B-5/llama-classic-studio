@@ -597,7 +597,6 @@ pub enum BackendTarget {
 pub struct ReleaseAssetSpec {
     pub name: String,
     pub download_url: String,
-    pub size_bytes: u64,
     pub sha256_hex: Option<String>,
 }
 
