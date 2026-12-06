@@ -87,7 +87,7 @@ pub struct Palette {
 pub type ThemePalette = Palette;
 
 pub const CLASSIC_PALETTE: Palette = Palette {
-    kind: AppTheme::LmStudioClassic,
+    kind: AppTheme::Classic,
     is_dark: true,
     bg_main: Color32::from_rgb(0x16, 0x1B, 0x25),
     bg_nav: Color32::from_rgb(0x0D, 0x11, 0x16),
@@ -362,7 +362,7 @@ pub const ORCHORD_MIDNIGHT_BLUE_PALETTE: Palette = Palette {
 };
 
 pub const CLAUDE_DARK_PALETTE: Palette = Palette {
-    kind: AppTheme::ClaudeDark,
+    kind: AppTheme::Charcoal,
     is_dark: true,
     bg_main: Color32::from_rgb(0x18, 0x18, 0x17),
     bg_nav: Color32::from_rgb(0x11, 0x11, 0x10),
@@ -429,7 +429,7 @@ pub const CLAUDE_DARK_PALETTE: Palette = Palette {
 };
 
 pub const CLAUDE_LIGHT_PALETTE: Palette = Palette {
-    kind: AppTheme::ClaudeLight,
+    kind: AppTheme::Paper,
     is_dark: false,
     bg_main: Color32::from_rgb(0xFA, 0xF9, 0xF5),
     bg_nav: Color32::from_rgb(0xF0, 0xEE, 0xE6),
@@ -523,9 +523,9 @@ pub fn active_theme() -> AppTheme {
     match ACTIVE_THEME.load(Ordering::Relaxed) {
         1 => AppTheme::OrchordLight,
         2 => AppTheme::OrchordMidnightBlue,
-        3 => AppTheme::LmStudioClassic,
-        4 => AppTheme::ClaudeLight,
-        5 => AppTheme::ClaudeDark,
+        3 => AppTheme::Classic,
+        4 => AppTheme::Paper,
+        5 => AppTheme::Charcoal,
         _ => AppTheme::OrchordMidnight,
     }
 }
@@ -536,9 +536,9 @@ pub fn palette_for(kind: AppTheme) -> &'static Palette {
         AppTheme::OrchordMidnight => &ORCHORD_DARK_PALETTE,
         AppTheme::OrchordLight => &ORCHORD_LIGHT_PALETTE,
         AppTheme::OrchordMidnightBlue => &ORCHORD_MIDNIGHT_BLUE_PALETTE,
-        AppTheme::LmStudioClassic => &CLASSIC_PALETTE,
-        AppTheme::ClaudeLight => &CLAUDE_LIGHT_PALETTE,
-        AppTheme::ClaudeDark => &CLAUDE_DARK_PALETTE,
+        AppTheme::Classic => &CLASSIC_PALETTE,
+        AppTheme::Paper => &CLAUDE_LIGHT_PALETTE,
+        AppTheme::Charcoal => &CLAUDE_DARK_PALETTE,
     }
 }
 
@@ -555,11 +555,11 @@ pub fn is_orchord_theme() -> bool {
 }
 
 pub fn is_classic_theme() -> bool {
-    active_theme() == AppTheme::LmStudioClassic
+    active_theme() == AppTheme::Classic
 }
 
 pub fn is_claude_theme() -> bool {
-    matches!(active_theme(), AppTheme::ClaudeLight | AppTheme::ClaudeDark)
+    matches!(active_theme(), AppTheme::Paper | AppTheme::Charcoal)
 }
 
 pub fn has_reading_serif() -> bool {
@@ -674,8 +674,8 @@ pub fn paint_workspace_gradient(ui: &egui::Ui) {
 /// Installs fonts for the selected typography mode (Classic Inter vs Claude vs Orchord Light Text cut vs Orchord Dark SmText cut).
 pub fn install_fonts_for_theme(ctx: &egui::Context, kind: AppTheme) {
     let profile_code = match kind {
-        AppTheme::LmStudioClassic => 0u8,
-        AppTheme::ClaudeLight | AppTheme::ClaudeDark => 1u8,
+        AppTheme::Classic => 0u8,
+        AppTheme::Paper | AppTheme::Charcoal => 1u8,
         AppTheme::OrchordLight => 2u8,
         AppTheme::OrchordMidnight | AppTheme::OrchordMidnightBlue => 3u8,
     };
@@ -902,9 +902,9 @@ pub fn apply_theme(ctx: &egui::Context, kind: AppTheme) {
         AppTheme::OrchordMidnight => 0u8,
         AppTheme::OrchordLight => 1u8,
         AppTheme::OrchordMidnightBlue => 2u8,
-        AppTheme::LmStudioClassic => 3u8,
-        AppTheme::ClaudeLight => 4u8,
-        AppTheme::ClaudeDark => 5u8,
+        AppTheme::Classic => 3u8,
+        AppTheme::Paper => 4u8,
+        AppTheme::Charcoal => 5u8,
     };
     ACTIVE_THEME.store(code, Ordering::Relaxed);
     install_fonts_for_theme(ctx, kind);
@@ -933,7 +933,7 @@ pub fn apply_theme(ctx: &egui::Context, kind: AppTheme) {
     visuals.faint_bg_color = pal.bg_panel;
     visuals.text_edit_bg_color = Some(pal.bg_input);
     visuals.window_stroke = Stroke::new(1.0, pal.border);
-    let corner_base = if pal.kind == AppTheme::LmStudioClassic { 6 } else { 8 };
+    let corner_base = if pal.kind == AppTheme::Classic { 6 } else { 8 };
     visuals.window_corner_radius = CornerRadius::same(corner_base);
     visuals.menu_corner_radius = CornerRadius::same(corner_base);
     visuals.window_shadow = Shadow {
@@ -955,7 +955,7 @@ pub fn apply_theme(ctx: &egui::Context, kind: AppTheme) {
     visuals.handle_shape = egui::style::HandleShape::Circle;
     visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
 
-    let ctrl_r = if pal.kind == AppTheme::LmStudioClassic { 4 } else { 6 };
+    let ctrl_r = if pal.kind == AppTheme::Classic { 4 } else { 6 };
     visuals.widgets.noninteractive.bg_fill = pal.bg_panel;
     visuals.widgets.noninteractive.weak_bg_fill = pal.bg_panel;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pal.border);
@@ -997,7 +997,7 @@ pub fn apply_theme(ctx: &egui::Context, kind: AppTheme) {
     style.visuals = visuals;
 
     // Deliberate typographic hierarchy calibrated per theme.
-    if pal.kind == AppTheme::LmStudioClassic {
+    if pal.kind == AppTheme::Classic {
         style.text_styles.insert(TextStyle::Small, FontId::proportional(10.5));
         style.text_styles.insert(TextStyle::Body, FontId::proportional(12.5));
         style.text_styles.insert(TextStyle::Button, FontId::proportional(12.0));
@@ -1006,7 +1006,7 @@ pub fn apply_theme(ctx: &egui::Context, kind: AppTheme) {
         style.spacing.item_spacing = egui::vec2(8.0, 6.5);
         style.spacing.button_padding = egui::vec2(8.0, 4.0);
         style.spacing.interact_size = egui::vec2(36.0, 23.0);
-    } else if matches!(pal.kind, AppTheme::ClaudeLight | AppTheme::ClaudeDark) {
+    } else if matches!(pal.kind, AppTheme::Paper | AppTheme::Charcoal) {
         style.text_styles.insert(TextStyle::Small, FontId::proportional(11.0));
         style.text_styles.insert(TextStyle::Body, FontId::proportional(13.0));
         style.text_styles.insert(TextStyle::Button, FontId::proportional(12.5));
@@ -1065,7 +1065,7 @@ pub fn apply_theme(ctx: &egui::Context, kind: AppTheme) {
 
 #[allow(dead_code)]
 pub fn apply_classic_dark_theme(ctx: &egui::Context) {
-    apply_theme(ctx, AppTheme::LmStudioClassic);
+    apply_theme(ctx, AppTheme::Classic);
 }
 
 fn styled_button(
@@ -1498,8 +1498,8 @@ mod tests {
         for (name, pal) in [
             ("Classic", &CLASSIC_PALETTE),
             ("MidnightBlue", &ORCHORD_MIDNIGHT_BLUE_PALETTE),
-            ("ClaudeDark", &CLAUDE_DARK_PALETTE),
-            ("ClaudeLight", &CLAUDE_LIGHT_PALETTE),
+            ("Charcoal", &CLAUDE_DARK_PALETTE),
+            ("Paper", &CLAUDE_LIGHT_PALETTE),
         ] {
             verify_palette_no_pure_bw(pal, name);
         }
@@ -1508,7 +1508,7 @@ mod tests {
     #[test]
     fn dark_theme_tokens_and_visuals_match_spec() {
         let _guard = theme_test_guard();
-        let classic = palette_for(AppTheme::LmStudioClassic);
+        let classic = palette_for(AppTheme::Classic);
         assert_eq!(classic.bg_main, Color32::from_rgb(0x16, 0x1B, 0x25));
         assert_eq!(classic.bg_nav, Color32::from_rgb(0x0D, 0x11, 0x16));
         assert_eq!(classic.bg_panel, Color32::from_rgb(0x20, 0x26, 0x2D));
@@ -1520,7 +1520,7 @@ mod tests {
         assert_eq!(classic.selected_blue, Color32::from_rgb(0x26, 0x3F, 0x91));
 
         let ctx = egui::Context::default();
-        apply_theme(&ctx, AppTheme::LmStudioClassic);
+        apply_theme(&ctx, AppTheme::Classic);
         let dark_style = ctx.style_of(egui::Theme::Dark);
         assert!(dark_style.visuals.dark_mode);
         assert_eq!(dark_style.visuals.panel_fill, classic.bg_main);
@@ -1535,12 +1535,12 @@ mod tests {
         assert!(oblu.visuals.dark_mode);
         assert_eq!(oblu.visuals.panel_fill, ORCHORD_MIDNIGHT_BLUE_PALETTE.bg_main);
 
-        apply_theme(&ctx, AppTheme::ClaudeLight);
+        apply_theme(&ctx, AppTheme::Paper);
         let light_style = ctx.style_of(egui::Theme::Light);
         assert!(!light_style.visuals.dark_mode);
         assert_eq!(light_style.visuals.panel_fill, CLAUDE_LIGHT_PALETTE.bg_main);
 
-        apply_theme(&ctx, AppTheme::ClaudeDark);
+        apply_theme(&ctx, AppTheme::Charcoal);
         let cdark_style = ctx.style_of(egui::Theme::Dark);
         assert!(cdark_style.visuals.dark_mode);
         assert_eq!(cdark_style.visuals.panel_fill, CLAUDE_DARK_PALETTE.bg_main);

@@ -448,23 +448,23 @@ fn render_tab_body(
                         "Atmospheric multi-stop midnight blue gradient canvas, translucent navy cards, sky-blue highlights, Orchord typography stack.",
                     ),
                     (
-                        AppTheme::LmStudioClassic,
-                        "LM Studio Classic",
+                        AppTheme::Classic,
+                        "Classic",
                         "Original slate blue-grey workspace, compact Inter typography, high information density.",
                     ),
                 ];
 
                 if prefs.claude_easter_egg_unlocked
-                    || matches!(prefs.theme, AppTheme::ClaudeLight | AppTheme::ClaudeDark)
+                    || matches!(prefs.theme, AppTheme::Paper | AppTheme::Charcoal)
                 {
                     theme_cards.push((
-                        AppTheme::ClaudeDark,
-                        "Claude Dark (Easter Egg)",
+                        AppTheme::Charcoal,
+                        "Charcoal",
                         "Warm charcoal canvas, terracotta highlights, Anthropic typography stack & Ollama llama mascot.",
                     ));
                     theme_cards.push((
-                        AppTheme::ClaudeLight,
-                        "Claude Light (Easter Egg)",
+                        AppTheme::Paper,
+                        "Paper",
                         "Warm cream ivory, parchment sidebars, restrained terracotta, Anthropic typography stack & Ollama llama mascot.",
                     ));
                 }
