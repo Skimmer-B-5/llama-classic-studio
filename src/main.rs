@@ -2,6 +2,7 @@
 
 mod app;
 mod backend_updates;
+mod fts;
 mod gguf;
 mod hf;
 mod icons;
