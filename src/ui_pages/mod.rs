@@ -810,7 +810,7 @@ pub fn render_home(
                             ];
                             for (idx, (lbl, url)) in links.iter().rev().enumerate() {
                                 if idx > 0 {
-                                    ui.label(RichText::new("Â·").size(11.0).color(theme::p().text_muted));
+                                    ui.label(RichText::new("·").size(11.0).color(theme::p().text_muted));
                                 }
                                 if ui
                                     .add(
@@ -1132,12 +1132,12 @@ fn render_home_discovery_panel(
                     } else if !state.home_discovery.fetched_at.is_empty() {
                         let ts_lbl = if state.home_error.is_some() {
                             format!(
-                                "Cached (offline) â€¢ {}",
+                                "Cached (offline) • {}",
                                 format_hf_date(&state.home_discovery.fetched_at)
                             )
                         } else {
                             format!(
-                                "Live Hub â€¢ {}",
+                                "Live Hub • {}",
                                 format_hf_date(&state.home_discovery.fetched_at)
                             )
                         };
@@ -1318,7 +1318,7 @@ fn render_home_discovery_panel(
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(format!(
-                                                "{} downloads  â€¢  {} likes\nCreated: {}  â€¢  Updated: {}",
+                                                "{} downloads  •  {} likes\nCreated: {}  •  Updated: {}",
                                                 format_compact_count(repo.downloads),
                                                 format_compact_count(repo.likes),
                                                 created_lbl,
@@ -1799,7 +1799,7 @@ pub fn render_search(
                                                 let meta_line = if date_str.is_empty() {
                                                     repo.author.clone()
                                                 } else {
-                                                    format!("{}  â€¢  {date_prefix} {date_str}", repo.author)
+                                                    format!("{}  •  {date_prefix} {date_str}", repo.author)
                                                 };
                                                 ui.add(
                                                     egui::Label::new(
@@ -1943,7 +1943,7 @@ pub fn render_search(
                         .map(|r| r.arch_hint.clone())
                         .unwrap_or_else(|| pretty_arch_badge("", &repo_id));
 
-                    // Header: blue repo ID (16px), [GGUF] + [Architecture <arch>] below, right [Open Model Card in Browser â†—]
+                    // Header: blue repo ID (16px), [GGUF] + [Architecture <arch>] below, right [Open Model Card in Browser ↗]
                     ui.horizontal(|ui| {
                         ui.set_width(details_w);
                         let left_hdr_w = (details_w - 210.0).max(160.0);
@@ -2473,11 +2473,11 @@ pub fn render_search(
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(
-                                                    "â€¢ Q4_K_M is the recommended balance of quality, speed, and memory usage.\n\
-                                                     â€¢ Q5_K_M, Q6_K, and Q8_0 offer higher fidelity when you have extra VRAM/RAM.\n\
-                                                     â€¢ IQ3_M / IQ4_XS shrink large models so they fit on 4 GB VRAM GPUs.\n\
-                                                     â€¢ VISION MMPROJ files are vision encoders required alongside multimodal VL models.\n\
-                                                     â€¢ Multi-part sharded models are grouped automatically into one download.",
+                                                    "• Q4_K_M is the recommended balance of quality, speed, and memory usage.\n\
+                                                     • Q5_K_M, Q6_K, and Q8_0 offer higher fidelity when you have extra VRAM/RAM.\n\
+                                                     • IQ3_M / IQ4_XS shrink large models so they fit on 4 GB VRAM GPUs.\n\
+                                                     • VISION MMPROJ files are vision encoders required alongside multimodal VL models.\n\
+                                                     • Multi-part sharded models are grouped automatically into one download.",
                                                 )
                                                 .size(11.5)
                                                 .color(theme::p().text_secondary),

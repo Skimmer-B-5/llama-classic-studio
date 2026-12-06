@@ -172,7 +172,7 @@ pub fn render_my_models(
                                                 }
                                                 if !meta_parts.is_empty() {
                                                     ui.label(
-                                                        RichText::new(meta_parts.join(" â€¢ "))
+                                                        RichText::new(meta_parts.join(" • "))
                                                             .size(10.5)
                                                             .color(theme::p().text_muted),
                                                     );
@@ -467,7 +467,7 @@ pub fn render_my_models(
     }
 
     if let Some(m) = state.inspected_model.clone() {
-        egui::Window::new(format!("Model Inspector â€” {}", m.file_name))
+        egui::Window::new(format!("Model Inspector — {}", m.file_name))
             .default_size([520.0, 420.0])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ui.ctx(), |ui| {

@@ -148,7 +148,7 @@ impl StudioApp {
                             );
                             if bar_resp
                                 .on_hover_text(format!(
-                                    "{} / {} downloaded â€” click to manage downloads",
+                                    "{} / {} downloaded — click to manage downloads",
                                     format_bytes(agg_dl),
                                     format_bytes(agg_tot)
                                 ))
@@ -185,7 +185,7 @@ impl StudioApp {
                         }
                         ui.label(
                             RichText::new(format!(
-                                "{downloading_now} downloading â€¢ {completed_now} completed"
+                                "{downloading_now} downloading • {completed_now} completed"
                             ))
                             .size(11.0)
                             .color(theme::p().text_muted),
@@ -223,7 +223,7 @@ impl StudioApp {
                                     .is_some();
                             ui.label(
                                 RichText::new(format!(
-                                    "{} {}  â€¢  FA: {}  â€¢  KV: {}/{}",
+                                    "{} {}  •  FA: {}  •  KV: {}/{}",
                                     lp.backend_kind.label(),
                                     if backend_ok { "ready" } else { "missing" },
                                     lp.flash_attn.as_cli(),
@@ -585,7 +585,7 @@ impl StudioApp {
                                             count += 1;
                                             let short = crate::ui_chat::compact_model_badge_name(&m.display_name);
                                             let lbl = format!(
-                                                "{}  [{} â€¢ {}]",
+                                                "{}  [{} • {}]",
                                                 short,
                                                 m.quant,
                                                 format_bytes(m.size_bytes)
@@ -603,7 +603,7 @@ impl StudioApp {
                                             ui.add_space(4.0);
                                             ui.label(
                                                 RichText::new(
-                                                    "No local GGUF models found â€” download one in Search",
+                                                    "No local GGUF models found — download one in Search",
                                                 )
                                                 .size(12.0)
                                                 .color(theme::p().text_muted),
@@ -1089,7 +1089,7 @@ impl StudioApp {
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 RichText::new(format!(
-                                                    "{} Â· {}",
+                                                    "{} · {}",
                                                     task.repo_id, task.label
                                                 ))
                                                 .size(12.0)
@@ -1300,7 +1300,7 @@ impl StudioApp {
                                         ui.add(egui::ProgressBar::new(pct).text(bar_txt));
                                         if let Some(err) = &task.error {
                                             ui.label(
-                                                RichText::new(format!("{err} â€” click Play to resume"))
+                                                RichText::new(format!("{err} — click Play to resume"))
                                                     .size(11.0)
                                                     .color(theme::p().accent_red),
                                             );
@@ -1639,4 +1639,5 @@ impl StudioApp {
             }
         }
     }
+}
 }
