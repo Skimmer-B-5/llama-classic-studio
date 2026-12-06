@@ -36,6 +36,8 @@ pub struct ChatUiState {
     pub copied_flash: Option<(u64, std::time::Instant)>,
     pub msg_height_cache_key: (String, u32, u32, u32, u8),
     pub msg_heights: HashMap<(u64, usize, u64), f32>,
+    pub scroll_to_msg_id: Option<u64>,
+    pub highlight_msg_id: Option<u64>,
 }
 
 impl Default for ChatUiState {
@@ -69,6 +71,8 @@ impl Default for ChatUiState {
             copied_flash: None,
             msg_height_cache_key: (String::new(), 0, 0, 0, 0),
             msg_heights: HashMap::new(),
+            scroll_to_msg_id: None,
+            highlight_msg_id: None,
         }
     }
 }
@@ -821,9 +825,11 @@ fn render_chat_messages(
                 });
 
                 let rel_y = ui.cursor().top() - content_origin_y;
+                let jump_to_this = state.scroll_to_msg_id == Some(msg_id);
                 let in_viewport = rel_y + est_h >= viewport.min.y - 240.0
                     && rel_y <= viewport.max.y + 240.0;
                 let force_render = is_editing_this
+                    || jump_to_this
                     || state.rewrite_target_msg_id == Some(msg_id)
                     || (state.scroll_to_bottom && idx + 12 >= total_msgs);
 
@@ -845,6 +851,26 @@ fn render_chat_messages(
                     );
                     let measured_h = (ui.cursor().top() - start_y).max(20.0);
                     state.msg_heights.insert(h_key, measured_h);
+                    if state.highlight_msg_id == Some(msg_id) {
+                        let hl_rect = egui::Rect::from_min_size(
+                            egui::pos2(ui.min_rect().left() + side_pad, start_y),
+                            vec2(col_w, measured_h),
+                        );
+                        ui.painter().rect_stroke(
+                            hl_rect,
+                            8.0,
+                            Stroke::new(1.5, theme::p().accent_blue),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if jump_to_this {
+                        let target_rect = egui::Rect::from_min_size(
+                            egui::pos2(ui.min_rect().left() + side_pad, start_y),
+                            vec2(col_w, measured_h),
+                        );
+                        ui.scroll_to_rect(target_rect, Some(Align::Center));
+                        state.scroll_to_msg_id = None;
+                    }
                     if !matches!(msg_act, ChatAction::None) {
                         action = msg_act;
                     }

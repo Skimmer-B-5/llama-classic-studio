@@ -164,6 +164,11 @@ pub struct StudioApp {
     bench_frame_ms: Vec<f32>,
     bench_start: Option<std::time::Instant>,
     bench_written: bool,
+    fts_index: Option<crate::fts::FtsIndex>,
+    show_fts_modal: bool,
+    fts_query: String,
+    fts_results: Vec<crate::fts::SearchHit>,
+    fts_focus_pending: bool,
 }
 
 #[derive(Debug, Default)]
@@ -371,6 +376,15 @@ impl StudioApp {
             bench_frame_ms: Vec::with_capacity(128),
             bench_start: bench_out.as_ref().map(|_| now_inst),
             bench_written: false,
+            fts_index: if bench_mode {
+                crate::fts::FtsIndex::open_in_memory().ok()
+            } else {
+                crate::fts::FtsIndex::open_default().ok()
+            },
+            show_fts_modal: false,
+            fts_query: String::new(),
+            fts_results: Vec::new(),
+            fts_focus_pending: false,
         };
 
         // Restore persisted search query, sort, filters, and cached lists immediately.
@@ -4160,6 +4174,122 @@ impl StudioApp {
             self.stats_last_saved = now;
         }
     }
+    fn render_fts_search_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_fts_modal {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_fts_modal = false;
+            return;
+        }
+        let mut open = true;
+        let mut jump_target: Option<(String, Option<u64>, Option<String>)> = None;
+        egui::Window::new("Search Chats & Summaries (Ctrl+K)")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([620.0, 420.0])
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 72.0])
+            .show(ctx, |ui| {
+                let edit = egui::TextEdit::singleline(&mut self.fts_query)
+                    .hint_text("Search messages and story summaries...")
+                    .desired_width(f32::INFINITY);
+                let resp = ui.add(edit);
+                if self.fts_focus_pending {
+                    resp.request_focus();
+                    self.fts_focus_pending = false;
+                }
+                if resp.changed()
+                    && let Some(ref idx) = self.fts_index
+                {
+                    self.fts_results = idx.search(&self.fts_query, 40);
+                }
+                ui.add_space(6.0);
+                if self.fts_query.trim().is_empty() {
+                    ui.label(
+                        RichText::new("Type keywords to search across all chats and summaries.")
+                            .size(12.0)
+                            .color(theme::p().text_muted),
+                    );
+                } else if self.fts_results.is_empty() {
+                    ui.label(
+                        RichText::new("No matching messages or summaries found.")
+                            .size(12.0)
+                            .color(theme::p().text_muted),
+                    );
+                } else {
+                    ScrollArea::vertical()
+                        .id_salt("fts_search_results_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for hit in &self.fts_results {
+                                let badge = match hit.kind {
+                                    crate::fts::SearchHitKind::Message => "Chat",
+                                    crate::fts::SearchHitKind::Summary => "Summary",
+                                };
+                                let resp = Frame::new()
+                                    .fill(theme::p().bg_panel)
+                                    .stroke(Stroke::new(1.0, theme::p().border_subtle))
+                                    .corner_radius(6.0)
+                                    .inner_margin(8.0)
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(badge)
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(theme::p().accent_blue),
+                                            );
+                                            ui.label(
+                                                RichText::new(&hit.chat_title)
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(theme::p().text_primary),
+                                            );
+                                        });
+                                        ui.label(
+                                            RichText::new(&hit.snippet)
+                                                .size(11.5)
+                                                .color(theme::p().text_secondary),
+                                        );
+                                    })
+                                    .response
+                                    .interact(egui::Sense::click());
+                                if resp.clicked() {
+                                    jump_target = Some((
+                                        hit.chat_id.clone(),
+                                        hit.msg_id,
+                                        hit.summary_id.clone(),
+                                    ));
+                                }
+                                ui.add_space(4.0);
+                            }
+                        });
+                }
+            });
+        if !open {
+            self.show_fts_modal = false;
+        }
+        if let Some((chat_id, msg_id, summary_id)) = jump_target {
+            self.show_fts_modal = false;
+            self.nav = NavTab::Chat;
+            self.prefs.active_chat_id = chat_id.clone();
+            if !self.bench_mode {
+                save_preferences(&self.prefs);
+            }
+            if let Some(mid) = msg_id {
+                self.chat_ui.scroll_to_msg_id = Some(mid);
+                self.chat_ui.highlight_msg_id = Some(mid);
+            } else if let Some(sid) = summary_id {
+                self.chat_ui.highlight_msg_id = None;
+                self.open_summary_modal_for(&chat_id, SummaryModalPurpose::ViewOrUpdate);
+                if let Some(rec) = self.summaries.get(&sid) {
+                    self.summary_ui.load_from_record(&chat_id, rec);
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for StudioApp {
@@ -4172,6 +4302,17 @@ impl eframe::App for StudioApp {
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::N)) {
             self.handle_chat_action(&ctx, ChatAction::NewChat);
             self.nav = NavTab::Chat;
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::K)) {
+            self.show_fts_modal = !self.show_fts_modal;
+            if self.show_fts_modal {
+                self.fts_focus_pending = true;
+                if let Some(ref mut idx) = self.fts_index {
+                    let _ = idx.sync_chats(&self.chats);
+                    let _ = idx.sync_summaries(&self.summaries, &self.chats);
+                    self.fts_results = idx.search(&self.fts_query, 40);
+                }
+            }
         }
 
         if self.pages_ui.search_debounce_dirty
@@ -4323,6 +4464,7 @@ impl eframe::App for StudioApp {
             srv_status == ServerStatus::Ready,
         );
         self.handle_summary_modal_action(sum_act);
+        self.render_fts_search_modal(&ctx);
 
         if let Some(ref bench_path) = self.bench_out.clone() {
             let ms = bench_t0.elapsed().as_secs_f32() * 1000.0;
