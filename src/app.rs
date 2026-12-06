@@ -4283,7 +4283,7 @@ impl StudioApp {
                 self.chat_ui.highlight_msg_id = Some(mid);
             } else if let Some(sid) = summary_id {
                 self.chat_ui.highlight_msg_id = None;
-                self.open_summary_modal_for(&chat_id, SummaryModalPurpose::ViewOrUpdate);
+                self.open_summary_modal_for(&chat_id, SummaryModalPurpose::SummarizeOnly);
                 if let Some(rec) = self.summaries.get(&sid) {
                     self.summary_ui.load_from_record(&chat_id, rec);
                 }
