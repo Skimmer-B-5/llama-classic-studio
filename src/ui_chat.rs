@@ -2998,6 +2998,67 @@ pub fn render_settings_panel(
                             dirty |= param_row_f32(ui, "Presence Penalty", "presence_penalty", &mut chat.inference_params.presence_penalty, 0.02);
                             dirty |= param_row_f32(ui, "DRY Multiplier", "dry_multiplier", &mut chat.inference_params.dry_multiplier, 0.05);
                             dirty |= param_row_i32(ui, "Reasoning Budget", "reasoning_budget", &mut chat.inference_params.reasoning_budget);
+
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Structured Output").size(12.0).color(theme::p().text_secondary));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let mode_lbl = match chat.inference_params.structured_output_mode {
+                                        StructuredOutputMode::None => "Off",
+                                        StructuredOutputMode::JsonSchema => "JSON Schema",
+                                        StructuredOutputMode::Gbnf => "GBNF Grammar",
+                                    };
+                                    egui::ComboBox::from_id_salt("structured_output_mode")
+                                        .selected_text(mode_lbl)
+                                        .width(120.0)
+                                        .show_ui(ui, |ui| {
+                                            dirty |= ui
+                                                .selectable_value(
+                                                    &mut chat.inference_params.structured_output_mode,
+                                                    StructuredOutputMode::None,
+                                                    "Off",
+                                                )
+                                                .changed();
+                                            dirty |= ui
+                                                .selectable_value(
+                                                    &mut chat.inference_params.structured_output_mode,
+                                                    StructuredOutputMode::JsonSchema,
+                                                    "JSON Schema",
+                                                )
+                                                .changed();
+                                            dirty |= ui
+                                                .selectable_value(
+                                                    &mut chat.inference_params.structured_output_mode,
+                                                    StructuredOutputMode::Gbnf,
+                                                    "GBNF Grammar",
+                                                )
+                                                .changed();
+                                        });
+                                });
+                            });
+                            if chat.inference_params.structured_output_mode != StructuredOutputMode::None {
+                                let hint = match chat.inference_params.structured_output_mode {
+                                    StructuredOutputMode::JsonSchema => "{\"type\":\"object\",\"properties\":{...}}",
+                                    StructuredOutputMode::Gbnf => "root ::= \"{\" ... \"}\"",
+                                    StructuredOutputMode::None => "",
+                                };
+                                let resp = ui.add(
+                                    TextEdit::multiline(&mut chat.inference_params.structured_output_spec)
+                                        .desired_rows(3)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text(hint)
+                                        .font(egui::TextStyle::Monospace),
+                                );
+                                if resp.changed() {
+                                    dirty = true;
+                                }
+                                if let Err(err) = crate::server::validate_structured_output(
+                                    chat.inference_params.structured_output_mode,
+                                    &chat.inference_params.structured_output_spec,
+                                ) {
+                                    ui.label(RichText::new(err).size(11.0).color(theme::p().accent_red));
+                                }
+                            }
                         });
                 }
 

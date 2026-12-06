@@ -278,6 +278,14 @@ impl Default for LoadParams {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StructuredOutputMode {
+    #[default]
+    None,
+    JsonSchema,
+    Gbnf,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InferenceParams {
@@ -303,6 +311,8 @@ pub struct InferenceParams {
     pub pre_prompt_prefix: String,
     pub pre_prompt_suffix: String,
     pub antiprompt: Vec<String>,
+    pub structured_output_mode: StructuredOutputMode,
+    pub structured_output_spec: String,
 }
 
 impl Default for InferenceParams {
@@ -330,6 +340,8 @@ impl Default for InferenceParams {
             pre_prompt_prefix: "<|im_start|>system\n".to_string(),
             pre_prompt_suffix: "".to_string(),
             antiprompt: vec!["<|im_start|>".to_string(), "<|im_end|>".to_string()],
+            structured_output_mode: StructuredOutputMode::None,
+            structured_output_spec: String::new(),
         }
     }
 }
