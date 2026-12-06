@@ -1,6 +1,6 @@
 use super::*;
 impl StudioApp {
-    fn refresh_detected_backends(&mut self) {
+    pub(super) fn refresh_detected_backends(&mut self) {
         let custom_path = self
             .chats
             .get(self.active_chat_index())
@@ -26,7 +26,7 @@ impl StudioApp {
             .collect();
     }
 
-    fn handle_settings_action(&mut self, ctx: &egui::Context, action: SettingsAction) {
+    pub(super) fn handle_settings_action(&mut self, ctx: &egui::Context, action: SettingsAction) {
         match action {
             SettingsAction::None => {}
             SettingsAction::ChangeTheme(kind) => {
@@ -189,7 +189,7 @@ impl StudioApp {
         }
     }
 
-    fn sync_and_save_search_prefs(&mut self) {
+    pub(super) fn sync_and_save_search_prefs(&mut self) {
         self.prefs.search_query = self.pages_ui.search_query.clone();
         self.prefs.search_sort = self.pages_ui.search_sort.clone();
         self.prefs.search_filter_mode = self.pages_ui.search_filter_mode.as_key().to_string();
@@ -200,7 +200,7 @@ impl StudioApp {
         save_preferences(&self.prefs);
     }
 
-    fn spawn_search_request(&mut self, query: String, sort: String) {
+    pub(super) fn spawn_search_request(&mut self, query: String, sort: String) {
         self.search_request_id = self.search_request_id.wrapping_add(1);
         let req_id = self.search_request_id;
         if let Some(prev) = self.search_abort.take() {
@@ -221,7 +221,7 @@ impl StudioApp {
         self.search_abort = Some(join.abort_handle());
     }
 
-    fn spawn_repo_details_request(&mut self, repo_id: String) {
+    pub(super) fn spawn_repo_details_request(&mut self, repo_id: String) {
         self.pages_ui.details_loading = true;
         self.pages_ui.repo_files.clear();
         self.pages_ui.repo_readme.clear();
@@ -243,7 +243,7 @@ impl StudioApp {
         });
     }
 
-    fn spawn_home_discovery_request(&mut self) {
+    pub(super) fn spawn_home_discovery_request(&mut self) {
         if let Some(prev) = self.home_abort.take() {
             prev.abort();
         }
@@ -257,18 +257,18 @@ impl StudioApp {
         self.home_abort = Some(join.abort_handle());
     }
 
-    fn active_chat_index(&self) -> usize {
+    pub(super) fn active_chat_index(&self) -> usize {
         self.chats
             .iter()
             .position(|c| c.id == self.prefs.active_chat_id)
             .unwrap_or(0)
     }
 
-    fn set_toast(&mut self, msg: impl Into<String>) {
+    pub(super) fn set_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), std::time::Instant::now()));
     }
 
-    fn rescan_models(&mut self) {
+    pub(super) fn rescan_models(&mut self) {
         let tel = self.telemetry.lock().clone();
         self.local_models = Arc::from(scan_local_models(
             &self.prefs.models_dir,
@@ -279,7 +279,7 @@ impl StudioApp {
         self.sync_local_models_to_history();
     }
 
-    fn sync_local_models_to_history(&mut self) {
+    pub(super) fn sync_local_models_to_history(&mut self) {
         let mut changed = false;
         for m in self.local_models.iter() {
             if m.is_mmproj {
@@ -311,7 +311,7 @@ impl StudioApp {
         }
     }
 
-    fn missing_historical_models(&self) -> Vec<HistoricalModelEntry> {
+    pub(super) fn missing_historical_models(&self) -> Vec<HistoricalModelEntry> {
         let mut missing: Vec<HistoricalModelEntry> = self
             .historical_models
             .iter()
@@ -325,7 +325,7 @@ impl StudioApp {
         missing
     }
 
-    fn load_model(&mut self, model: LocalModelInfo) {
+    pub(super) fn load_model(&mut self, model: LocalModelInfo) {
         let now_ms = chrono::Utc::now().timestamp_millis();
         if let Some(h) = self.historical_models.iter_mut().find(|h| h.path == model.path) {
             h.last_used_at = now_ms;
@@ -376,7 +376,7 @@ impl StudioApp {
         );
     }
 
-    fn open_summary_modal_for(
+    pub(super) fn open_summary_modal_for(
         &mut self,
         chat_id: &str,
         purpose: SummaryModalPurpose,
@@ -430,7 +430,7 @@ impl StudioApp {
         }
     }
 
-    fn start_summarization_for(
+    pub(super) fn start_summarization_for(
         &mut self,
         chat_id: &str,
         mode: SummaryMode,
@@ -493,7 +493,7 @@ impl StudioApp {
         self.summary_abort = Some(abort);
     }
 
-    fn handle_summary_modal_action(&mut self, action: SummaryModalAction) {
+    pub(super) fn handle_summary_modal_action(&mut self, action: SummaryModalAction) {
         match action {
             SummaryModalAction::None => {}
             SummaryModalAction::Close => {
@@ -622,7 +622,7 @@ impl StudioApp {
         }
     }
 
-    fn build_story_strip_context(&self, chat: &ChatSession) -> StoryStripContext {
+    pub(super) fn build_story_strip_context(&self, chat: &ChatSession) -> StoryStripContext {
         let saved_rec = chat
             .latest_summary_id
             .as_deref()
@@ -675,7 +675,7 @@ impl StudioApp {
         }
     }
 
-    fn process_async_events(&mut self, ctx: &egui::Context) {
+    pub(super) fn process_async_events(&mut self, ctx: &egui::Context) {
         let mut any = false;
         while let Ok(ev) = self.stream_rx.try_recv() {
             any = true;
@@ -1143,7 +1143,7 @@ impl StudioApp {
         }
     }
 
-    fn handle_chat_action(&mut self, ctx: &egui::Context, action: ChatAction) {
+    pub(super) fn handle_chat_action(&mut self, ctx: &egui::Context, action: ChatAction) {
         match action {
             ChatAction::None => {}
             ChatAction::SaveChatsDirty => {
@@ -1744,7 +1744,7 @@ impl StudioApp {
         }
     }
 
-    fn handle_page_action(&mut self, action: PageAction) {
+    pub(super) fn handle_page_action(&mut self, action: PageAction) {
         match action {
             PageAction::None => {}
             PageAction::Navigate(tab) => {

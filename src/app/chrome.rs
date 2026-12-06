@@ -1,6 +1,6 @@
 use super::*;
 impl StudioApp {
-    fn drive_screenshot_capture(&mut self, ctx: &egui::Context, telemetry_ready: bool) {
+    pub(super) fn drive_screenshot_capture(&mut self, ctx: &egui::Context, telemetry_ready: bool) {
         let Some(ref shot_path) = self.screenshot_out else {
             return;
         };
@@ -56,7 +56,7 @@ impl StudioApp {
         }
     }
 
-    fn render_bottom_bar(
+    pub(super) fn render_bottom_bar(
         &mut self,
         ui: &mut egui::Ui,
         srv_status: ServerStatus,
@@ -239,7 +239,7 @@ impl StudioApp {
             });
     }
 
-    fn render_nav_rail(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn render_nav_rail(&mut self, ui: &mut egui::Ui) {
         egui::Panel::left("left_icon_rail")
             .exact_size(50.0)
             .resizable(false)
@@ -297,7 +297,7 @@ impl StudioApp {
             });
     }
 
-    fn render_top_chrome(
+    pub(super) fn render_top_chrome(
         &mut self,
         ui: &mut egui::Ui,
         tel: &SystemTelemetry,
@@ -693,7 +693,7 @@ impl StudioApp {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_workspace_body(
+    pub(super) fn render_workspace_body(
         &mut self,
         ui: &mut egui::Ui,
         tel: &SystemTelemetry,
@@ -1051,7 +1051,7 @@ impl StudioApp {
         }
     }
 
-    fn render_downloads_window(&mut self, ctx: &egui::Context) {
+    pub(super) fn render_downloads_window(&mut self, ctx: &egui::Context) {
         let mut open_dl = self.show_downloads_drawer;
         let mut trigger_rescan = false;
         let mut clear_finished = false;
@@ -1334,7 +1334,7 @@ impl StudioApp {
         }
     }
 
-    fn drive_middle_mouse_scroll(&mut self, ctx: &egui::Context, reticle_id: egui::Id) {
+    pub(super) fn drive_middle_mouse_scroll(&mut self, ctx: &egui::Context, reticle_id: egui::Id) {
         let (mid_pressed, mid_down, ptr_pos, dt, cancel_key, other_click) = ctx.input(|i| {
             (
                 i.pointer.button_pressed(egui::PointerButton::Middle),
@@ -1441,7 +1441,7 @@ impl StudioApp {
         );
     }
 
-    fn tick_passive_stats(&mut self, ctx: &egui::Context, downloading_now: usize) {
+    pub(super) fn tick_passive_stats(&mut self, ctx: &egui::Context, downloading_now: usize) {
         if self.screenshot_out.is_some() {
             return;
         }
@@ -1468,7 +1468,7 @@ impl StudioApp {
             self.stats_last_saved = now;
         }
     }
-    fn drive_token_and_kv_telemetry(&mut self, srv_status: ServerStatus) {
+    pub(super) fn drive_token_and_kv_telemetry(&mut self, srv_status: ServerStatus) {
         if srv_status != ServerStatus::Ready {
             self.chat_ui.kv_cache_used_tokens = None;
             self.chat_ui.kv_cache_total_tokens = None;
@@ -1523,7 +1523,7 @@ impl StudioApp {
         }
     }
 
-    fn render_fts_search_modal(&mut self, ctx: &egui::Context) {
+    pub(super) fn render_fts_search_modal(&mut self, ctx: &egui::Context) {
         if !self.show_fts_modal {
             return;
         }
