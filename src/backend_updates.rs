@@ -849,7 +849,7 @@ pub fn spawn_rollback_backend(
                 });
             }
         }
-    }
+    });
 }
 
 #[cfg(test)]
