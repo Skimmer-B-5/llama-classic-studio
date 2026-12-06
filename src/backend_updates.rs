@@ -312,7 +312,6 @@ fn convert_gh_release(r: GhRelease) -> BackendReleaseInfo {
             .map(|a| ReleaseAssetSpec {
                 name: a.name,
                 download_url: a.browser_download_url,
-                size_bytes: a.size,
                 sha256_hex: a.digest.and_then(|d| {
                     d.strip_prefix("sha256:")
                         .map(|s| s.trim().to_ascii_lowercase())
@@ -815,13 +814,11 @@ mod tests {
                 ReleaseAssetSpec {
                     name: "llama-b13023-bin-win-cuda-12.4-x64.zip".into(),
                     download_url: "https://example/cuda.zip".into(),
-                    size_bytes: 123,
                     sha256_hex: Some("abc".into()),
                 },
                 ReleaseAssetSpec {
                     name: "llama-b13023-bin-win-vulkan-x64.zip".into(),
                     download_url: "https://example/vulkan.zip".into(),
-                    size_bytes: 456,
                     sha256_hex: None,
                 },
             ],
