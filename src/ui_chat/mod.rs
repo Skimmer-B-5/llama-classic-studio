@@ -431,7 +431,7 @@ fn approx_pill_width(label: &str) -> f32 {
 
 fn render_chat_toolbar(
     ui: &mut Ui,
-    chat: &ChatSession,
+    chat: &mut ChatSession,
     loaded_model: Option<&LocalModelInfo>,
     all_models: &[LocalModelInfo],
     reload_target_path: Option<&str>,
