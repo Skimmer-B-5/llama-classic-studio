@@ -311,7 +311,7 @@ pub fn compact_model_badge_name(raw: &str) -> String {
     let result = if clean.is_empty() { stem } else { clean };
     if result.chars().count() > 24 {
         let mut s: String = result.chars().take(23).collect();
-        s.push('â€¦');
+        s.push('…');
         s
     } else {
         result.to_string()
@@ -803,7 +803,7 @@ fn render_chat_messages(
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(
-                                                    "Established canon, character states, writing style, and the CURRENT SCENE â€” CONTINUATION POINT are loaded cleanly into background system context.\n\nSend your next turn below whenever you're ready to resume the story. Your original conversation remains intact.",
+                                                    "Established canon, character states, writing style, and the CURRENT SCENE — CONTINUATION POINT are loaded cleanly into background system context.\n\nSend your next turn below whenever you're ready to resume the story. Your original conversation remains intact.",
                                                 )
                                                 .size(12.5)
                                                 .color(theme::p().text_secondary),
@@ -1537,7 +1537,7 @@ fn render_message_surface_and_body(
                     save_clicked = theme::primary_blue_button(ui, "Save").clicked();
                     cancel_clicked = theme::outline_button(ui, "Cancel").clicked();
                     ui.label(
-                        RichText::new("Enter to save Â· Shift+Enter new line Â· Esc to cancel")
+                        RichText::new("Enter to save · Shift+Enter new line · Esc to cancel")
                             .size(10.5)
                             .color(theme::p().text_muted),
                     );
@@ -2052,7 +2052,7 @@ fn render_chat_footer(
 
                         ui.vertical_centered(|ui| {
                             ui.label(
-                                RichText::new("âŽ to send, shift + âŽ for new line")
+                                RichText::new("⏎ to send, shift + ⏎ for new line")
                                     .size(11.0)
                                     .color(theme::p().text_muted),
                             );
@@ -2566,7 +2566,7 @@ fn render_empty_chat_hints(ui: &mut Ui) {
             ui.add_space(6.0);
             ui.label(
                 RichText::new(
-                    "Click USER below to toggle USER / ASSISTANT  Â·  Double-click any message to edit",
+                    "Click USER below to toggle USER / ASSISTANT  ·  Double-click any message to edit",
                 )
                 .size(11.5)
                 .color(theme::p().text_muted),
@@ -2599,7 +2599,7 @@ fn render_empty_chat_hints(ui: &mut Ui) {
             ui.add_space(8.0);
             ui.label(
                 RichText::new(
-                    "Enter to send Â· Shift+Enter for new line Â· Double-tap any message to edit",
+                    "Enter to send · Shift+Enter for new line · Double-tap any message to edit",
                 )
                 .size(11.5)
                 .color(theme::p().text_muted),
@@ -2651,7 +2651,7 @@ fn render_empty_chat_hints(ui: &mut Ui) {
                     ui.set_max_width(inner_w);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!("â€¢  {hint}"))
+                            RichText::new(format!("•  {hint}"))
                                 .size(12.5)
                                 .color(theme::p().text_secondary),
                         )

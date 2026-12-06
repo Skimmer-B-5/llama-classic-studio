@@ -590,7 +590,7 @@ impl StudioApp {
                     selected_version: 0,
                 },
             ];
-            let sum_txt = "### Story Overview\nElena and Captain Vane uncovered the brass cipher beneath the flooded observatory.\n\n### Characters\n- **Elena Rostova**: Analytical archivist with a sprained wrist holding the brass astrolabe.\n- **Captain Vane**: Skeptical mercenary committed to protecting the remaining crew.\n\n### Relationships\nGuarded mutual trust forged after Chamber 3 collapsed.\n\n### Established Facts\n- Eastern floodgate seals automatically at midnight.\n- Vane secretly knows the harbor master bribed the quartermaster.\n\n### Narrative Continuity\nThey reached the wet granite landing outside the lantern room door.\n\n### Writing Style\nThird-person limited past tense; grounded tactile sensory detail.\n\n### CURRENT SCENE â€” CONTINUATION POINT\nElena stands two steps below Vane clutching the brass astrolabe. Rain lashes the arched slit window. Vane's hand rests on the iron latch; he just warned quietly not to draw first. Elena's immediate choice on entering or signaling is expected next.".to_string();
+            let sum_txt = "### Story Overview\nElena and Captain Vane uncovered the brass cipher beneath the flooded observatory.\n\n### Characters\n- **Elena Rostova**: Analytical archivist with a sprained wrist holding the brass astrolabe.\n- **Captain Vane**: Skeptical mercenary committed to protecting the remaining crew.\n\n### Relationships\nGuarded mutual trust forged after Chamber 3 collapsed.\n\n### Established Facts\n- Eastern floodgate seals automatically at midnight.\n- Vane secretly knows the harbor master bribed the quartermaster.\n\n### Narrative Continuity\nThey reached the wet granite landing outside the lantern room door.\n\n### Writing Style\nThird-person limited past tense; grounded tactile sensory detail.\n\n### CURRENT SCENE — CONTINUATION POINT\nElena stands two steps below Vane clutching the brass astrolabe. Rain lashes the arched slit window. Vane's hand rests on the iron latch; he just warned quietly not to draw first. Elena's immediate choice on entering or signaling is expected next.".to_string();
             let rec = ConversationSummaryRecord {
                 summary_id: "demo_sum_1".into(),
                 source_chat_id: orig.id.clone(),
@@ -742,7 +742,7 @@ impl StudioApp {
                 app.upd_tx.clone(),
             );
             app.set_toast(format!(
-                "No llama.cpp backend found â€” downloading llama-server for {:?}",
+                "No llama.cpp backend found — downloading llama-server for {:?}",
                 gpu_target
             ));
         }
@@ -848,7 +848,7 @@ impl eframe::App for StudioApp {
             self.rescan_models();
             self.stats.observe_download_completed();
             self.stats_dirty = true;
-            self.set_toast("Download completed â€” model added to My Models");
+            self.set_toast("Download completed — model added to My Models");
         }
 
         self.tick_passive_stats(&ctx, downloading_now);

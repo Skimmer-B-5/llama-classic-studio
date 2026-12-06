@@ -977,7 +977,7 @@ impl StudioApp {
                                 };
                                 if b.installed {
                                     b.update_status = match b.update_available {
-                                        Some(true) => format!("Update available ({}) â€” requires confirmation", rel.tag),
+                                        Some(true) => format!("Update available ({}) — requires confirmation", rel.tag),
                                         Some(false) => "Up to date".to_string(),
                                         None => "Checked".to_string(),
                                     };
@@ -988,7 +988,7 @@ impl StudioApp {
                             notes.push(format!("Ollama check failed: {e}"));
                         }
                     }
-                    self.settings_ui.last_check_summary = Some(notes.join("   â€¢   "));
+                    self.settings_ui.last_check_summary = Some(notes.join("   •   "));
                 }
             }
         }
