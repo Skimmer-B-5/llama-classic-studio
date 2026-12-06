@@ -3634,6 +3634,7 @@ mod tests {
         });
         let mut plain_on_enter = false;
         let _ = ctx.run_ui(plain_enter_raw, |ui| {
+            ui.ctx().input_mut(|i| i.modifiers = egui::Modifiers::NONE);
             plain_on_enter = ui.input(is_plain_enter);
         });
         assert!(plain_on_enter);
