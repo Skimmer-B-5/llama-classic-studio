@@ -160,6 +160,7 @@ impl ProseBlock {
     }
 }
 
+#[derive(Clone)]
 struct FinalizedProse {
     job: egui::text::LayoutJob,
     links: Vec<LinkSpan>,
@@ -176,6 +177,7 @@ struct InlineStyle<'a> {
     link_url: Option<&'a str>,
 }
 
+#[derive(Clone)]
 enum MdElement {
     Prose(FinalizedProse),
     Code { lang: String, code: String },
@@ -967,7 +969,7 @@ pub fn render_message_body_styled(
             ui.add(egui::Label::new(job).selectable(true));
         }
         OutputRenderMode::Markdown => {
-            let elements = parse_markdown_elements_styled(text, max_w, rtl, prefer_serif);
+            let elements = parse_markdown_cached(text, max_w, rtl, prefer_serif);
             let total = elements.len();
             for (idx, el) in elements.into_iter().enumerate() {
                 let has_next = idx + 1 < total;
@@ -1025,6 +1027,90 @@ pub fn render_message_body_styled(
             }
         }
     }
+}
+
+fn parse_markdown_cached(
+    text: &str,
+    max_width: f32,
+    rtl: bool,
+    prefer_serif: bool,
+) -> Vec<MdElement> {
+    use std::cell::RefCell;
+    use std::collections::{HashMap, VecDeque};
+    use std::hash::{Hash, Hasher};
+
+    const MAX_ENTRIES: usize = 96;
+    struct CacheState {
+        map: HashMap<u64, (String, u32, u8, u32, u32, bool, bool, Vec<MdElement>)>,
+        order: VecDeque<u64>,
+    }
+    thread_local! {
+        static MD_CACHE: RefCell<CacheState> = RefCell::new(CacheState {
+            map: HashMap::with_capacity(MAX_ENTRIES),
+            order: VecDeque::with_capacity(MAX_ENTRIES),
+        });
+    }
+
+    let width_q = (max_width * 2.0).round() as u32;
+    let theme_code = theme::active_theme() as u8;
+    let size_bits = theme::chat_prose_size().to_bits();
+    let lh_bits = theme::chat_line_height().to_bits();
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    width_q.hash(&mut hasher);
+    theme_code.hash(&mut hasher);
+    size_bits.hash(&mut hasher);
+    lh_bits.hash(&mut hasher);
+    rtl.hash(&mut hasher);
+    prefer_serif.hash(&mut hasher);
+    let key = hasher.finish();
+
+    let cached = MD_CACHE.with(|cell| {
+        let state = cell.borrow();
+        state.map.get(&key).and_then(|entry| {
+            if entry.0 == text
+                && entry.1 == width_q
+                && entry.2 == theme_code
+                && entry.3 == size_bits
+                && entry.4 == lh_bits
+                && entry.5 == rtl
+                && entry.6 == prefer_serif
+            {
+                Some(entry.7.clone())
+            } else {
+                None
+            }
+        })
+    });
+    if let Some(hit) = cached {
+        return hit;
+    }
+
+    let parsed = parse_markdown_elements_styled(text, max_width, rtl, prefer_serif);
+    MD_CACHE.with(|cell| {
+        let mut state = cell.borrow_mut();
+        if state.map.len() >= MAX_ENTRIES
+            && let Some(old_k) = state.order.pop_front()
+        {
+            state.map.remove(&old_k);
+        }
+        state.order.push_back(key);
+        state.map.insert(
+            key,
+            (
+                text.to_string(),
+                width_q,
+                theme_code,
+                size_bits,
+                lh_bits,
+                rtl,
+                prefer_serif,
+                parsed.clone(),
+            ),
+        );
+    });
+    parsed
 }
 
 #[cfg(test)]

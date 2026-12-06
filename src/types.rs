@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum NavTab {
@@ -631,6 +632,8 @@ pub struct DetectedBackendInfo {
 pub struct HfModelFile {
     pub label: String,
     pub shard_filenames: Vec<String>,
+    #[serde(default)]
+    pub shard_sizes: Vec<u64>,
     pub download_urls: Vec<String>,
     pub size_bytes: u64,
     pub quant: String,
@@ -660,6 +663,39 @@ pub struct DownloadTask {
     pub dest_dir: String,
     pub models_root: String,
     pub file_spec: HfModelFile,
+    pub worker_gen: u64,
+    pub io_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl DownloadTask {
+    pub fn new(
+        id: u64,
+        repo_id: String,
+        label: String,
+        total_bytes: u64,
+        downloaded_bytes: u64,
+        state: DownloadState,
+        error: Option<String>,
+        dest_dir: String,
+        models_root: String,
+        file_spec: HfModelFile,
+    ) -> Self {
+        Self {
+            id,
+            repo_id,
+            label,
+            total_bytes,
+            downloaded_bytes,
+            speed_bps: 0.0,
+            state,
+            error,
+            dest_dir,
+            models_root,
+            file_spec,
+            worker_gen: 1,
+            io_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -680,6 +716,7 @@ pub struct SystemTelemetry {
     pub ram_total_gb: f32,
     pub app_ram_mb: f32,
     pub cpu_percent: f32,
+    pub gpu_load_percent: Option<f32>,
     pub vram_used_mb: f32,
     pub vram_total_mb: f32,
     pub gpu_name: String,

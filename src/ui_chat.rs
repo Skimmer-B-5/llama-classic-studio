@@ -15,6 +15,7 @@ pub struct ChatUiState {
     pub renaming_chat_id: Option<String>,
     pub rename_buffer: String,
     pub editing_msg: Option<(u64, String)>,
+    pub just_focused_edit_id: Option<u64>,
     pub expanded_thinks: HashSet<(String, u64)>,
     pub show_settings_panel: bool,
     pub open_params: bool,
@@ -46,6 +47,7 @@ impl Default for ChatUiState {
             renaming_chat_id: None,
             rename_buffer: String::new(),
             editing_msg: None,
+            just_focused_edit_id: None,
             expanded_thinks: HashSet::new(),
             show_settings_panel: true,
             // Collapse parameter groups on startup to keep clean System Prompt + Tools height.
@@ -1140,6 +1142,7 @@ fn render_message_action_icons(
         {
             let txt = msg.current().map(|v| v.content.clone()).unwrap_or_default();
             state.editing_msg = Some((msg_id, txt));
+            state.just_focused_edit_id = Some(msg_id);
         }
         if msg.role == Role::Assistant {
             if icons::subtle_icon_button(
@@ -1423,9 +1426,18 @@ fn render_message_action_icons(
                 }
 
                 ui.add_space(6.0);
-                let enter_submit = ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+                let enter_submit = ui.input(|i| {
+                    i.key_pressed(egui::Key::Enter)
+                        && !i.modifiers.shift
+                        && !i.modifiers.ctrl
+                        && !i.modifiers.alt
+                });
                 let edit_resp = ui.add(
                     TextEdit::multiline(&mut state.rewrite_instruction)
+                        .return_key(Some(egui::KeyboardShortcut::new(
+                            egui::Modifiers::SHIFT,
+                            egui::Key::Enter,
+                        )))
                         .desired_width(304.0)
                         .desired_rows(2)
                         .hint_text(
@@ -1533,6 +1545,8 @@ fn render_message_surface_and_body(
             .inner_margin(egui::Margin::symmetric(4, 4)),
     };
     let margin_horiz = (frame.inner_margin.left + frame.inner_margin.right) as f32;
+    let mut double_tap_target: Option<String> = None;
+    let mut body_rect = egui::Rect::NOTHING;
 
     let frame_resp = frame.show(ui, |ui| {
         let inner_w = (body_w - margin_horiz).max(80.0);
@@ -1542,26 +1556,57 @@ fn render_message_surface_and_body(
         if is_editing {
             let mut save_clicked = false;
             let mut cancel_clicked = false;
+            let edit_id = ui.make_persistent_id(("chat_msg_edit", msg_id));
+            let enter_save = ui.input(|i| {
+                i.key_pressed(egui::Key::Enter)
+                    && !i.modifiers.shift
+                    && !i.modifiers.ctrl
+                    && !i.modifiers.alt
+            });
+            let esc_cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let mut has_edit_focus = false;
             if let Some((_, ref mut buf)) = state.editing_msg {
-                ui.add(
+                let edit_resp = ui.add(
                     TextEdit::multiline(buf)
+                        .id(edit_id)
+                        .return_key(Some(egui::KeyboardShortcut::new(
+                            egui::Modifiers::SHIFT,
+                            egui::Key::Enter,
+                        )))
                         .desired_width(inner_w)
-                        .desired_rows(4),
+                        .desired_rows(3),
                 );
+                if state.just_focused_edit_id == Some(msg_id) {
+                    edit_resp.request_focus();
+                    let end_char = buf.chars().count();
+                    if let Some(mut tstate) = egui::TextEdit::load_state(ui.ctx(), edit_id) {
+                        tstate.cursor.set_char_range(Some(
+                            egui::text::CCursorRange::one(egui::text::CCursor::new(end_char)),
+                        ));
+                        tstate.store(ui.ctx(), edit_id);
+                    }
+                    state.just_focused_edit_id = None;
+                }
+                has_edit_focus = edit_resp.has_focus();
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     save_clicked = theme::primary_blue_button(ui, "Save").clicked();
                     cancel_clicked = theme::outline_button(ui, "Cancel").clicked();
+                    ui.label(
+                        RichText::new("Enter to save · Shift+Enter new line · Esc to cancel")
+                            .size(10.5)
+                            .color(theme::p().text_muted),
+                    );
                 });
             }
-            if save_clicked {
+            if save_clicked || (has_edit_focus && enter_save) {
                 if let Some((_, new_txt)) = state.editing_msg.take()
                     && let Some(v) = msg.current_mut()
                 {
                     v.content = new_txt;
                 }
                 *action = ChatAction::SaveChatsDirty;
-            } else if cancel_clicked {
+            } else if cancel_clicked || (has_edit_focus && esc_cancel) {
                 state.editing_msg = None;
             }
         } else if let Some(ver) = msg.current().cloned() {
@@ -1687,12 +1732,29 @@ fn render_message_surface_and_body(
                         prefer_serif,
                     );
                 });
+                body_rect = resp.response.rect;
                 if resp.response.double_clicked() {
-                    state.editing_msg = Some((msg_id, ver.content.clone()));
+                    double_tap_target = Some(ver.content.clone());
                 }
             }
         }
     });
+
+    if !is_editing {
+        let bubble_dbl = frame_resp.response.interact(egui::Sense::click()).double_clicked()
+            || ui.input(|i| {
+                i.pointer.button_double_clicked(egui::PointerButton::Primary)
+                    && i.pointer
+                        .interact_pos()
+                        .is_some_and(|p| body_rect.contains(p) || frame_resp.response.rect.contains(p))
+            });
+        if bubble_dbl
+            && let Some(content) = double_tap_target.or_else(|| msg.current().map(|v| v.content.clone()))
+        {
+            state.editing_msg = Some((msg_id, content));
+            state.just_focused_edit_id = Some(msg_id);
+        }
+    }
 
     frame_resp.response.rect.height()
 }
@@ -2174,20 +2236,20 @@ fn render_chat_composer(
                         && state.input_role == Role::User
                     {
                         if text_w < 190.0 {
-                            "Reload model..."
+                            "Reload model"
                         } else {
                             "Reload the model to continue"
                         }
                     } else if state.input_role == Role::Assistant {
                         if text_w < 190.0 {
-                            "Prefill..."
+                            "Prefill"
                         } else {
-                            "Enter assistant prefill..."
+                            "Prefill assistant response"
                         }
                     } else if text_w < 170.0 {
-                        "Message..."
+                        "Message"
                     } else {
-                        "Enter a user message ..."
+                        "Message model"
                     };
                     let composer_id = ui.make_persistent_id("chat_composer_input");
                     let can_autofocus = !ui.ctx().memory(|m| m.focused().is_some())
@@ -2227,11 +2289,19 @@ fn render_chat_composer(
                         }
                     }
 
-                    let enter_send =
-                        ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+                    let enter_send = ui.input(|i| {
+                        i.key_pressed(egui::Key::Enter)
+                            && !i.modifiers.shift
+                            && !i.modifiers.ctrl
+                            && !i.modifiers.alt
+                    });
                     let mut enter_triggered = false;
                     let max_composer_h =
                         (ui.ctx().content_rect().height() * 0.34).clamp(110.0, 260.0);
+                    let shift_return = Some(egui::KeyboardShortcut::new(
+                        egui::Modifiers::SHIFT,
+                        egui::Key::Enter,
+                    ));
 
                     // Measure natural wrapped height so the input box grows UPWARD line-by-line
                     // cleanly and only introduces a scrollbar once content exceeds `max_composer_h`.
@@ -2251,19 +2321,19 @@ fn render_chat_composer(
                     });
                     let natural_h = (galley.size().y + 4.0).max(20.0);
 
+                    let mut edit_focused = false;
                     if natural_h <= max_composer_h {
                         let edit_resp = ui.add_sized(
                             vec2(text_w, natural_h),
                             TextEdit::multiline(&mut state.input_text)
                                 .id(composer_id)
+                                .return_key(shift_return)
                                 .hint_text(hint)
                                 .frame(Frame::NONE)
                                 .desired_width(text_w)
                                 .desired_rows(1),
                         );
-                        if edit_resp.has_focus() && enter_send && !is_streaming {
-                            enter_triggered = true;
-                        }
+                        edit_focused = edit_resp.has_focus();
                     } else {
                         ScrollArea::vertical()
                             .id_salt("composer_input_scroll")
@@ -2275,20 +2345,22 @@ fn render_chat_composer(
                                 let edit_resp = ui.add(
                                     TextEdit::multiline(&mut state.input_text)
                                         .id(composer_id)
+                                        .return_key(shift_return)
                                         .hint_text(hint)
                                         .frame(Frame::NONE)
                                         .desired_width(text_w)
                                         .desired_rows(1),
                                 );
-                                if edit_resp.has_focus() && enter_send && !is_streaming {
-                                    enter_triggered = true;
-                                }
+                                edit_focused = edit_resp.has_focus();
                             });
                     }
+                    if enter_send
+                        && !is_streaming
+                        && (edit_focused || (can_autofocus && !state.input_text.trim().is_empty()))
+                    {
+                        enter_triggered = true;
+                    }
                     if enter_triggered {
-                        while state.input_text.ends_with('\n') || state.input_text.ends_with('\r') {
-                            state.input_text.pop();
-                        }
                         if state.input_text.trim().eq_ignore_ascii_case("/claude") {
                             state.input_text.clear();
                             action = ChatAction::ToggleClaudeEasterEgg;
@@ -2554,20 +2626,20 @@ fn render_empty_chat_hints(ui: &mut Ui) {
             ui.add(icons::orchord_logo(84.0));
             ui.add_space(12.0);
             ui.label(
-                RichText::new("Welcome to Orchord")
+                RichText::new("Orchord")
                     .font(theme::display_font(26.0))
                     .color(theme::p().heading_fg),
             );
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             ui.label(
-                RichText::new("Prompt a local LLM in a multi-turn conversation")
+                RichText::new("Local multi-turn studio")
                     .font(theme::prose_font(16.0, true))
                     .color(theme::p().text_secondary),
             );
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             ui.label(
                 RichText::new(
-                    "Click USER below to toggle USER / ASSISTANT  ·  Double-click any message to edit",
+                    "Enter to send · Shift+Enter for new line · Double-tap any message to edit",
                 )
                 .size(11.5)
                 .color(theme::p().text_muted),

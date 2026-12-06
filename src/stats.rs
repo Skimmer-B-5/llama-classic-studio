@@ -26,10 +26,22 @@ pub struct UserStatsMemory {
     pub session_count: u64,
     pub total_user_messages: u64,
     pub total_assistant_messages: u64,
+    pub total_user_words: u64,
+    pub total_assistant_words: u64,
+    pub total_user_chars: u64,
+    pub total_assistant_chars: u64,
+    pub longest_user_msg_words: u64,
+    pub longest_ai_msg_words: u64,
+    pub user_questions_asked: u64,
     pub total_tokens_generated: u64,
+    pub fastest_ai_tps: f32,
+    pub tps_sum: f64,
+    pub tps_samples: u64,
     pub total_summaries_created: u64,
     pub total_downloads_completed: u64,
     pub word_counts: HashMap<String, u64>,
+    pub user_word_counts: HashMap<String, u64>,
+    pub ai_word_counts: HashMap<String, u64>,
     pub theme_counts: BTreeMap<String, u64>,
     pub activity_counts: BTreeMap<String, u64>,
     pub model_usage: BTreeMap<String, ModelUsageEntry>,
@@ -45,10 +57,22 @@ impl Default for UserStatsMemory {
             session_count: 1,
             total_user_messages: 0,
             total_assistant_messages: 0,
+            total_user_words: 0,
+            total_assistant_words: 0,
+            total_user_chars: 0,
+            total_assistant_chars: 0,
+            longest_user_msg_words: 0,
+            longest_ai_msg_words: 0,
+            user_questions_asked: 0,
             total_tokens_generated: 0,
+            fastest_ai_tps: 0.0,
+            tps_sum: 0.0,
+            tps_samples: 0,
             total_summaries_created: 0,
             total_downloads_completed: 0,
             word_counts: HashMap::new(),
+            user_word_counts: HashMap::new(),
+            ai_word_counts: HashMap::new(),
             theme_counts: BTreeMap::new(),
             activity_counts: BTreeMap::new(),
             model_usage: BTreeMap::new(),
@@ -264,10 +288,90 @@ fn classify_theme_keywords(lower: &str) -> Vec<&'static str> {
     hits
 }
 
+fn count_raw_words_and_extract(
+    text: &str,
+    map: &mut HashMap<String, u64>,
+) -> u64 {
+    let mut word_total = 0u64;
+    let mut word_buf = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphabetic() || ch == '\'' {
+            word_buf.push(ch.to_ascii_lowercase());
+        } else if !word_buf.is_empty() {
+            let clean = word_buf.trim_matches('\'');
+            word_total += 1;
+            if clean.len() >= 3 && !is_stopword(clean) {
+                *map.entry(clean.to_string()).or_insert(0) += 1;
+            }
+            word_buf.clear();
+        }
+    }
+    if !word_buf.is_empty() {
+        let clean = word_buf.trim_matches('\'');
+        word_total += 1;
+        if clean.len() >= 3 && !is_stopword(clean) {
+            *map.entry(clean.to_string()).or_insert(0) += 1;
+        }
+    }
+    word_total
+}
+
+fn prune_word_map(map: &mut HashMap<String, u64>) {
+    if map.len() > PRUNE_THRESHOLD_WORDS {
+        let mut pairs: Vec<(String, u64)> = map.drain().collect();
+        pairs.sort_by(|a, b| b.1.cmp(&a.1));
+        pairs.truncate(MAX_TRACKED_WORDS);
+        *map = pairs.into_iter().collect();
+    }
+}
+
 impl UserStatsMemory {
     pub fn ensure_buckets(&mut self) {
         if self.hour_buckets.len() != 24 {
             self.hour_buckets.resize(24, 0);
+        }
+        if self.user_word_counts.is_empty() && !self.word_counts.is_empty() {
+            self.user_word_counts = self.word_counts.clone();
+        }
+    }
+
+    pub fn backfill_split_from_chats_if_needed(&mut self, chats: &[ChatSession]) {
+        self.ensure_buckets();
+        if (self.total_user_words > 0 || self.total_assistant_words > 0) || chats.is_empty() {
+            return;
+        }
+        for chat in chats {
+            for msg in &chat.messages {
+                let Some(ver) = msg.current() else {
+                    continue;
+                };
+                match msg.role {
+                    Role::User => {
+                        let wc = count_raw_words_and_extract(&ver.content, &mut self.user_word_counts);
+                        self.total_user_words += wc;
+                        self.total_user_chars += ver.content.chars().count() as u64;
+                        self.longest_user_msg_words = self.longest_user_msg_words.max(wc);
+                        if ver.content.contains('?') {
+                            self.user_questions_asked += 1;
+                        }
+                    }
+                    Role::Assistant => {
+                        let wc = count_raw_words_and_extract(&ver.content, &mut self.ai_word_counts);
+                        self.total_assistant_words += wc;
+                        self.total_assistant_chars += ver.content.chars().count() as u64;
+                        self.longest_ai_msg_words = self.longest_ai_msg_words.max(wc);
+                        if let Some(tps) = ver.tokens_per_sec {
+                            self.observe_generation_speed(Some(tps));
+                        }
+                    }
+                    Role::System => {}
+                }
+            }
+        }
+        prune_word_map(&mut self.user_word_counts);
+        prune_word_map(&mut self.ai_word_counts);
+        if !self.user_word_counts.is_empty() {
+            self.word_counts = self.user_word_counts.clone();
         }
     }
 
@@ -299,6 +403,7 @@ impl UserStatsMemory {
 
     pub fn seed_from_chats_once(&mut self, chats: &[ChatSession], summary_count: usize) {
         if self.seeded_from_archive {
+            self.backfill_split_from_chats_if_needed(chats);
             return;
         }
         self.seeded_from_archive = true;
@@ -327,6 +432,9 @@ impl UserStatsMemory {
                         .map(|d| d.with_timezone(&chrono::Local).hour())
                         .unwrap_or(12);
                     self.observe_message_at(&ver.content, msg.role, &chat.title, is_cont, hour);
+                    if msg.role == Role::Assistant {
+                        self.observe_generation_speed(ver.tokens_per_sec);
+                    }
                 }
             }
         }
@@ -344,6 +452,19 @@ impl UserStatsMemory {
         self.observe_message_at(text, role, chat_title, is_continuation, hour);
     }
 
+    pub fn observe_generation_speed(&mut self, tps: Option<f32>) {
+        if let Some(val) = tps
+            && val.is_finite()
+            && val > 0.0
+        {
+            if val > self.fastest_ai_tps {
+                self.fastest_ai_tps = val;
+            }
+            self.tps_sum += val as f64;
+            self.tps_samples += 1;
+        }
+    }
+
     pub fn observe_message_at(
         &mut self,
         text: &str,
@@ -353,67 +474,54 @@ impl UserStatsMemory {
         local_hour: u32,
     ) {
         self.ensure_buckets();
-        match role {
-            Role::User => self.total_user_messages += 1,
-            Role::Assistant => self.total_assistant_messages += 1,
-            Role::System => {}
-        }
-        let est_tok = ((text.chars().count() + 3) / 4) as u64;
-        if role == Role::Assistant {
-            self.total_tokens_generated += est_tok;
-        }
+        let char_len = text.chars().count() as u64;
+        let est_tok = (char_len + 3) / 4;
         let h_idx = (local_hour as usize).min(23);
-        if role == Role::User {
-            self.hour_buckets[h_idx] += 1;
-        }
 
-        // Tokenize user messages cleanly for common-word memory (skip noisy system/code templates)
-        if role == Role::User {
-            let mut word_buf = String::new();
-            let mut word_total = 0usize;
-            for ch in text.chars() {
-                if ch.is_ascii_alphabetic() || ch == '\'' {
-                    word_buf.push(ch.to_ascii_lowercase());
-                } else if !word_buf.is_empty() {
-                    let clean = word_buf.trim_matches('\'');
-                    if clean.len() >= 3 && !is_stopword(clean) {
-                        *self.word_counts.entry(clean.to_string()).or_insert(0) += 1;
-                        word_total += 1;
-                    }
-                    word_buf.clear();
+        match role {
+            Role::User => {
+                self.total_user_messages += 1;
+                self.total_user_chars += char_len;
+                self.hour_buckets[h_idx] += 1;
+                let wc = count_raw_words_and_extract(text, &mut self.user_word_counts);
+                self.total_user_words += wc;
+                self.longest_user_msg_words = self.longest_user_msg_words.max(wc);
+                if text.contains('?') {
+                    self.user_questions_asked += 1;
                 }
-            }
-            if !word_buf.is_empty() {
-                let clean = word_buf.trim_matches('\'');
-                if clean.len() >= 3 && !is_stopword(clean) {
-                    *self.word_counts.entry(clean.to_string()).or_insert(0) += 1;
-                    word_total += 1;
+                prune_word_map(&mut self.user_word_counts);
+                self.word_counts = self.user_word_counts.clone();
+
+                let combined_lower = format!("{} {}", chat_title, text).to_ascii_lowercase();
+                let themes = classify_theme_keywords(&combined_lower);
+                for t in &themes {
+                    *self.theme_counts.entry((*t).to_string()).or_insert(0) += 1;
                 }
-            }
-            if self.word_counts.len() > PRUNE_THRESHOLD_WORDS {
-                self.prune_word_counts();
-            }
 
-            let combined_lower = format!("{} {}", chat_title, text).to_ascii_lowercase();
-            let themes = classify_theme_keywords(&combined_lower);
-            for t in &themes {
-                *self.theme_counts.entry((*t).to_string()).or_insert(0) += 1;
+                let activity = if is_continuation {
+                    "Story Continuation & Long RP"
+                } else if themes.contains(&"Coding & Technical") {
+                    "Coding & Debugging"
+                } else if themes.contains(&"Roleplay & Story")
+                    || themes.contains(&"Romance & Relationships")
+                    || wc >= 28
+                {
+                    "Long-form Roleplay & Storytelling"
+                } else {
+                    "Quick Chat & Brainstorming"
+                };
+                *self.activity_counts.entry(activity.to_string()).or_insert(0) += 1;
             }
-
-            // Classify primary activity passively
-            let activity = if is_continuation {
-                "Story Continuation & Long RP"
-            } else if themes.contains(&"Coding & Technical") {
-                "Coding & Debugging"
-            } else if themes.contains(&"Roleplay & Story")
-                || themes.contains(&"Romance & Relationships")
-                || word_total >= 28
-            {
-                "Long-form Roleplay & Storytelling"
-            } else {
-                "Quick Chat & Brainstorming"
-            };
-            *self.activity_counts.entry(activity.to_string()).or_insert(0) += 1;
+            Role::Assistant => {
+                self.total_assistant_messages += 1;
+                self.total_assistant_chars += char_len;
+                self.total_tokens_generated += est_tok;
+                let wc = count_raw_words_and_extract(text, &mut self.ai_word_counts);
+                self.total_assistant_words += wc;
+                self.longest_ai_msg_words = self.longest_ai_msg_words.max(wc);
+                prune_word_map(&mut self.ai_word_counts);
+            }
+            Role::System => {}
         }
 
         self.last_updated_at = chrono::Utc::now().timestamp_millis();
@@ -467,19 +575,36 @@ impl UserStatsMemory {
         }
     }
 
-    fn prune_word_counts(&mut self) {
-        let mut pairs: Vec<(String, u64)> = self.word_counts.drain().collect();
-        pairs.sort_by(|a, b| b.1.cmp(&a.1));
-        pairs.truncate(MAX_TRACKED_WORDS);
-        self.word_counts = pairs.into_iter().collect();
-    }
-
-    pub fn top_words(&self, limit: usize) -> Vec<(&str, u64)> {
-        let mut items: Vec<(&str, u64)> =
-            self.word_counts.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    pub fn top_user_words(&self, limit: usize) -> Vec<(&str, u64)> {
+        let src = if !self.user_word_counts.is_empty() {
+            &self.user_word_counts
+        } else {
+            &self.word_counts
+        };
+        let mut items: Vec<(&str, u64)> = src.iter().map(|(k, v)| (k.as_str(), *v)).collect();
         items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
         items.truncate(limit);
         items
+    }
+
+    pub fn top_ai_words(&self, limit: usize) -> Vec<(&str, u64)> {
+        let mut items: Vec<(&str, u64)> = self
+            .ai_word_counts
+            .iter()
+            .map(|(k, v)| (k.as_str(), *v))
+            .collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        items.truncate(limit);
+        items
+    }
+
+    #[allow(dead_code)]
+    pub fn top_words(&self, limit: usize) -> Vec<(&str, u64)> {
+        self.top_user_words(limit)
+    }
+
+    pub fn avg_ai_tps(&self) -> Option<f32> {
+        (self.tps_samples > 0).then(|| (self.tps_sum / self.tps_samples as f64) as f32)
     }
 
     pub fn top_themes(&self) -> Vec<(&str, u64)> {
@@ -499,6 +624,7 @@ impl UserStatsMemory {
         items
     }
 
+    #[allow(dead_code)]
     pub fn most_common_word(&self) -> Option<(&str, u64)> {
         self.top_words(1).into_iter().next()
     }
@@ -564,6 +690,7 @@ impl UserStatsMemory {
 pub fn render_stats_page(
     ui: &mut Ui,
     stats: &UserStatsMemory,
+    chats: &[ChatSession],
     confirm_reset: &mut bool,
 ) -> StatsAction {
     let mut action = StatsAction::None;
@@ -578,19 +705,19 @@ pub fn render_stats_page(
             ui.horizontal_wrapped(|ui| {
                 ui.vertical(|ui| {
                     ui.label(
-                        RichText::new("Stats & Passive Memory")
+                        RichText::new("Stats & Memory")
                             .font(theme::display_font(22.0))
                             .color(theme::p().heading_fg),
                     );
                     ui.label(
-                        RichText::new("Lightweight local memory updated passively as you chat, continue stories, and load models.")
+                        RichText::new("Local activity metrics across your prompts, model replies, and story sessions")
                             .size(12.0)
                             .color(theme::p().text_muted),
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if *confirm_reset {
-                        if ui.button("Cancel").clicked() {
+                        if theme::outline_button_sized(ui, "Cancel", [76.0, 28.0]).clicked() {
                             *confirm_reset = false;
                         }
                         if ui
@@ -615,9 +742,38 @@ pub fn render_stats_page(
                 });
             });
 
-            ui.add_space(12.0);
+            ui.add_space(16.0);
 
-            // Top 4 Highlight KPI Cards
+            // Derive archive fun facts from live chats alongside passive counters
+            let mut longest_chat_title = String::new();
+            let mut longest_chat_turns = 0usize;
+            let mut branched_count = 0usize;
+            let mut continuation_count = 0usize;
+            let mut quote_turns = 0usize;
+            let mut non_empty_turns = 0usize;
+            for c in chats {
+                if c.messages.len() > longest_chat_turns {
+                    longest_chat_turns = c.messages.len();
+                    longest_chat_title = c.title.clone();
+                }
+                if c.branched_from.is_some() {
+                    branched_count += 1;
+                }
+                if c.continuation_of.is_some() {
+                    continuation_count += 1;
+                }
+                for m in &c.messages {
+                    if let Some(v) = m.current()
+                        && !v.content.trim().is_empty()
+                    {
+                        non_empty_turns += 1;
+                        if v.content.contains('"') || v.content.contains('\u{201C}') {
+                            quote_turns += 1;
+                        }
+                    }
+                }
+            }
+
             let cols = if avail_w >= 860.0 {
                 4
             } else if avail_w >= 500.0 {
@@ -625,13 +781,26 @@ pub fn render_stats_page(
             } else {
                 1
             };
-            let gap = 10.0;
+            let gap = 12.0;
             let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(160.0);
 
-            let top_word = stats
-                .most_common_word()
-                .map(|(w, c)| (format!("\"{w}\""), format!("Used {c} times")))
-                .unwrap_or_else(|| ("—".to_string(), "Send messages to track".to_string()));
+            let total_words = stats.total_user_words + stats.total_assistant_words;
+            let word_split_val = format!(
+                "{} / {}",
+                stats.total_user_words, stats.total_assistant_words
+            );
+            let verbosity_ratio = if stats.total_user_messages > 0 && stats.total_assistant_messages > 0 {
+                let u_avg = stats.total_user_words as f64 / stats.total_user_messages as f64;
+                let a_avg = stats.total_assistant_words as f64 / stats.total_assistant_messages as f64;
+                if u_avg > 0.1 {
+                    format!("AI writes {:.1}x per turn", a_avg / u_avg)
+                } else {
+                    format!("{total_words} words total")
+                }
+            } else {
+                "You vs AI words".to_string()
+            };
+
             let theme_total: u64 = stats.theme_counts.values().sum();
             let top_theme = stats
                 .most_common_theme()
@@ -643,54 +812,59 @@ pub fn render_stats_page(
                     };
                     (t.to_string(), format!("{pct}% of turns"))
                 })
-                .unwrap_or_else(|| ("—".to_string(), "No conversations tracked yet".to_string()));
+                .unwrap_or_else(|| ("—".to_string(), "No conversations tracked".to_string()));
             let fav_thing = (
                 stats.favourite_thing_to_do(),
-                format!("Peak time: {}", stats.peak_hour_label()),
+                format!("Peak: {}", stats.peak_hour_label()),
             );
             let time_spent = (
                 stats.formatted_hours_spent(),
                 format!("Across {} sessions", stats.session_count.max(1)),
             );
 
+            // Top 4 KPI Cards (unslop: quiet surface, primary figure color, single accent on primary metric)
             let cards = [
-                ("Hours Spent", time_spent.0, time_spent.1, theme::p().accent_blue_pill_fg),
-                ("Most Common Word", top_word.0, top_word.1, theme::p().accent_teal_fg),
-                ("Most Common Theme", top_theme.0, top_theme.1, theme::p().accent_purple_fg),
-                ("Favourite Thing To Do", fav_thing.0, fav_thing.1, theme::p().accent_green),
+                ("Hours Spent", time_spent.0, time_spent.1, true),
+                ("Words (You / AI)", word_split_val, verbosity_ratio, false),
+                ("Primary Theme", top_theme.0, top_theme.1, false),
+                ("Favourite Workflow", fav_thing.0, fav_thing.1, false),
             ];
 
             for chunk in cards.chunks(cols) {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
-                    for (label, value, sub, accent) in chunk {
+                    for (label, value, sub, is_primary) in chunk {
                         Frame::new()
                             .fill(theme::p().bg_panel)
                             .stroke(Stroke::new(1.0, theme::p().border))
-                            .corner_radius(6.0)
-                            .inner_margin(12.0)
+                            .corner_radius(8.0)
+                            .inner_margin(16.0)
                             .show(ui, |ui| {
-                                let inner = (card_w - 24.0).max(80.0);
+                                let inner = (card_w - 32.0).max(80.0);
                                 ui.set_width(inner);
                                 ui.set_max_width(inner);
                                 ui.vertical(|ui| {
                                     ui.set_max_width(inner);
                                     ui.label(
                                         RichText::new(*label)
-                                            .size(11.5)
+                                            .size(12.0)
                                             .color(theme::p().text_muted),
                                     );
                                     ui.add_space(4.0);
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(value)
-                                                .font(theme::stats_font(16.5))
+                                                .font(theme::stats_font(18.0))
                                                 .strong()
-                                                .color(*accent),
+                                                .color(if *is_primary {
+                                                    theme::p().accent_blue_pill_fg
+                                                } else {
+                                                    theme::p().heading_fg
+                                                }),
                                         )
                                         .wrap(),
                                     );
-                                    ui.add_space(2.0);
+                                    ui.add_space(4.0);
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(sub)
@@ -703,12 +877,10 @@ pub fn render_stats_page(
                             });
                     }
                 });
-                ui.add_space(8.0);
+                ui.add_space(12.0);
             }
 
-            ui.add_space(6.0);
-
-            // Detail Panels (Top Words + Themes / Activities & Models)
+            // Separate User vs AI Panels
             let two_col = avail_w >= 720.0;
             let col_w = if two_col {
                 ((avail_w - 12.0) * 0.5).max(240.0)
@@ -716,37 +888,158 @@ pub fn render_stats_page(
                 avail_w
             };
 
-            let render_words_and_totals = |ui: &mut Ui, w: f32| {
+            let render_role_panel = |ui: &mut Ui, w: f32, is_ai: bool| {
+                let title = if is_ai { "AI Replies" } else { "Your Prompts" };
+                let msgs = if is_ai {
+                    stats.total_assistant_messages
+                } else {
+                    stats.total_user_messages
+                };
+                let words = if is_ai {
+                    stats.total_assistant_words
+                } else {
+                    stats.total_user_words
+                };
+                let chars = if is_ai {
+                    stats.total_assistant_chars
+                } else {
+                    stats.total_user_chars
+                };
+                let longest = if is_ai {
+                    stats.longest_ai_msg_words
+                } else {
+                    stats.longest_user_msg_words
+                };
+                let avg_words = if msgs > 0 {
+                    format!("{:.1}", words as f64 / msgs as f64)
+                } else {
+                    "0.0".to_string()
+                };
+                let top_words = if is_ai {
+                    stats.top_ai_words(4)
+                } else {
+                    stats.top_user_words(4)
+                };
+                let bar_color = if is_ai {
+                    theme::p().accent_blue_pill_fg
+                } else {
+                    theme::p().text_secondary
+                };
+
                 Frame::new()
                     .fill(theme::p().bg_panel)
                     .stroke(Stroke::new(1.0, theme::p().border))
-                    .corner_radius(6.0)
-                    .inner_margin(12.0)
+                    .corner_radius(8.0)
+                    .inner_margin(16.0)
                     .show(ui, |ui| {
-                        let inner = (w - 24.0).max(120.0);
+                        let inner = (w - 32.0).max(120.0);
                         ui.allocate_ui_with_layout(
                             vec2(inner, 0.0),
                             Layout::top_down(Align::LEFT),
                             |ui| {
                                 ui.set_width(inner);
                                 ui.set_max_width(inner);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(title)
+                                            .size(14.0)
+                                            .strong()
+                                            .color(theme::p().heading_fg),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{msgs} turns"))
+                                                .font(theme::stats_font(12.0))
+                                                .color(theme::p().text_muted),
+                                        );
+                                    });
+                                });
+                                ui.add_space(8.0);
+
+                                let mut rows = vec![
+                                    ("Total Words", format!("{words}")),
+                                    ("Characters Written", format!("{chars}")),
+                                    ("Avg Words / Turn", avg_words),
+                                    ("Longest Turn", format!("{longest} words")),
+                                ];
+                                if is_ai {
+                                    rows.push((
+                                        "Est. Tokens Generated",
+                                        format!("{}", stats.total_tokens_generated),
+                                    ));
+                                    let speed_str = match (stats.avg_ai_tps(), stats.fastest_ai_tps > 0.0) {
+                                        (Some(avg), true) => format!(
+                                            "{avg:.1} avg · {:.1} peak tok/s",
+                                            stats.fastest_ai_tps
+                                        ),
+                                        (Some(avg), false) => format!("{avg:.1} avg tok/s"),
+                                        (None, true) => format!("{:.1} peak tok/s", stats.fastest_ai_tps),
+                                        (None, false) => "—".to_string(),
+                                    };
+                                    rows.push(("Generation Speed", speed_str));
+                                } else {
+                                    let q_pct = if msgs > 0 {
+                                        (stats.user_questions_asked as f64 * 100.0 / msgs as f64)
+                                            .round() as u32
+                                    } else {
+                                        0
+                                    };
+                                    rows.push((
+                                        "Questions Asked",
+                                        format!("{} ({q_pct}%)", stats.user_questions_asked),
+                                    ));
+                                    rows.push((
+                                        "Summaries / Downloads",
+                                        format!(
+                                            "{} / {}",
+                                            stats.total_summaries_created,
+                                            stats.total_downloads_completed
+                                        ),
+                                    ));
+                                }
+
+                                for (k, v) in rows {
+                                    ui.horizontal(|ui| {
+                                        ui.set_width(inner);
+                                        ui.label(
+                                            RichText::new(k)
+                                                .size(12.0)
+                                                .color(theme::p().text_secondary),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.label(
+                                                RichText::new(v)
+                                                    .font(theme::stats_font(12.0))
+                                                    .color(theme::p().text_primary),
+                                            );
+                                        });
+                                    });
+                                    ui.add_space(2.0);
+                                }
+
+                                ui.add_space(8.0);
+                                ui.separator();
+                                ui.add_space(8.0);
                                 ui.label(
-                                    RichText::new("Most Common Words")
-                                        .size(13.5)
-                                        .strong()
-                                        .color(theme::p().text_primary),
+                                    RichText::new(if is_ai {
+                                        "Most Frequent AI Words"
+                                    } else {
+                                        "Your Most Frequent Words"
+                                    })
+                                    .size(13.0)
+                                    .strong()
+                                    .color(theme::p().text_primary),
                                 );
                                 ui.add_space(6.0);
-                                let words = stats.top_words(12);
-                                if words.is_empty() {
+                                if top_words.is_empty() {
                                     ui.label(
-                                        RichText::new("No user messages tracked yet.")
+                                        RichText::new("No messages recorded yet")
                                             .size(12.0)
                                             .color(theme::p().text_muted),
                                     );
                                 } else {
-                                    let max_cnt = words[0].1.max(1) as f32;
-                                    for (word, cnt) in words {
+                                    let max_cnt = top_words[0].1.max(1) as f32;
+                                    for (word, cnt) in top_words {
                                         ui.horizontal(|ui| {
                                             ui.set_width(inner);
                                             ui.label(
@@ -764,68 +1057,209 @@ pub fn render_stats_page(
                                         });
                                         let pct = (cnt as f32 / max_cnt).clamp(0.04, 1.0);
                                         let (bar_rect, _) = ui.allocate_exact_size(
-                                            vec2(inner, 5.0),
+                                            vec2(inner, 4.0),
                                             egui::Sense::hover(),
                                         );
-                                        ui.painter().rect_filled(bar_rect, 2.5, theme::p().bg_input);
+                                        ui.painter().rect_filled(bar_rect, 2.0, theme::p().bg_input);
                                         ui.painter().rect_filled(
                                             egui::Rect::from_min_size(
                                                 bar_rect.min,
                                                 vec2(bar_rect.width() * pct, bar_rect.height()),
                                             ),
-                                            2.5,
-                                            theme::p().accent_teal,
+                                            2.0,
+                                            bar_color,
                                         );
                                         ui.add_space(4.0);
                                     }
-                                }
-
-                                ui.add_space(8.0);
-                                ui.separator();
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new("Passive Memory Counters")
-                                        .size(13.0)
-                                        .strong()
-                                        .color(theme::p().text_primary),
-                                );
-                                ui.add_space(4.0);
-                                for (k, v) in [
-                                    ("Messages Sent (User)", format!("{}", stats.total_user_messages)),
-                                    ("Replies Received (AI)", format!("{}", stats.total_assistant_messages)),
-                                    ("Est. Tokens Generated", format!("{}", stats.total_tokens_generated)),
-                                    ("Story Summaries Created", format!("{}", stats.total_summaries_created)),
-                                    ("Downloads Completed", format!("{}", stats.total_downloads_completed)),
-                                ] {
-                                    ui.horizontal(|ui| {
-                                        ui.set_width(inner);
-                                        ui.label(
-                                            RichText::new(k)
-                                                .size(11.5)
-                                                .color(theme::p().text_secondary),
-                                        );
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            ui.label(
-                                                RichText::new(v)
-                                                    .size(11.5)
-                                                    .color(theme::p().text_primary),
-                                            );
-                                        });
-                                    });
                                 }
                             },
                         );
                     });
             };
 
+            if two_col {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    render_role_panel(ui, col_w, false);
+                    render_role_panel(ui, col_w, true);
+                });
+            } else {
+                render_role_panel(ui, col_w, false);
+                ui.add_space(12.0);
+                render_role_panel(ui, col_w, true);
+            }
+
+            ui.add_space(12.0);
+
+            // Fun Facts About Your Chats
+            let pages_written = (total_words as f64 / 275.0).max(0.0);
+            let longest_story_val = if longest_chat_turns > 0 {
+                format!("{longest_chat_turns} turns")
+            } else {
+                "—".to_string()
+            };
+            let longest_story_sub = if longest_chat_title.is_empty() {
+                "Start a chat to track".to_string()
+            } else {
+                longest_chat_title.chars().take(42).collect::<String>()
+            };
+            let dialogue_pct = if non_empty_turns > 0 {
+                (quote_turns as f64 * 100.0 / non_empty_turns as f64).round() as u32
+            } else {
+                0
+            };
+            let early_or_owl = {
+                let night: u64 = stats.hour_buckets[22..=23].iter().sum::<u64>()
+                    + stats.hour_buckets[0..=4].iter().sum::<u64>();
+                let morning: u64 = stats.hour_buckets[5..=11].iter().sum();
+                let afternoon: u64 = stats.hour_buckets[12..=16].iter().sum();
+                let evening: u64 = stats.hour_buckets[17..=21].iter().sum();
+                let total_h = night + morning + afternoon + evening;
+                if total_h == 0 {
+                    ("Balanced Schedule".to_string(), "No timestamps yet".to_string())
+                } else if night >= morning && night >= afternoon && night >= evening {
+                    (
+                        "Night Owl".to_string(),
+                        format!("{}% of prompts after 10 PM", night * 100 / total_h),
+                    )
+                } else if evening >= morning && evening >= afternoon {
+                    (
+                        "Evening Writer".to_string(),
+                        format!("{}% of prompts 5–9 PM", evening * 100 / total_h),
+                    )
+                } else if morning >= afternoon {
+                    (
+                        "Early Bird".to_string(),
+                        format!("{}% of prompts before noon", morning * 100 / total_h),
+                    )
+                } else {
+                    (
+                        "Afternoon Thinker".to_string(),
+                        format!("{}% of prompts 12–4 PM", afternoon * 100 / total_h),
+                    )
+                }
+            };
+            let signature_user = stats
+                .top_user_words(1)
+                .into_iter()
+                .next()
+                .map(|(w, c)| format!("\"{w}\" ({c}x)"))
+                .unwrap_or_else(|| "—".to_string());
+            let signature_ai = stats
+                .top_ai_words(1)
+                .into_iter()
+                .next()
+                .map(|(w, c)| format!("\"{w}\" ({c}x)"))
+                .unwrap_or_else(|| "—".to_string());
+
+            Frame::new()
+                .fill(theme::p().bg_panel)
+                .stroke(Stroke::new(1.0, theme::p().border))
+                .corner_radius(8.0)
+                .inner_margin(16.0)
+                .show(ui, |ui| {
+                    let inner = (avail_w - 32.0).max(160.0);
+                    ui.set_width(inner);
+                    ui.label(
+                        RichText::new("Fun Facts About Your Chats")
+                            .size(14.0)
+                            .strong()
+                            .color(theme::p().heading_fg),
+                    );
+                    ui.add_space(8.0);
+                    let fcols = if inner >= 720.0 { 3 } else if inner >= 440.0 { 2 } else { 1 };
+                    let fgap = 12.0;
+                    let fc_w = ((inner - fgap * (fcols as f32 - 1.0)) / fcols as f32).max(140.0);
+                    let facts = [
+                        (
+                            "Paperback Volume",
+                            format!("~{pages_written:.1} pages"),
+                            format!("{total_words} total words across all turns"),
+                        ),
+                        (
+                            "Longest Conversation",
+                            longest_story_val,
+                            longest_story_sub,
+                        ),
+                        (
+                            "Peak Cadence",
+                            early_or_owl.0,
+                            early_or_owl.1,
+                        ),
+                        (
+                            "Signature Catchwords",
+                            format!("You {signature_user}"),
+                            format!("AI {signature_ai}"),
+                        ),
+                        (
+                            "Dialogue Density",
+                            format!("{dialogue_pct}% quoted"),
+                            format!("{quote_turns} of {non_empty_turns} turns include dialogue"),
+                        ),
+                        (
+                            "Story Forking & Continuations",
+                            format!("{} timelines", chats.len()),
+                            format!("{branched_count} branches · {continuation_count} continuations"),
+                        ),
+                    ];
+                    for chunk in facts.chunks(fcols) {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = fgap;
+                            for (flabel, fval, fsub) in chunk {
+                                Frame::new()
+                                    .fill(theme::p().bg_input)
+                                    .stroke(Stroke::new(1.0, theme::p().border_subtle))
+                                    .corner_radius(4.0)
+                                    .inner_margin(12.0)
+                                    .show(ui, |ui| {
+                                        let fin = (fc_w - 24.0).max(100.0);
+                                        ui.set_width(fin);
+                                        ui.set_max_width(fin);
+                                        ui.vertical(|ui| {
+                                            ui.set_max_width(fin);
+                                            ui.label(
+                                                RichText::new(*flabel)
+                                                    .size(11.5)
+                                                    .color(theme::p().text_muted),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(fval)
+                                                        .font(theme::stats_font(14.5))
+                                                        .strong()
+                                                        .color(theme::p().text_primary),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(fsub)
+                                                        .size(11.5)
+                                                        .color(theme::p().text_secondary),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                    });
+                            }
+                        });
+                        ui.add_space(8.0);
+                    }
+                });
+
+            ui.add_space(12.0);
+
+            // Themes, Activities & Models
             let render_themes_and_models = |ui: &mut Ui, w: f32| {
                 Frame::new()
                     .fill(theme::p().bg_panel)
                     .stroke(Stroke::new(1.0, theme::p().border))
-                    .corner_radius(6.0)
-                    .inner_margin(12.0)
+                    .corner_radius(8.0)
+                    .inner_margin(16.0)
                     .show(ui, |ui| {
-                        let inner = (w - 24.0).max(120.0);
+                        let inner = (w - 32.0).max(120.0);
                         ui.allocate_ui_with_layout(
                             vec2(inner, 0.0),
                             Layout::top_down(Align::LEFT),
@@ -835,21 +1269,21 @@ pub fn render_stats_page(
 
                                 ui.label(
                                     RichText::new("Common Themes & Interests")
-                                        .size(13.5)
+                                        .size(14.0)
                                         .strong()
-                                        .color(theme::p().text_primary),
+                                        .color(theme::p().heading_fg),
                                 );
-                                ui.add_space(6.0);
+                                ui.add_space(8.0);
                                 let themes = stats.top_themes();
                                 if themes.is_empty() {
                                     ui.label(
-                                        RichText::new("Themes populate automatically as conversations grow.")
+                                        RichText::new("Themes populate automatically as conversations grow")
                                             .size(12.0)
                                             .color(theme::p().text_muted),
                                     );
                                 } else {
                                     let max_t = themes[0].1.max(1) as f32;
-                                    for (name, cnt) in themes.into_iter().take(6) {
+                                    for (idx_t, (name, cnt)) in themes.into_iter().take(6).enumerate() {
                                         ui.horizontal(|ui| {
                                             ui.set_width(inner);
                                             ui.label(
@@ -867,17 +1301,21 @@ pub fn render_stats_page(
                                         });
                                         let pct = (cnt as f32 / max_t).clamp(0.04, 1.0);
                                         let (bar_rect, _) = ui.allocate_exact_size(
-                                            vec2(inner, 5.0),
+                                            vec2(inner, 4.0),
                                             egui::Sense::hover(),
                                         );
-                                        ui.painter().rect_filled(bar_rect, 2.5, theme::p().bg_input);
+                                        ui.painter().rect_filled(bar_rect, 2.0, theme::p().bg_input);
                                         ui.painter().rect_filled(
                                             egui::Rect::from_min_size(
                                                 bar_rect.min,
                                                 vec2(bar_rect.width() * pct, bar_rect.height()),
                                             ),
-                                            2.5,
-                                            theme::p().accent_purple,
+                                            2.0,
+                                            if idx_t == 0 {
+                                                theme::p().accent_blue_pill_fg
+                                            } else {
+                                                theme::p().text_muted
+                                            },
                                         );
                                         ui.add_space(4.0);
                                     }
@@ -885,35 +1323,7 @@ pub fn render_stats_page(
 
                                 ui.add_space(8.0);
                                 ui.separator();
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new("Favourite Activities")
-                                        .size(13.0)
-                                        .strong()
-                                        .color(theme::p().text_primary),
-                                );
-                                ui.add_space(4.0);
-                                for (act, cnt) in stats.top_activities().into_iter().take(5) {
-                                    ui.horizontal(|ui| {
-                                        ui.set_width(inner);
-                                        ui.label(
-                                            RichText::new(act)
-                                                .size(11.5)
-                                                .color(theme::p().text_secondary),
-                                        );
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            ui.label(
-                                                RichText::new(format!("{cnt}"))
-                                                    .size(11.5)
-                                                    .color(theme::p().text_primary),
-                                            );
-                                        });
-                                    });
-                                }
-
                                 ui.add_space(8.0);
-                                ui.separator();
-                                ui.add_space(6.0);
                                 ui.label(
                                     RichText::new("Models Used")
                                         .size(13.0)
@@ -928,8 +1338,8 @@ pub fn render_stats_page(
                                 });
                                 if models.is_empty() {
                                     ui.label(
-                                        RichText::new("No model loads recorded yet.")
-                                            .size(11.5)
+                                        RichText::new("No model loads recorded yet")
+                                            .size(12.0)
                                             .color(theme::p().text_muted),
                                     );
                                 } else {
@@ -939,7 +1349,7 @@ pub fn render_stats_page(
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(&m.name)
-                                                        .size(11.5)
+                                                        .size(12.0)
                                                         .color(theme::p().text_primary),
                                                 )
                                                 .truncate(),
@@ -947,7 +1357,7 @@ pub fn render_stats_page(
                                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                 ui.label(
                                                     RichText::new(format!("{} loads", m.loads))
-                                                        .size(11.0)
+                                                        .font(theme::stats_font(11.5))
                                                         .color(theme::p().text_muted),
                                                 );
                                             });
@@ -959,17 +1369,7 @@ pub fn render_stats_page(
                     });
             };
 
-            if two_col {
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    render_words_and_totals(ui, col_w);
-                    render_themes_and_models(ui, col_w);
-                });
-            } else {
-                render_words_and_totals(ui, col_w);
-                ui.add_space(10.0);
-                render_themes_and_models(ui, col_w);
-            }
+            render_themes_and_models(ui, avail_w);
         });
 
     action
@@ -997,11 +1397,26 @@ mod tests {
             true,
             22,
         );
+        stats.observe_message_at(
+            "Lantern light flickered along the oak floorboards and flickered near the tide.",
+            Role::Assistant,
+            "Moonlit Tavern",
+            true,
+            22,
+        );
+        stats.observe_generation_speed(Some(42.5));
         stats.observe_model_load("llama-3.2-3b-q4");
         stats.observe_summary_created();
         stats.tick_active_seconds(5400);
 
         assert_eq!(stats.most_common_word().map(|(w, c)| (w, c)), Some(("tavern", 3)));
+        assert_eq!(
+            stats.top_ai_words(1).into_iter().next(),
+            Some(("flickered", 2))
+        );
+        assert!(stats.total_user_words >= 20);
+        assert!(stats.total_assistant_words >= 10);
+        assert_eq!(stats.avg_ai_tps(), Some(42.5));
         assert_eq!(
             stats.most_common_theme().map(|(t, _)| t),
             Some("Roleplay & Story")

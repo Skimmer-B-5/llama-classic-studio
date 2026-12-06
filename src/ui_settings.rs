@@ -393,35 +393,30 @@ fn render_tab_body(
             theme::card_frame().show(ui, |ui| {
                 ui.vertical(|ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let logo_resp = ui
-                            .add(
-                                icons::orchord_logo(20.0)
-                                    .sense(egui::Sense::click()),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if logo_resp.clicked() {
-                            let within = state
-                                .last_egg_click
-                                .is_some_and(|t| t.elapsed().as_secs_f32() < 3.5);
-                            state.easter_egg_clicks = if within {
-                                state.easter_egg_clicks.saturating_add(1)
-                            } else {
-                                1
-                            };
-                            state.last_egg_click = Some(std::time::Instant::now());
-                            if state.easter_egg_clicks >= 5 {
-                                state.easter_egg_clicks = 0;
-                                action = SettingsAction::UnlockClaudeEasterEgg;
-                            }
-                        }
-                        ui.label(
+                    let heading_resp = ui.add(
+                        egui::Label::new(
                             RichText::new("Theme & Typography")
                                 .size(14.5)
                                 .strong()
                                 .color(theme::p().heading_fg),
-                        );
-                    });
+                        )
+                        .sense(egui::Sense::click()),
+                    );
+                    if heading_resp.clicked() {
+                        let within = state
+                            .last_egg_click
+                            .is_some_and(|t| t.elapsed().as_secs_f32() < 3.5);
+                        state.easter_egg_clicks = if within {
+                            state.easter_egg_clicks.saturating_add(1)
+                        } else {
+                            1
+                        };
+                        state.last_egg_click = Some(std::time::Instant::now());
+                        if state.easter_egg_clicks >= 5 {
+                            state.easter_egg_clicks = 0;
+                            action = SettingsAction::UnlockClaudeEasterEgg;
+                        }
+                    }
                     ui.add_space(4.0);
                     ui.add(
                         egui::Label::new(
@@ -1041,7 +1036,7 @@ fn render_tab_body(
                 ui.add_space(10.0);
                 ui.label(
                     RichText::new(
-                        "Typography & Icons (Verified Open Licences):\n• Orchord Main Stack: Instrument Sans (UI), Newsreader (Reading & Italic Thoughts), Fraunces (Display Soft 80 / Opsz 72), Commit Mono (Code & Stats) — SIL Open Font License 1.1\n• Classic Stack: Inter + IBM Plex Mono — SIL OFL 1.1\n• Icons: Lucide Icons (ISC License)",
+                        "Typography & Icons (Verified Open Licences):\n• Orchord Stack: DM Sans (UI & User turns), Source Serif 4 Text / SmText (Replies & Real Italics), Fraunces (Display headings), IBM Plex Mono (Code & Telemetry) — SIL Open Font License 1.1\n• Classic Stack: Inter + IBM Plex Mono — SIL OFL 1.1\n• Icons: Lucide Icons (ISC License)",
                     )
                     .size(11.5)
                     .color(theme::p().text_muted),
