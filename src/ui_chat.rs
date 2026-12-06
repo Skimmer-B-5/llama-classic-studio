@@ -34,6 +34,8 @@ pub struct ChatUiState {
     pub new_rw_label: String,
     pub new_rw_instruction: String,
     pub copied_flash: Option<(u64, std::time::Instant)>,
+    pub msg_height_cache_key: (String, u32, u32, u32, u8),
+    pub msg_heights: HashMap<(u64, usize, u64), f32>,
 }
 
 impl Default for ChatUiState {
@@ -65,6 +67,8 @@ impl Default for ChatUiState {
             new_rw_label: String::new(),
             new_rw_instruction: String::new(),
             copied_flash: None,
+            msg_height_cache_key: (String::new(), 0, 0, 0, 0),
+            msg_heights: HashMap::new(),
         }
     }
 }
@@ -153,6 +157,20 @@ pub fn attach_image_from_path(path: &Path) -> Option<ChatAttachment> {
         mime: mime.to_string(),
         data_url: format!("data:{mime};base64,{b64}"),
     })
+}
+
+fn hash_msg_for_height(ver: Option<&MessageVersion>, editing: bool, expanded_think: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    editing.hash(&mut h);
+    expanded_think.hash(&mut h);
+    if let Some(v) = ver {
+        v.content.hash(&mut h);
+        v.reasoning.hash(&mut h);
+        v.attachments.len().hash(&mut h);
+        v.tokens_per_sec.is_some().hash(&mut h);
+    }
+    h.finish()
 }
 
 fn friendly_model_label(path: &str) -> String {
@@ -685,9 +703,10 @@ fn render_chat_messages(
         .id_salt("chat_messages_scroll")
         .auto_shrink([false, false])
         .stick_to_bottom(true)
-        .show(ui, |ui| {
+        .show_viewport(ui, |ui, viewport| {
             ui.set_width(scroll_avail_w);
             ui.set_max_width(scroll_avail_w);
+            let content_origin_y = ui.cursor().top();
 
             if chat.messages.is_empty() {
                 if chat.continuation_of.is_some() || !chat.continuation_context.trim().is_empty() {
@@ -762,24 +781,77 @@ fn render_chat_messages(
             } else {
                 ui.add_space(12.0);
             }
+
+            let rm_key = match render_mode {
+                ChatRenderMode::PlainText => 0u8,
+                ChatRenderMode::Markdown => 1u8,
+                ChatRenderMode::Monospace => 2u8,
+            };
+            let cache_key = (
+                chat_id.clone(),
+                (col_w * 10.0).round() as u32,
+                (prose_sz * 10.0).round() as u32,
+                (theme::chat_line_height_mult() * 100.0).round() as u32,
+                rm_key,
+            );
+            if state.msg_height_cache_key != cache_key {
+                state.msg_height_cache_key = cache_key;
+                state.msg_heights.clear();
+            }
+
             for idx in 0..total_msgs {
-                let msg_act = render_chat_message_item(
-                    ui,
-                    &mut chat.messages[idx],
-                    &chat_id,
-                    idx,
-                    total_msgs,
-                    col_w,
-                    side_pad,
-                    is_streaming,
-                    render_mode,
-                    rtl,
-                    state,
-                    quick_rewrites,
+                let msg_id = chat.messages[idx].id;
+                let sel_ver = chat.messages[idx].selected_version;
+                let is_editing_this = state.editing_msg.as_ref().is_some_and(|(id, _)| *id == msg_id);
+                let is_expanded_think = state.expanded_thinks.contains(&(chat_id.clone(), msg_id));
+                let msg_hash = hash_msg_for_height(
+                    chat.messages[idx].current(),
+                    is_editing_this,
+                    is_expanded_think,
                 );
-                if !matches!(msg_act, ChatAction::None) {
-                    action = msg_act;
+                let h_key = (msg_id, sel_ver, msg_hash);
+                let cached_h = state.msg_heights.get(&h_key).copied();
+                let est_h = cached_h.unwrap_or_else(|| {
+                    let chars = chat.messages[idx]
+                        .current()
+                        .map(|v| v.content.len())
+                        .unwrap_or(0);
+                    ((chars as f32 / 64.0).ceil().max(1.0) * (prose_sz * 1.65) + 52.0)
+                        .clamp(60.0, 520.0)
+                });
+
+                let rel_y = ui.cursor().top() - content_origin_y;
+                let in_viewport = rel_y + est_h >= viewport.min.y - 240.0
+                    && rel_y <= viewport.max.y + 240.0;
+                let force_render = is_editing_this
+                    || state.rewrite_target_msg_id == Some(msg_id)
+                    || (state.scroll_to_bottom && idx + 12 >= total_msgs);
+
+                if in_viewport || force_render {
+                    let start_y = ui.cursor().top();
+                    let msg_act = render_chat_message_item(
+                        ui,
+                        &mut chat.messages[idx],
+                        &chat_id,
+                        idx,
+                        total_msgs,
+                        col_w,
+                        side_pad,
+                        is_streaming,
+                        render_mode,
+                        rtl,
+                        state,
+                        quick_rewrites,
+                    );
+                    let measured_h = (ui.cursor().top() - start_y).max(20.0);
+                    state.msg_heights.insert(h_key, measured_h);
+                    if !matches!(msg_act, ChatAction::None) {
+                        action = msg_act;
+                    }
+                } else {
+                    ui.allocate_space(vec2(col_w, est_h));
                 }
+
                 if idx + 1 < total_msgs {
                     ui.add_space(8.0);
                 } else {
