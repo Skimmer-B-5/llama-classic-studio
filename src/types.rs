@@ -28,8 +28,8 @@ pub enum AppTheme {
 impl AppTheme {
     pub fn label(self) -> &'static str {
         match self {
-            Self::OrchordMidnight => "Orchord Midnight",
-            Self::OrchordLight => "Orchord White",
+            Self::OrchordMidnight => "Orchord Dark",
+            Self::OrchordLight => "Orchord Light",
             Self::OrchordMidnightBlue => "Orchord Midnight Blue",
             Self::LmStudioClassic => "LM Studio Classic",
             Self::ClaudeLight => "Claude Light",
@@ -456,6 +456,8 @@ pub struct ChatSession {
     pub continuation_summary_id: Option<String>,
     pub continuation_context: String,
     pub latest_summary_id: Option<String>,
+    #[serde(default)]
+    pub auto_title: bool,
 }
 
 impl Default for ChatSession {
@@ -480,6 +482,7 @@ impl Default for ChatSession {
             continuation_summary_id: None,
             continuation_context: String::new(),
             latest_summary_id: None,
+            auto_title: true,
         }
     }
 }
@@ -706,6 +709,18 @@ pub struct AppPreferences {
     pub quick_rewrite_presets: Vec<CustomRewritePreset>,
     #[serde(default)]
     pub claude_easter_egg_unlocked: bool,
+    #[serde(default = "default_chat_font_size")]
+    pub chat_font_size: f32,
+    #[serde(default = "default_chat_line_height_mult")]
+    pub chat_line_height_mult: f32,
+}
+
+fn default_chat_font_size() -> f32 {
+    18.0
+}
+
+fn default_chat_line_height_mult() -> f32 {
+    1.65
 }
 
 impl Default for AppPreferences {
@@ -743,6 +758,8 @@ impl Default for AppPreferences {
             search_files_compat_only: true,
             quick_rewrite_presets: default_quick_rewrite_presets(),
             claude_easter_egg_unlocked: false,
+            chat_font_size: default_chat_font_size(),
+            chat_line_height_mult: default_chat_line_height_mult(),
         }
     }
 }

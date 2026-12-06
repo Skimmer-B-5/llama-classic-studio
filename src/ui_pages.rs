@@ -209,17 +209,13 @@ fn fit_status_style(status: FitStatus) -> (Color32, Color32, Color32, &'static s
 
 fn paint_studio_icon(painter: &egui::Painter, rect: Rect) {
     let radius = CornerRadius::same((rect.width() * 0.22).round() as u8);
-    let (base, glow, border, bar_fg) = if theme::is_claude_theme() {
-        let p = theme::p();
-        (p.accent_blue, p.accent_blue_hover, p.accent_purple_border, p.text_on_accent)
-    } else {
-        (
-            Color32::from_rgb(0x47, 0x3D, 0xCE),
-            Color32::from_rgb(0x63, 0x58, 0xF5),
-            Color32::from_rgb(0x7E, 0x76, 0xFF),
-            Color32::from_rgb(0xF3, 0xF6, 0xFF),
-        )
-    };
+    let p = theme::p();
+    let (base, glow, border, bar_fg) = (
+        p.accent_blue,
+        p.accent_blue_hover,
+        p.accent_blue_border,
+        p.text_on_accent,
+    );
     painter.rect_filled(rect, radius, base);
     let top_glow = Rect::from_min_max(
         rect.min,
@@ -413,15 +409,8 @@ fn paint_wireframe_wordmark(ui: &mut Ui, max_w: f32) {
 
     let (rect, _) = ui.allocate_exact_size(vec2(total_w, char_h), Sense::hover());
     let painter = ui.painter();
-    let (left_col, right_col) = if theme::is_claude_theme() {
-        let p = theme::p();
-        (p.accent_blue, p.accent_teal)
-    } else {
-        (
-            Color32::from_rgb(0x4A, 0xDF, 0xAD),
-            Color32::from_rgb(0x63, 0x8F, 0xFA),
-        )
-    };
+    let p = theme::p();
+    let (left_col, right_col) = (p.brand_start, p.brand_end);
 
     for (idx, _ch, segs) in wireframe_wordmark_table() {
         let i = *idx;
@@ -799,7 +788,7 @@ pub fn render_home(
 
             // Upper hero region (transparent-tinted under Midnight Blue gradient so the sweep shines through)
             let hero_fill = if theme::active_theme() == AppTheme::OrchordMidnightBlue {
-                Color32::from_rgba_unmultiplied(0x0B, 0x1A, 0x42, 165)
+                theme::p().hero_glass_bg
             } else {
                 theme::p().bg_hero
             };
@@ -1069,49 +1058,34 @@ fn render_home_welcome_card(ui: &mut Ui, card_w: f32, compact: bool) -> PageActi
                                         Icon::Search,
                                         "Search",
                                         "Search and download compatible model files",
-                                        theme::p().accent_blue_pill_bg,
-                                        theme::p().accent_blue_border,
-                                        theme::p().accent_blue_pill_fg,
                                     ),
                                     (
                                         NavTab::Chat,
                                         Icon::Chat,
                                         "AI Chat",
                                         "Chat with local LLMs fully offline",
-                                        theme::p().accent_amber_bg,
-                                        theme::p().accent_amber,
-                                        theme::p().accent_amber,
                                     ),
                                     (
                                         NavTab::MultiModel,
                                         Icon::MultiModel,
                                         "Multi Model",
                                         "Compare two local LLMs side-by-side",
-                                        theme::p().accent_purple_bg,
-                                        theme::p().accent_purple_border,
-                                        theme::p().accent_purple_fg,
                                     ),
                                     (
                                         NavTab::LocalServer,
                                         Icon::LocalServer,
                                         "Local Server",
                                         "Run an OpenAI-like HTTP server on localhost",
-                                        theme::p().accent_teal_bg,
-                                        theme::p().accent_teal,
-                                        theme::p().accent_teal_fg,
                                     ),
                                     (
                                         NavTab::MyModels,
                                         Icon::MyModels,
                                         "My Models",
                                         "Manage your downloaded models",
-                                        theme::p().accent_green_bg,
-                                        theme::p().accent_green,
-                                        theme::p().accent_green,
                                     ),
                                 ];
 
-                                for (nav, icon, name, desc, bg, border, fg) in shortcuts {
+                                for (nav, icon, name, desc) in shortcuts {
                                     ui.horizontal(|ui| {
                                         ui.set_width(col0_w);
                                         if icons::icon_text_button(
@@ -1121,10 +1095,10 @@ fn render_home_welcome_card(ui: &mut Ui, card_w: f32, compact: bool) -> PageActi
                                             13.5,
                                             12.0,
                                             [114.0, 28.0],
-                                            bg,
-                                            Stroke::new(1.0, border),
+                                            theme::p().bg_card,
+                                            Stroke::new(1.0, theme::p().border),
                                             theme::p().text_primary,
-                                            fg,
+                                            theme::p().text_secondary,
                                             4,
                                         )
                                         .clicked()
@@ -1147,7 +1121,7 @@ fn render_home_welcome_card(ui: &mut Ui, card_w: f32, compact: bool) -> PageActi
                                 }
 
             ui.add_space(6.0);
-            if theme::green_outline_button(
+            if theme::outline_button(
                 ui,
                 "Import LM Studio 0.2.28 Chats & Presets",
             )
@@ -1397,16 +1371,17 @@ fn render_home_discovery_panel(
                                         theme::pill_badge_bordered(
                                             ui,
                                             &gguf_lbl,
-                                            theme::p().accent_purple_bg,
-                                            theme::p().accent_purple_border,
-                                            theme::p().accent_purple_fg,
+                                            theme::p().tag_bg,
+                                            theme::p().tag_border,
+                                            theme::p().tag_fg,
                                         );
                                         for q in repo.quant_summary.iter().take(2) {
-                                            theme::pill_badge(
+                                            theme::pill_badge_bordered(
                                                 ui,
                                                 q,
-                                                theme::p().bg_input,
-                                                theme::p().text_secondary,
+                                                theme::p().tag_bg,
+                                                theme::p().tag_border,
+                                                theme::p().tag_fg,
                                             );
                                         }
                                         if let Some(est_b) = repo.estimated_min_bytes {
@@ -2849,9 +2824,9 @@ pub fn render_my_models(
                                         theme::pill_badge_bordered(
                                             ui,
                                             "VL",
-                                            theme::p().accent_green_bg,
-                                            theme::p().accent_green,
-                                            theme::p().accent_green,
+                                            theme::p().tag_bg,
+                                            theme::p().tag_border,
+                                            theme::p().tag_fg,
                                         );
                                     }
                                     ui.add(

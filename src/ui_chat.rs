@@ -548,7 +548,7 @@ fn render_chat_toolbar(
         .frame(
             Frame::new()
                 .fill(if theme::active_theme() == AppTheme::OrchordMidnightBlue {
-                    Color32::from_rgba_unmultiplied(0x07, 0x10, 0x26, 200)
+                    theme::p().header_glass_bg
                 } else {
                     theme::p().bg_main
                 })
@@ -706,34 +706,35 @@ fn render_chat_toolbar(
                                 theme::pill_badge_bordered(
                                     ui,
                                     &m.arch,
-                                    theme::p().accent_blue_pill_bg,
-                                    theme::p().accent_blue_border,
-                                    theme::p().accent_blue_pill_fg,
+                                    theme::p().tag_bg,
+                                    theme::p().tag_border,
+                                    theme::p().tag_fg,
                                 );
                                 if show_quant {
-                                    theme::pill_badge(
+                                    theme::pill_badge_bordered(
                                         ui,
                                         &m.quant,
-                                        theme::p().bg_input,
-                                        theme::p().text_secondary,
+                                        theme::p().tag_bg,
+                                        theme::p().tag_border,
+                                        theme::p().tag_fg,
                                     );
                                 }
                                 if show_vl {
                                     theme::pill_badge_bordered(
                                         ui,
                                         "VL",
-                                        theme::p().accent_green_bg,
-                                        theme::p().accent_green,
-                                        theme::p().accent_green,
+                                        theme::p().tag_bg,
+                                        theme::p().tag_border,
+                                        theme::p().tag_fg,
                                     );
                                 }
                                 if show_gguf {
                                     theme::pill_badge_bordered(
                                         ui,
                                         "GGUF",
-                                        theme::p().accent_purple_bg,
-                                        theme::p().accent_purple_border,
-                                        theme::p().accent_purple_fg,
+                                        theme::p().tag_bg,
+                                        theme::p().tag_border,
+                                        theme::p().tag_fg,
                                     );
                                 }
                             } else if let Some(last_p) = reload_target_path {
@@ -824,7 +825,7 @@ fn render_chat_toolbar(
                                 let active = *render_mode == mode;
                                 let btn = egui::Button::new(
                                     RichText::new(label).size(font_sz).color(if active {
-                                        Color32::WHITE
+                                        theme::p().text_on_accent
                                     } else {
                                         theme::p().text_secondary
                                     }),
@@ -1148,7 +1149,7 @@ fn render_message_action_icons(
                             offset: [0, 4],
                             blur: 14,
                             spread: 0,
-                            color: Color32::from_black_alpha(110),
+                            color: theme::p().shadow_popup,
                         })
                         .inner_margin(10.0),
                 );
@@ -1856,7 +1857,7 @@ fn render_chat_footer(
         .frame(
             Frame::new()
                 .fill(if theme::active_theme() == AppTheme::OrchordMidnightBlue {
-                    Color32::from_rgba_unmultiplied(0x07, 0x10, 0x26, 205)
+                    theme::p().ai_glass_bg
                 } else {
                     theme::p().bg_main
                 })

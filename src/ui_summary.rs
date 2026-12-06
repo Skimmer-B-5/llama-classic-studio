@@ -630,15 +630,11 @@ fn render_sidebar_chat_row(
     let is_renaming = sidebar_ui.renaming_chat_id.as_deref() == Some(chat.id.as_str());
 
     let fill = if is_active {
-        theme::p().bg_active_row
+        theme::p().selected_chat_bg
     } else {
         Color32::TRANSPARENT
     };
-    let stroke = if is_active {
-        Stroke::new(1.0, theme::p().accent_blue)
-    } else {
-        Stroke::NONE
-    };
+    let stroke = Stroke::NONE;
 
     Frame::new()
         .fill(fill)
@@ -937,7 +933,7 @@ pub fn render_summary_modal(
                                 RichText::new(mode.label())
                                     .size(11.5)
                                     .color(if active {
-                                        Color32::WHITE
+                                        theme::p().text_on_accent
                                     } else {
                                         theme::p().text_secondary
                                     }),
@@ -994,7 +990,7 @@ pub fn render_summary_modal(
                             let can_generate = server_ready && !state.is_running && msg_count > 0;
                             let gen_btn = egui::Button::new(
                                 RichText::new(gen_label).size(12.0).color(if can_generate {
-                                    Color32::WHITE
+                                    theme::p().text_on_accent
                                 } else {
                                     theme::p().text_muted
                                 }),
@@ -1365,7 +1361,7 @@ pub fn render_summary_modal(
                             Icon::Continue,
                             14.0,
                             if can_save_or_continue {
-                                Color32::WHITE
+                                theme::p().text_on_accent
                             } else {
                                 theme::p().text_muted
                             },
@@ -1374,7 +1370,7 @@ pub fn render_summary_modal(
                             .size(12.5)
                             .strong()
                             .color(if can_save_or_continue {
-                                Color32::WHITE
+                                theme::p().text_on_accent
                             } else {
                                 theme::p().text_muted
                             }),
