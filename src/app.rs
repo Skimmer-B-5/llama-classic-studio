@@ -691,6 +691,38 @@ impl StudioApp {
         app.spawn_home_discovery_request();
         app.refresh_detected_backends();
 
+        let any_llama_installed = app.settings_ui.backends.iter().any(|b| {
+            matches!(
+                b.target,
+                BackendTarget::LlamaCppCuda
+                    | BackendTarget::LlamaCppVulkan
+                    | BackendTarget::LlamaCppCpu
+                    | BackendTarget::LlamaCppCustom
+            ) && b.installed
+        });
+        if !any_llama_installed && !launch.bench_profile && app.screenshot_out.is_none() {
+            let gpu_target = detect_gpu_backend_target();
+            if let Some(b) = app
+                .settings_ui
+                .backends
+                .iter_mut()
+                .find(|b| b.target == gpu_target)
+            {
+                b.update_busy = true;
+                b.update_status = "First-run download...".to_string();
+            }
+            spawn_first_run_backend_install(
+                &app.rt,
+                gpu_target,
+                Arc::clone(&app.server),
+                app.upd_tx.clone(),
+            );
+            app.set_toast(format!(
+                "No llama.cpp backend found — downloading llama-server for {:?}",
+                gpu_target
+            ));
+        }
+
         let recovery_notices = crate::storage::take_recovery_notices();
         if !recovery_notices.is_empty() {
             app.set_toast(recovery_notices.join(" | "));
