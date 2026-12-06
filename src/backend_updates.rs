@@ -10,7 +10,8 @@ use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -184,13 +185,11 @@ pub fn detect_all_backends(
     server: &Arc<Mutex<ServerHandle>>,
     custom_server_path: &str,
 ) -> Vec<DetectedBackendInfo> {
-    let (srv_running, active_exe) = server
-        .lock()
-        .map(|g| {
-            let running = g.status != ServerStatus::Stopped;
-            (running, g.loaded_model_path.clone())
-        })
-        .unwrap_or((false, String::new()));
+    let (srv_running, active_exe) = {
+        let g = server.lock();
+        let running = g.status != ServerStatus::Stopped;
+        (running, g.loaded_model_path.clone())
+    };
     let _ = active_exe;
 
     let mut list = Vec::new();
@@ -653,9 +652,7 @@ pub fn spawn_llama_backend_update(
         }
 
         send_status("Stopping running backend & creating backup...");
-        if let Ok(mut guard) = server.lock() {
-            guard.stop();
-        }
+        server.lock().stop();
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
 
         send_status("Installing & running health check...");
@@ -774,9 +771,7 @@ pub fn spawn_rollback_backend(
     let backup_dir = target_backup_dir(target);
 
     rt.spawn(async move {
-        if let Ok(mut guard) = server.lock() {
-            guard.stop();
-        }
+        server.lock().stop();
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         match rollback_backend_dir(&install_dir, &backup_dir) {
             Ok(ver) => {

@@ -45,7 +45,8 @@ use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -169,9 +170,7 @@ impl Drop for StudioApp {
         if self.stats_dirty {
             self.stats.save();
         }
-        if let Ok(mut g) = self.server.lock() {
-            g.stop();
-        }
+        self.server.lock().stop();
     }
 }
 
@@ -401,7 +400,8 @@ impl StudioApp {
 
             app.chat_ui.input_text = "She steps quietly onto the lantern gallery while rain sweeps over the bay.\nHer fingers tighten around the warm brass astrolabe.\n\"Wait,\" she breathes, glancing toward the half-open iron hatch.\n\"Someone else arrived before midnight.\"".into();
 
-            if let Ok(mut dl) = app.downloads.lock() {
+            {
+                let mut dl = app.downloads.lock();
                 dl.push(DownloadTask::new(
                     901,
                     "bartowski/Llama-3.2-3B-Instruct-GGUF".into(),
@@ -894,7 +894,7 @@ impl StudioApp {
         self.pages_ui.details_loading = true;
         self.pages_ui.repo_files.clear();
         self.pages_ui.repo_readme.clear();
-        let tel = self.telemetry.lock().map(|g| g.clone()).unwrap_or_default();
+        let tel = self.telemetry.lock().clone();
         let vram = if tel.vram_total_mb > 0.0 {
             tel.vram_total_mb
         } else {
@@ -938,7 +938,7 @@ impl StudioApp {
     }
 
     fn rescan_models(&mut self) {
-        let tel = self.telemetry.lock().map(|g| g.clone()).unwrap_or_default();
+        let tel = self.telemetry.lock().clone();
         self.local_models = scan_local_models(
             &self.prefs.models_dir,
             if tel.vram_total_mb > 0.0 { tel.vram_total_mb } else { 4096.0 },
@@ -1088,11 +1088,7 @@ impl StudioApp {
             self.summary_ui.clear_for_new_chat(chat_id);
         }
 
-        let srv_ready = self
-            .server
-            .lock()
-            .map(|g| g.status == ServerStatus::Ready)
-            .unwrap_or(false);
+        let srv_ready = self.server.lock().status == ServerStatus::Ready;
         if srv_ready && !chat.messages.is_empty() && self.active_summary_chat_id.is_none() {
             let mode = self.summary_ui.mode;
             let target = self
@@ -1379,9 +1375,7 @@ impl StudioApp {
                     stop_reason,
                 } => {
                     self.active_abort = None;
-                    if let Ok(mut g) = self.server.lock() {
-                        g.last_tok_per_sec = tokens_per_sec;
-                    }
+                    self.server.lock().last_tok_per_sec = tokens_per_sec;
                     if let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) {
                         let is_cont = chat.continuation_of.is_some();
                         let ctitle = chat.title.clone();
@@ -1793,11 +1787,7 @@ impl StudioApp {
             }
         }
 
-        let is_starting = self
-            .server
-            .lock()
-            .map(|g| g.status == ServerStatus::Starting)
-            .unwrap_or(false);
+        let is_starting = self.server.lock().status == ServerStatus::Starting;
         let upd_busy = self.settings_ui.checking_updates
             || self.settings_ui.backends.iter().any(|b| b.update_busy);
         if any || self.active_abort.is_some() || self.pages_ui.multi_running || is_starting || upd_busy {
@@ -2103,12 +2093,7 @@ impl StudioApp {
                 }
             }
             ChatAction::ReloadWithCurrentModel => {
-                let loaded_path = self
-                    .server
-                    .lock()
-                    .ok()
-                    .map(|g| g.loaded_model_path.clone())
-                    .unwrap_or_default();
+                let loaded_path = self.server.lock().loaded_model_path.clone();
                 if let Some(m) = self.local_models.iter().find(|m| m.path == loaded_path).cloned() {
                     self.load_model(m);
                 }
@@ -2223,13 +2208,10 @@ impl StudioApp {
                 let chat = &self.chats[idx];
                 let msgs = active_chat_export_messages(chat);
                 let mut payload = build_chat_api_payload(chat, &msgs, false);
-                let loaded_name = self
-                    .server
-                    .lock()
-                    .ok()
-                    .map(|g| g.loaded_model_name.clone())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "local-model".to_string());
+                let loaded_name = {
+                    let name = self.server.lock().loaded_model_name.clone();
+                    if name.is_empty() { "local-model".to_string() } else { name }
+                };
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("model".to_string(), serde_json::Value::String(loaded_name));
                 }
@@ -2298,12 +2280,7 @@ impl StudioApp {
                 }
             }
             ChatAction::OpenModelInspectorModal => {
-                let loaded_path = self
-                    .server
-                    .lock()
-                    .ok()
-                    .map(|g| g.loaded_model_path.clone())
-                    .unwrap_or_default();
+                let loaded_path = self.server.lock().loaded_model_path.clone();
                 if let Some(m) = self.local_models.iter().find(|m| m.path == loaded_path).cloned() {
                     self.pages_ui.inspected_model = Some(m);
                     self.nav = NavTab::MyModels;
@@ -2518,14 +2495,10 @@ impl StudioApp {
                 }
             }
             PageAction::StopLocalServer => {
-                if let Ok(mut g) = self.server.lock() {
-                    g.stop();
-                }
+                self.server.lock().stop();
             }
             PageAction::ClearServerLogs => {
-                if let Ok(mut g) = self.server.lock() {
-                    g.logs.clear();
-                }
+                self.server.lock().logs.clear();
             }
             PageAction::RunMultiModelCompare => {
                 let Some(m_a) = self
@@ -2545,9 +2518,7 @@ impl StudioApp {
                     return;
                 };
 
-                if let Ok(mut g) = self.server.lock() {
-                    g.stop();
-                }
+                self.server.lock().stop();
 
                 let prompt = self.pages_ui.multi_prompt.clone();
                 let idx = self.active_chat_index();
@@ -2732,28 +2703,25 @@ impl StudioApp {
                     ui.available_size(),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        let (agg_dl, agg_tot, paused_now) = self
-                            .downloads
-                            .lock()
-                            .map(|g| {
-                                let mut dl = 0u64;
-                                let mut tot = 0u64;
-                                let mut paused = 0usize;
-                                for d in g.iter() {
-                                    if matches!(
-                                        d.state,
-                                        DownloadState::Downloading | DownloadState::Paused
-                                    ) {
-                                        dl = dl.saturating_add(d.downloaded_bytes);
-                                        tot = tot.saturating_add(d.total_bytes.max(d.downloaded_bytes));
-                                        if d.state == DownloadState::Paused {
-                                            paused += 1;
-                                        }
+                        let (agg_dl, agg_tot, paused_now) = {
+                            let g = self.downloads.lock();
+                            let mut dl = 0u64;
+                            let mut tot = 0u64;
+                            let mut paused = 0usize;
+                            for d in g.iter() {
+                                if matches!(
+                                    d.state,
+                                    DownloadState::Downloading | DownloadState::Paused
+                                ) {
+                                    dl = dl.saturating_add(d.downloaded_bytes);
+                                    tot = tot.saturating_add(d.total_bytes.max(d.downloaded_bytes));
+                                    if d.state == DownloadState::Paused {
+                                        paused += 1;
                                     }
                                 }
-                                (dl, tot, paused)
-                            })
-                            .unwrap_or((0, 0, 0));
+                            }
+                            (dl, tot, paused)
+                        };
                         let show_dl_fill = (downloading_now > 0 || paused_now > 0) && agg_tot > 0;
                         if show_dl_fill {
                             let pct = (agg_dl as f32 / agg_tot as f32).clamp(0.0, 1.0);
@@ -3312,9 +3280,7 @@ impl StudioApp {
                                     .on_disabled_hover_text("No model is currently loaded")
                                     .clicked()
                                     {
-                                        if let Ok(mut g) = self.server.lock() {
-                                            g.stop();
-                                        }
+                                        self.server.lock().stop();
                                         self.set_toast("Model ejected");
                                     }
                                 });
@@ -3725,8 +3691,8 @@ impl StudioApp {
                 .default_size([560.0, 300.0])
                 .anchor(egui::Align2::LEFT_BOTTOM, [56.0, -44.0])
                 .show(ctx, |ui| {
-                    if let Ok(guard) = self.downloads.lock() {
-                        if guard.is_empty() {
+                    let guard = self.downloads.lock();
+                    if guard.is_empty() {
                             ui.label(RichText::new("No downloads yet").color(theme::p().text_muted));
                         } else if guard.iter().any(|t| !matches!(t.state, DownloadState::Downloading | DownloadState::Paused)) {
                             ui.horizontal(|ui| {
@@ -3969,7 +3935,6 @@ impl StudioApp {
                                 ui.add_space(4.0);
                             }
                         });
-                    }
                 });
         }
         self.show_downloads_drawer = open_dl;
@@ -4188,7 +4153,8 @@ impl eframe::App for StudioApp {
         }
 
         let mut newly_completed = false;
-        let (completed_now, downloading_now) = if let Ok(g) = self.downloads.lock() {
+        let (completed_now, downloading_now) = {
+            let g = self.downloads.lock();
             let mut comp = 0usize;
             let mut down = 0usize;
             for d in g.iter() {
@@ -4204,8 +4170,6 @@ impl eframe::App for StudioApp {
                 }
             }
             (comp, down)
-        } else {
-            (0, 0)
         };
         if newly_completed {
             self.rescan_models();
@@ -4226,11 +4190,11 @@ impl eframe::App for StudioApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
 
-        let tel = self.telemetry.lock().map(|g| g.clone()).unwrap_or_default();
+        let tel = self.telemetry.lock().clone();
         self.drive_screenshot_capture(&ctx, tel.ram_total_gb > 0.0);
 
         let (srv_status, loaded_path, loaded_name, srv_logs, srv_err) = {
-            let g = self.server.lock().unwrap();
+            let g = self.server.lock();
             (
                 g.status,
                 g.loaded_model_path.clone(),
@@ -4292,11 +4256,7 @@ impl eframe::App for StudioApp {
 
 impl StudioApp {
     fn maybe_spawn_auto_title(&mut self, chat_id: String) {
-        let ready = self
-            .server
-            .lock()
-            .map(|g| g.status == ServerStatus::Ready)
-            .unwrap_or(false);
+        let ready = self.server.lock().status == ServerStatus::Ready;
         if !ready || self.auto_title_in_flight.contains(&chat_id) {
             return;
         }

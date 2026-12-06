@@ -5,23 +5,17 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::time::UNIX_EPOCH;
 
-static RECOVERY_NOTICES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static RECOVERY_NOTICES: Mutex<Vec<String>> = parking_lot::const_mutex(Vec::new());
 
 pub fn record_recovery_notice(msg: impl Into<String>) {
-    let mut guard = RECOVERY_NOTICES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.push(msg.into());
+    RECOVERY_NOTICES.lock().push(msg.into());
 }
 
 pub fn take_recovery_notices() -> Vec<String> {
-    let mut guard = RECOVERY_NOTICES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    std::mem::take(&mut *guard)
+    std::mem::take(&mut *RECOVERY_NOTICES.lock())
 }
 
 pub fn bak_path_for(path: &Path) -> PathBuf {
