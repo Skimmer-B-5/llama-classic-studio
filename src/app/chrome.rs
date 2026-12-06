@@ -304,6 +304,7 @@ impl StudioApp {
         srv_status: ServerStatus,
         loaded_path: &str,
         loaded_name: &str,
+        loading_stage: Option<&str>,
     ) {
         match self.nav {
             NavTab::Home | NavTab::MyModels | NavTab::Settings | NavTab::Stats => {}
@@ -656,6 +657,19 @@ impl StudioApp {
                                     {
                                         self.server.lock().stop();
                                         self.set_toast("Model ejected");
+                                    }
+                                    if srv_status == ServerStatus::Starting
+                                        && let Some(stage) = loading_stage
+                                    {
+                                        ui.add_space(8.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(stage)
+                                                    .size(11.0)
+                                                    .color(theme::p().text_muted.gamma_multiply(0.58)),
+                                            )
+                                            .truncate(),
+                                        );
                                     }
                                 });
 

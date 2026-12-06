@@ -1026,6 +1026,13 @@ impl StudioApp {
                         self.summary_ui.progress_label = label;
                     }
                 }
+                SummaryProgressMsg::LiveText { job_id, content } => {
+                    if self.summary_ui.active_job_id == job_id {
+                        self.summary_ui.summary_tokens =
+                            crate::summarizer::estimate_tokens_accurate(&content);
+                        self.summary_ui.draft_content = content;
+                    }
+                }
                 SummaryProgressMsg::ChunkCompleted {
                     job_id,
                     summary_id,

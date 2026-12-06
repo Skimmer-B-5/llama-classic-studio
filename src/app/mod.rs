@@ -867,7 +867,7 @@ impl eframe::App for StudioApp {
         self.drive_screenshot_capture(&ctx, tel.ram_total_gb > 0.0);
 
         let collect_logs = self.nav == NavTab::LocalServer;
-        let (srv_status, loaded_path, loaded_name, srv_logs, srv_err) = {
+        let (srv_status, loaded_path, loaded_name, srv_logs, srv_err, loading_stage) = {
             let g = self.server.lock();
             (
                 g.status,
@@ -879,6 +879,7 @@ impl eframe::App for StudioApp {
                     Vec::new()
                 },
                 g.last_error.clone(),
+                g.loading_stage.clone(),
             )
         };
         if self.prev_server_status != srv_status {
@@ -898,7 +899,14 @@ impl eframe::App for StudioApp {
 
         self.render_bottom_bar(ui, srv_status, &loaded_name, downloading_now, completed_now);
         self.render_nav_rail(ui);
-        self.render_top_chrome(ui, &tel, srv_status, &loaded_path, &loaded_name);
+        self.render_top_chrome(
+            ui,
+            &tel,
+            srv_status,
+            &loaded_path,
+            &loaded_name,
+            loading_stage.as_deref(),
+        );
         self.render_workspace_body(
             ui,
             &tel,
