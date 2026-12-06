@@ -91,7 +91,7 @@ impl Default for ChatUiState {
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub enum ChatAction {
     None,
     NewChat,
@@ -202,6 +202,7 @@ pub fn begin_double_tap_edit(
 pub fn apply_edit_key_action(
     state: &mut ChatUiState,
     msg_id: u64,
+    dst_content: &mut String,
     enter_pressed: bool,
     escape_pressed: bool,
 ) -> ChatAction {
@@ -213,12 +214,9 @@ pub fn apply_edit_key_action(
         && let Some((edit_id, buf)) = &state.editing_msg
         && *edit_id == msg_id
     {
-        let edited = buf.clone();
+        *dst_content = buf.clone();
         state.editing_msg = None;
-        return ChatAction::SaveEditedMessage {
-            msg_id,
-            content: edited,
-        };
+        return ChatAction::SaveChatsDirty;
     }
     ChatAction::None
 }
@@ -3640,14 +3638,10 @@ mod tests {
         assert!(plain_on_enter);
 
         // Saving via plain Enter commits edited message
-        let act = apply_edit_key_action(&mut st, 7, plain_on_enter, false);
-        match act {
-            ChatAction::SaveEditedMessage { msg_id, content } => {
-                assert_eq!(msg_id, 7);
-                assert_eq!(content, "hello world");
-            }
-            other => panic!("Expected SaveEditedMessage, got {other:?}"),
-        }
+        let mut msg_body = String::from("old");
+        let act = apply_edit_key_action(&mut st, 7, &mut msg_body, plain_on_enter, false);
+        assert!(matches!(act, ChatAction::SaveChatsDirty));
+        assert_eq!(msg_body, "hello world");
         assert!(st.editing_msg.is_none());
     }
 }
