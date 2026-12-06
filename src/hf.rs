@@ -1270,7 +1270,7 @@ mod tests {
                     size_bytes: 100,
                     quant: "Q5_K_M".into(),
                     is_mmproj: false,
-                    fit_status: FitStatus::FullGpuOffload,
+                    fit_status: crate::types::FitStatus::FullGpuOffload,
                 },
             ));
         }
@@ -1317,7 +1317,7 @@ mod tests {
                     size_bytes: 100,
                     quant: "Q4_K_M".into(),
                     is_mmproj: false,
-                    fit_status: FitStatus::FullGpuOffload,
+                    fit_status: crate::types::FitStatus::FullGpuOffload,
                 },
             ),
             DownloadTask::new(
@@ -1338,7 +1338,7 @@ mod tests {
                     size_bytes: 100,
                     quant: "Q5_K_M".into(),
                     is_mmproj: false,
-                    fit_status: FitStatus::FullGpuOffload,
+                    fit_status: crate::types::FitStatus::FullGpuOffload,
                 },
             ),
         ]));
