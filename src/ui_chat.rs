@@ -2018,7 +2018,7 @@ fn render_chat_footer(
                         });
 
                         if !chat.messages.is_empty() {
-                            render_metrics_strip(ui, chat, comp_w);
+                            render_metrics_strip(ui, chat, state, comp_w);
                         }
                     },
                 );
@@ -2364,7 +2364,7 @@ fn render_chat_composer(
     action
 }
 
-fn render_metrics_strip(ui: &mut Ui, chat: &ChatSession, comp_w: f32) {
+fn render_metrics_strip(ui: &mut Ui, chat: &ChatSession, state: &ChatUiState, comp_w: f32) {
     let last_ai = chat
         .messages
         .iter()
