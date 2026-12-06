@@ -177,6 +177,52 @@ pub fn attach_image_from_path(path: &Path) -> Option<ChatAttachment> {
     })
 }
 
+pub fn is_plain_enter(i: &egui::InputState) -> bool {
+    i.key_pressed(egui::Key::Enter)
+        && !i.modifiers.shift
+        && !i.modifiers.ctrl
+        && !i.modifiers.alt
+}
+
+pub fn begin_double_tap_edit(
+    state: &mut ChatUiState,
+    msg_id: u64,
+    content: &str,
+    double_clicked: bool,
+) -> bool {
+    if double_clicked {
+        state.editing_msg = Some((msg_id, content.to_string()));
+        state.just_focused_edit_id = Some(msg_id);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn apply_edit_key_action(
+    state: &mut ChatUiState,
+    msg_id: u64,
+    enter_pressed: bool,
+    escape_pressed: bool,
+) -> ChatAction {
+    if escape_pressed {
+        state.editing_msg = None;
+        return ChatAction::None;
+    }
+    if enter_pressed
+        && let Some((edit_id, buf)) = &state.editing_msg
+        && *edit_id == msg_id
+    {
+        let edited = buf.clone();
+        state.editing_msg = None;
+        return ChatAction::SaveEditedMessage {
+            msg_id,
+            content: edited,
+        };
+    }
+    ChatAction::None
+}
+
 fn hash_msg_for_height(ver: Option<&MessageVersion>, editing: bool, expanded_think: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1459,12 +1505,7 @@ fn render_message_surface_and_body(
             let mut save_clicked = false;
             let mut cancel_clicked = false;
             let edit_id = ui.make_persistent_id(("chat_msg_edit", msg_id));
-            let enter_save = ui.input(|i| {
-                i.key_pressed(egui::Key::Enter)
-                    && !i.modifiers.shift
-                    && !i.modifiers.ctrl
-                    && !i.modifiers.alt
-            });
+            let enter_save = ui.input(is_plain_enter);
             let esc_cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
             let mut has_edit_focus = false;
             if let Some((_, ref mut buf)) = state.editing_msg {
@@ -3556,5 +3597,57 @@ mod tests {
             ),
             "MN-Violet-Lotus"
         );
+    }
+
+    #[test]
+    fn double_tap_opens_message_editor_and_enter_vs_shift_enter_behave_correctly() {
+        let mut st = ChatUiState::default();
+        assert!(!begin_double_tap_edit(&mut st, 7, "hello", false));
+        assert!(st.editing_msg.is_none());
+
+        assert!(begin_double_tap_edit(&mut st, 7, "hello world", true));
+        assert_eq!(st.editing_msg, Some((7, "hello world".to_string())));
+        assert_eq!(st.just_focused_edit_id, Some(7));
+
+        // Shift+Enter should NOT be treated as plain Enter
+        let ctx = egui::Context::default();
+        let mut shift_enter_raw = egui::RawInput::default();
+        shift_enter_raw.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        });
+        let mut plain_on_shift = true;
+        let _ = ctx.run_ui(shift_enter_raw, |ui| {
+            plain_on_shift = ui.input(is_plain_enter);
+        });
+        assert!(!plain_on_shift);
+
+        let mut plain_enter_raw = egui::RawInput::default();
+        plain_enter_raw.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut plain_on_enter = false;
+        let _ = ctx.run_ui(plain_enter_raw, |ui| {
+            plain_on_enter = ui.input(is_plain_enter);
+        });
+        assert!(plain_on_enter);
+
+        // Saving via plain Enter commits edited message
+        let act = apply_edit_key_action(&mut st, 7, plain_on_enter, false);
+        match act {
+            ChatAction::SaveEditedMessage { msg_id, content } => {
+                assert_eq!(msg_id, 7);
+                assert_eq!(content, "hello world");
+            }
+            other => panic!("Expected SaveEditedMessage, got {other:?}"),
+        }
+        assert!(st.editing_msg.is_none());
     }
 }
