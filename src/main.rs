@@ -151,9 +151,9 @@ where
                 "midnight-blue" | "blue" | "gradient" | "orchord-blue" => {
                     Some(AppTheme::OrchordMidnightBlue)
                 }
-                "classic" | "lmstudio" => Some(AppTheme::LmStudioClassic),
-                "claude-light" => Some(AppTheme::ClaudeLight),
-                "claude-dark" | "claude" | "dark" => Some(AppTheme::ClaudeDark),
+                "classic" | "lmstudio" => Some(AppTheme::Classic),
+                "claude-light" => Some(AppTheme::Paper),
+                "claude-dark" | "claude" | "dark" => Some(AppTheme::Charcoal),
                 _ => None,
             };
             i += 2;

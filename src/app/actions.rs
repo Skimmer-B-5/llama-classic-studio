@@ -31,7 +31,7 @@ impl StudioApp {
             SettingsAction::None => {}
             SettingsAction::ChangeTheme(kind) => {
                 self.prefs.theme = kind;
-                if matches!(kind, AppTheme::ClaudeLight | AppTheme::ClaudeDark) {
+                if matches!(kind, AppTheme::Paper | AppTheme::Charcoal) {
                     self.prefs.claude_easter_egg_unlocked = true;
                 }
                 save_preferences(&self.prefs);
@@ -40,10 +40,10 @@ impl StudioApp {
             }
             SettingsAction::UnlockClaudeEasterEgg => {
                 self.prefs.claude_easter_egg_unlocked = true;
-                let next = if self.prefs.theme == AppTheme::ClaudeDark {
-                    AppTheme::ClaudeLight
+                let next = if self.prefs.theme == AppTheme::Charcoal {
+                    AppTheme::Paper
                 } else {
-                    AppTheme::ClaudeDark
+                    AppTheme::Charcoal
                 };
                 self.prefs.theme = next;
                 save_preferences(&self.prefs);
@@ -1449,10 +1449,10 @@ impl StudioApp {
             }
             ChatAction::ToggleClaudeEasterEgg => {
                 self.prefs.claude_easter_egg_unlocked = true;
-                let next = if matches!(self.prefs.theme, AppTheme::ClaudeDark | AppTheme::ClaudeLight) {
+                let next = if matches!(self.prefs.theme, AppTheme::Charcoal | AppTheme::Paper) {
                     AppTheme::OrchordMidnight
                 } else {
-                    AppTheme::ClaudeDark
+                    AppTheme::Charcoal
                 };
                 self.prefs.theme = next;
                 save_preferences(&self.prefs);

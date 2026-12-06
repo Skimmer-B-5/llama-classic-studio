@@ -21,9 +21,12 @@ pub enum AppTheme {
     OrchordMidnight,
     OrchordLight,
     OrchordMidnightBlue,
-    LmStudioClassic,
-    ClaudeLight,
-    ClaudeDark,
+    #[serde(alias = "LmStudioClassic")]
+    Classic,
+    #[serde(alias = "ClaudeLight")]
+    Paper,
+    #[serde(alias = "ClaudeDark")]
+    Charcoal,
 }
 
 impl AppTheme {
@@ -32,10 +35,22 @@ impl AppTheme {
             Self::OrchordMidnight => "Orchord Dark",
             Self::OrchordLight => "Orchord Light",
             Self::OrchordMidnightBlue => "Orchord Midnight Blue",
-            Self::LmStudioClassic => "LM Studio Classic",
-            Self::ClaudeLight => "Claude Light",
-            Self::ClaudeDark => "Claude Dark",
+            Self::Classic => "Classic",
+            Self::Paper => "Paper",
+            Self::Charcoal => "Charcoal",
         }
+    }
+}
+
+#[cfg(test)]
+mod theme_migration_tests {
+    use super::AppTheme;
+
+    #[test]
+    fn migrates_legacy_theme_ids() {
+        assert_eq!(serde_json::from_str::<AppTheme>("\"ClaudeDark\"").unwrap(), AppTheme::Charcoal);
+        assert_eq!(serde_json::from_str::<AppTheme>("\"ClaudeLight\"").unwrap(), AppTheme::Paper);
+        assert_eq!(serde_json::from_str::<AppTheme>("\"LmStudioClassic\"").unwrap(), AppTheme::Classic);
     }
 }
 
