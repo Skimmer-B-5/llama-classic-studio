@@ -22,8 +22,6 @@ struct GhAsset {
     #[serde(default)]
     browser_download_url: String,
     #[serde(default)]
-    size: u64,
-    #[serde(default)]
     digest: Option<String>,
 }
 
