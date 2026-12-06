@@ -410,6 +410,17 @@ pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<String, Str
     Ok(actual)
 }
 
+pub fn is_needed_llama_server_file(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".exe") {
+        return lower == "llama-server.exe";
+    }
+    if lower.ends_with("-impl.dll") && lower != "llama-server-impl.dll" {
+        return false;
+    }
+    true
+}
+
 pub fn stage_and_extract_zip(zip_path: &Path, extract_dir: &Path) -> Result<(), String> {
     if extract_dir.exists() {
         let _ = fs::remove_dir_all(extract_dir);
@@ -424,6 +435,12 @@ pub fn stage_and_extract_zip(zip_path: &Path, extract_dir: &Path) -> Result<(), 
         let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
             continue;
         };
+        if !entry.is_dir()
+            && let Some(fname) = rel.file_name().and_then(|n| n.to_str())
+            && !is_needed_llama_server_file(fname)
+        {
+            continue;
+        }
         let out_path = extract_dir.join(rel);
         if entry.is_dir() {
             fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
