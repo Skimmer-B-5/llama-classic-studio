@@ -1295,4 +1295,57 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn downloads_drawer_clear_inactive_and_remove_task() {
+        let tasks = Arc::new(Mutex::new(vec![
+            DownloadTask::new(
+                10,
+                "a/b".into(),
+                "Q4".into(),
+                100,
+                100,
+                DownloadState::Completed,
+                None,
+                "C:\\tmp".into(),
+                "C:\\tmp".into(),
+                HfModelFile {
+                    label: "Q4".into(),
+                    shard_filenames: vec!["a.gguf".into()],
+                    shard_sizes: vec![100],
+                    download_urls: vec!["http://127.0.0.1:1/a.gguf".into()],
+                    size_bytes: 100,
+                    quant: "Q4_K_M".into(),
+                    is_mmproj: false,
+                    fit_status: FitStatus::FullGpuOffload,
+                },
+            ),
+            DownloadTask::new(
+                11,
+                "c/d".into(),
+                "Q5".into(),
+                100,
+                10,
+                DownloadState::Paused,
+                None,
+                "C:\\tmp".into(),
+                "C:\\tmp".into(),
+                HfModelFile {
+                    label: "Q5".into(),
+                    shard_filenames: vec!["b.gguf".into()],
+                    shard_sizes: vec![100],
+                    download_urls: vec!["http://127.0.0.1:1/b.gguf".into()],
+                    size_bytes: 100,
+                    quant: "Q5_K_M".into(),
+                    is_mmproj: false,
+                    fit_status: FitStatus::FullGpuOffload,
+                },
+            ),
+        ]));
+        clear_inactive_downloads(&tasks);
+        assert_eq!(tasks.lock().len(), 1);
+        assert_eq!(tasks.lock()[0].id, 11);
+        remove_download_task(&tasks, 11);
+        assert!(tasks.lock().is_empty());
+    }
 }
