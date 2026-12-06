@@ -72,6 +72,8 @@ pub struct LaunchOptions {
     pub feature_demo: bool,
     pub open_downloads: bool,
     pub scale_factor: Option<f32>,
+    pub bench_profile: bool,
+    pub bench_out: Option<String>,
 }
 
 enum AsyncMsg {
@@ -156,6 +158,11 @@ pub struct StudioApp {
     auto_title_in_flight: std::collections::HashSet<String>,
     prev_nav: NavTab,
     nav_transition_at: Option<std::time::Instant>,
+    bench_mode: bool,
+    bench_out: Option<String>,
+    bench_frame_ms: Vec<f32>,
+    bench_start: Option<std::time::Instant>,
+    bench_written: bool,
 }
 
 #[derive(Debug, Default)]
@@ -167,7 +174,7 @@ struct MiddleScrollState {
 
 impl Drop for StudioApp {
     fn drop(&mut self) {
-        if self.stats_dirty {
+        if self.stats_dirty && !self.bench_mode {
             self.stats.save();
         }
         self.server.lock().stop();
@@ -288,6 +295,8 @@ impl StudioApp {
         if let Some(scale) = launch.scale_factor {
             cc.egui_ctx.set_pixels_per_point(scale);
         }
+        let bench_mode = launch.bench_profile;
+        let bench_out = launch.bench_out.clone();
         let screenshot_start = launch
             .screenshot_out
             .as_ref()
@@ -353,6 +362,11 @@ impl StudioApp {
             auto_title_in_flight: std::collections::HashSet::new(),
             prev_nav: initial_nav,
             nav_transition_at: None,
+            bench_mode,
+            bench_out: bench_out.clone(),
+            bench_frame_ms: Vec::with_capacity(128),
+            bench_start: bench_out.as_ref().map(|_| now_inst),
+            bench_written: false,
         };
 
         // Restore persisted search query, sort, filters, and cached lists immediately.
@@ -657,6 +671,16 @@ impl StudioApp {
             if let Some(sel_repo) = app.pages_ui.selected_repo.clone() {
                 app.spawn_repo_details_request(sel_repo);
             }
+        }
+
+        if launch.bench_profile {
+            app.chats = build_synthetic_bench_chats(500, 300);
+            app.prefs.active_chat_id = "bench_chat_000".into();
+            if launch.initial_page.is_none() {
+                app.nav = NavTab::Chat;
+            }
+            app.show_chats_sidebar = true;
+            app.chat_ui.scroll_to_bottom = true;
         }
 
         // Fetch live under-12B Home discovery models on startup (non-blocking, with cache shown immediately).
@@ -3367,7 +3391,8 @@ impl StudioApp {
                     (313.0, 295.0, 350.0)
                 };
 
-                let ctx = ui.ctx().clone();
+                let bench_t0 = std::time::Instant::now();
+        let ctx = ui.ctx().clone();
                 let chats_t = if self.screenshot_out.is_some() {
                     if self.show_chats_sidebar { 1.0 } else { 0.0 }
                 } else {
@@ -3411,7 +3436,8 @@ impl StudioApp {
                                 &active_id,
                                 &mut self.sidebar_story_ui,
                             );
-                            let ctx = ui.ctx().clone();
+                            let bench_t0 = std::time::Instant::now();
+        let ctx = ui.ctx().clone();
                             self.handle_chat_action(&ctx, act);
                         }
                     });
@@ -3467,7 +3493,8 @@ impl StudioApp {
                                 &all_models,
                                 &mut self.chat_ui,
                             );
-                            let ctx = ui.ctx().clone();
+                            let bench_t0 = std::time::Instant::now();
+        let ctx = ui.ctx().clone();
                             self.handle_chat_action(&ctx, act);
                         }
                     });
@@ -3513,7 +3540,8 @@ impl StudioApp {
                             self.prefs.render_mode = render_mode;
                             save_preferences(&self.prefs);
                         }
-                        let ctx = ui.ctx().clone();
+                        let bench_t0 = std::time::Instant::now();
+        let ctx = ui.ctx().clone();
                         self.handle_chat_action(&ctx, act);
                     });
             }
@@ -3634,7 +3662,8 @@ impl StudioApp {
                         if tab_opacity < 0.999 {
                             ui.multiply_opacity(tab_opacity);
                         }
-                        let ctx = ui.ctx().clone();
+                        let bench_t0 = std::time::Instant::now();
+        let ctx = ui.ctx().clone();
                         let models = self.local_models.clone();
                         let act = render_app_settings(
                             ui,
@@ -4098,6 +4127,7 @@ impl StudioApp {
 
 impl eframe::App for StudioApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let bench_t0 = std::time::Instant::now();
         let ctx = ui.ctx().clone();
         self.process_async_events(&ctx);
         self.drive_middle_mouse_scroll(&ctx, ui.scope_id().with("middle_scroll_reticle"));
@@ -4251,7 +4281,96 @@ impl eframe::App for StudioApp {
             srv_status == ServerStatus::Ready,
         );
         self.handle_summary_modal_action(sum_act);
+
+        if let Some(ref bench_path) = self.bench_out.clone() {
+            let ms = bench_t0.elapsed().as_secs_f32() * 1000.0;
+            self.bench_frame_ms.push(ms);
+            let ready_to_write = !self.bench_written
+                && self.bench_frame_ms.len() >= 45
+                && self
+                    .bench_start
+                    .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(2));
+            if ready_to_write {
+                self.bench_written = true;
+                let mut sorted = self.bench_frame_ms.clone();
+                sorted.sort_by(|a, b| a.total_cmp(b));
+                let n = sorted.len() as f32;
+                let avg = sorted.iter().sum::<f32>() / n.max(1.0);
+                let p50 = sorted[sorted.len() / 2];
+                let p95 = sorted
+                    [((sorted.len() as f32 * 0.95) as usize).min(sorted.len().saturating_sub(1))];
+                let max = sorted.last().copied().unwrap_or(0.0);
+                let tel = self.telemetry.lock().clone();
+                let report = format!(
+                    "frames={}\navg_frame_ms={:.3}\np50_frame_ms={:.3}\np95_frame_ms={:.3}\nmax_frame_ms={:.3}\nidle_cpu_percent={:.2}\napp_ram_mb={:.2}\nsys_ram_used_gb={:.2}\nsys_ram_total_gb={:.2}\n",
+                    sorted.len(),
+                    avg,
+                    p50,
+                    p95,
+                    max,
+                    tel.cpu_percent,
+                    tel.app_ram_mb,
+                    tel.ram_used_gb,
+                    tel.ram_total_gb,
+                );
+                let _ = crate::storage::atomic_write_bytes(
+                    std::path::Path::new(bench_path),
+                    report.as_bytes(),
+                    false,
+                );
+                if self.screenshot_out.is_none() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            } else if !self.bench_written {
+                ctx.request_repaint();
+            }
+        }
     }
+}
+
+fn build_synthetic_bench_chats(num_chats: usize, active_msgs: usize) -> Vec<ChatSession> {
+    let mut chats = Vec::with_capacity(num_chats);
+    let base_ts = 1_733_000_000_000_i64;
+    for c_idx in 0..num_chats {
+        let mut session = ChatSession::default();
+        session.id = format!("bench_chat_{c_idx:03}");
+        session.title = format!("Synthetic Benchmark Story #{:03}", c_idx + 1);
+        session.created_at = base_ts - (c_idx as i64) * 60_000;
+        let msg_count = if c_idx == 0 { active_msgs } else { 2 };
+        session.messages.reserve(msg_count);
+        for m_idx in 0..msg_count {
+            let is_user = m_idx % 2 == 0;
+            let content = if is_user {
+                format!(
+                    "Turn {}: We inspect the *chronometer* near bulkhead `SEC-{:02}` while the lantern flickers.",
+                    m_idx + 1,
+                    (m_idx % 24) + 1
+                )
+            } else {
+                format!(
+                    "Turn {}: *quietly* Elena adjusted the brass sextant. **Do not** open the floodgate until `pressure_kpa < 120`.\n\nGeetanjali: *she* listened to the rain beating against the observatory dome across the harbor.",
+                    m_idx + 1
+                )
+            };
+            session.messages.push(ChatMessage {
+                id: (m_idx + 1) as u64,
+                role: if is_user { Role::User } else { Role::Assistant },
+                versions: vec![MessageVersion {
+                    content,
+                    reasoning: None,
+                    attachments: Vec::new(),
+                    tokens_per_sec: if is_user { None } else { Some(42.0) },
+                    ttft_secs: if is_user { None } else { Some(0.25) },
+                    gen_secs: if is_user { None } else { Some(1.4) },
+                    stop_reason: if is_user { None } else { Some("stop".into()) },
+                    created_at: session.created_at + (m_idx as i64) * 1000,
+                }],
+                selected_version: 0,
+            });
+        }
+        chats.push(session);
+    }
+    chats
 }
 
 impl StudioApp {
