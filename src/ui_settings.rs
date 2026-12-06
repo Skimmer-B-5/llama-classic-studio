@@ -1,0 +1,907 @@
+use crate::gguf::format_bytes;
+use crate::icons::{self, Icon};
+use crate::markdown::render_message_body;
+use crate::storage::app_data_dir;
+use crate::theme;
+use crate::types::*;
+use egui::{vec2, Align, Color32, Frame, Layout, Margin, RichText, ScrollArea, Stroke, Ui};
+
+pub struct SettingsUiState {
+    pub active_tab: SettingsTab,
+    pub backends: Vec<DetectedBackendInfo>,
+    pub selected_backend: Option<BackendTarget>,
+    pub checking_updates: bool,
+    pub last_check_summary: Option<String>,
+    pub release_notes_target: Option<BackendTarget>,
+    pub pending_ollama_confirm: Option<BackendReleaseInfo>,
+    pub easter_egg_clicks: u8,
+    pub last_egg_click: Option<std::time::Instant>,
+}
+
+impl Default for SettingsUiState {
+    fn default() -> Self {
+        Self {
+            active_tab: SettingsTab::Appearance,
+            backends: Vec::new(),
+            selected_backend: Some(BackendTarget::LlamaCppCuda),
+            checking_updates: false,
+            last_check_summary: None,
+            release_notes_target: None,
+            pending_ollama_confirm: None,
+            easter_egg_clicks: 0,
+            last_egg_click: None,
+        }
+    }
+}
+
+pub enum SettingsAction {
+    None,
+    ChangeTheme(AppTheme),
+    UnlockClaudeEasterEgg,
+    SavePrefs,
+    ChangeModelsDir,
+    OpenModelsDir,
+    OpenAppDataDir,
+    ClearHfCaches,
+    ImportFromLmStudio,
+    ResetPrefsToDefaults,
+    RefreshBackends,
+    CheckBackendUpdates,
+    UpdateBackend(BackendTarget),
+    UpdateAllSafeBackends,
+    ConfirmOllamaUpdate,
+    RollbackBackend(BackendTarget),
+    OpenUrl(String),
+}
+
+pub fn render_app_settings(
+    ui: &mut Ui,
+    prefs: &mut AppPreferences,
+    state: &mut SettingsUiState,
+    telemetry: &SystemTelemetry,
+    local_models: &[LocalModelInfo],
+) -> SettingsAction {
+    let mut action = SettingsAction::None;
+    let total_w = ui.available_width().max(520.0);
+    let compact = total_w < 860.0;
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Application Settings")
+                .font(theme::display_font(21.0))
+                .color(theme::p().heading_fg),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!("Active Theme: {}", prefs.theme.label()))
+                    .size(11.5)
+                    .color(theme::p().text_muted),
+            );
+        });
+    });
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(10.0);
+
+    let nav_items = [
+        (SettingsTab::General, "General"),
+        (SettingsTab::Appearance, "Appearance"),
+        (SettingsTab::BackendsUpdates, "Backends & Updates"),
+        (SettingsTab::DownloadsStorage, "Downloads & Storage"),
+        (SettingsTab::Advanced, "Advanced"),
+        (SettingsTab::About, "About"),
+    ];
+
+    if compact {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            for (tab, lbl) in nav_items {
+                if theme::segmented_button(ui, lbl, state.active_tab == tab).clicked() {
+                    state.active_tab = tab;
+                    if tab == SettingsTab::BackendsUpdates && state.backends.is_empty() {
+                        action = SettingsAction::RefreshBackends;
+                    }
+                }
+            }
+        });
+        ui.add_space(10.0);
+        ScrollArea::vertical()
+            .id_salt("app_settings_body")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let act = render_tab_body(ui, prefs, state, telemetry, local_models);
+                if !matches!(act, SettingsAction::None) {
+                    action = act;
+                }
+            });
+    } else {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 20.0;
+            let side_w = 196.0;
+            ui.vertical(|ui| {
+                ui.set_width(side_w);
+                ui.set_max_width(side_w);
+                Frame::new()
+                    .fill(theme::p().bg_panel)
+                    .stroke(Stroke::new(1.0, theme::p().border))
+                    .corner_radius(6.0)
+                    .inner_margin(10.0)
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(side_w - 20.0);
+                            ui.spacing_mut().item_spacing.y = 7.0;
+                            for (tab, lbl) in nav_items {
+                                let active = state.active_tab == tab;
+                                let resp = Frame::new()
+                                    .fill(if active {
+                                        theme::p().selected_blue
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    })
+                                    .stroke(if active {
+                                        Stroke::new(1.0, theme::p().accent_blue)
+                                    } else {
+                                        Stroke::NONE
+                                    })
+                                    .corner_radius(5.0)
+                                    .inner_margin(Margin::symmetric(11, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(side_w - 42.0);
+                                        ui.label(
+                                            RichText::new(lbl)
+                                                .size(12.5)
+                                                .color(if active {
+                                                    theme::p().text_primary
+                                                } else {
+                                                    theme::p().text_secondary
+                                                }),
+                                        );
+                                    })
+                                    .response
+                                    .interact(egui::Sense::click())
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if resp.clicked() {
+                                    state.active_tab = tab;
+                                    if tab == SettingsTab::BackendsUpdates
+                                        && state.backends.is_empty()
+                                    {
+                                        action = SettingsAction::RefreshBackends;
+                                    }
+                                }
+                            }
+                        });
+                    });
+            });
+
+            let body_w = (total_w - side_w - 32.0).max(320.0);
+            ui.vertical(|ui| {
+                ui.set_width(body_w);
+                ui.set_max_width(body_w);
+                ScrollArea::vertical()
+                    .id_salt("app_settings_body")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(body_w);
+                        ui.set_max_width(body_w);
+                        let act = render_tab_body(ui, prefs, state, telemetry, local_models);
+                        if !matches!(act, SettingsAction::None) {
+                            action = act;
+                        }
+                    });
+            });
+        });
+    }
+
+    // Release notes modal
+    if let Some(target) = state.release_notes_target {
+        let mut open = true;
+        if let Some(b) = state.backends.iter().find(|b| b.target == target).cloned()
+            && let Some(rel) = b.release
+        {
+            egui::Window::new(format!("{} — Release {}", b.name, rel.tag))
+                .open(&mut open)
+                .default_size([560.0, 420.0])
+                .show(ui.ctx(), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Published: {}", rel.published_at))
+                                .size(11.5)
+                                .color(theme::p().text_muted),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::outline_button(ui, "Open on GitHub").clicked() {
+                                action = SettingsAction::OpenUrl(rel.html_url.clone());
+                            }
+                        });
+                    });
+                    ui.separator();
+                    ScrollArea::vertical()
+                        .id_salt("release_notes_scroll")
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            render_message_body(
+                                ui,
+                                &rel.release_notes,
+                                OutputRenderMode::Markdown,
+                               false,
+                                "rel_notes_md",
+                            );
+                        });
+                });
+        } else {
+            open = false;
+        }
+        if !open {
+            state.release_notes_target = None;
+        }
+    }
+
+    // Explicit Ollama confirmation modal (never silently overwrite external install)
+    if let Some(rel) = state.pending_ollama_confirm.clone() {
+        let ollama_running = state
+            .backends
+            .iter()
+            .find(|b| b.target == BackendTarget::Ollama)
+            .map(|b| b.is_running)
+            .unwrap_or(false);
+        let cur_ver = state
+            .backends
+            .iter()
+            .find(|b| b.target == BackendTarget::Ollama)
+            .map(|b| b.installed_version.clone())
+            .unwrap_or_else(|| "Unknown".to_string());
+
+        let mut close_confirm = false;
+        egui::Window::new("Confirm External Ollama Update")
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .show(ui.ctx(), |ui| {
+                ui.label(
+                    RichText::new(format!("Installed: {cur_ver}\nTarget official release: {}", rel.tag))
+                        .size(12.5)
+                        .color(theme::p().text_primary),
+                );
+                ui.add_space(6.0);
+                if ollama_running {
+                    ui.label(
+                        RichText::new(
+                            "Warning: Ollama appears to be running right now. Finish active generations before running the upgrade.",
+                        )
+                        .size(12.0)
+                        .color(theme::p().accent_amber),
+                    );
+                    ui.add_space(4.0);
+                }
+                ui.label(
+                    RichText::new(
+                        "Ollama is managed as an external installation. Upgrading via official Windows `winget` or the official OllamaSetup.exe installer preserves your downloaded Ollama models in %USERPROFILE%\\.ollama\\models.",
+                    )
+                    .size(12.0)
+                    .color(theme::p().text_secondary),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if theme::primary_blue_button(ui, "Run Official winget Upgrade").clicked() {
+                        action = SettingsAction::ConfirmOllamaUpdate;
+                        close_confirm = true;
+                    }
+                    if theme::outline_button(ui, "Open Official Release").clicked() {
+                        action = SettingsAction::OpenUrl(rel.html_url.clone());
+                        close_confirm = true;
+                    }
+                    if theme::outline_button(ui, "Cancel").clicked() {
+                        close_confirm = true;
+                    }
+                });
+            });
+        if close_confirm {
+            state.pending_ollama_confirm = None;
+        }
+    }
+
+    action
+}
+
+fn render_tab_body(
+    ui: &mut Ui,
+    prefs: &mut AppPreferences,
+    state: &mut SettingsUiState,
+    telemetry: &SystemTelemetry,
+    local_models: &[LocalModelInfo],
+) -> SettingsAction {
+    let mut action = SettingsAction::None;
+    ui.spacing_mut().item_spacing.y = 9.0;
+    match state.active_tab {
+        SettingsTab::General => {
+            theme::card_frame().show(ui, |ui| {
+                ui.label(
+                    RichText::new("Startup & Application Behavior")
+                        .size(14.0)
+                        .strong()
+                        .color(theme::p().heading_fg),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Default startup page:")
+                            .size(12.5)
+                            .color(theme::p().text_secondary),
+                    );
+                    egui::ComboBox::from_id_salt("settings_startup_page")
+                        .selected_text(format!("{:?}", prefs.startup_page))
+                        .show_ui(ui, |ui| {
+                            for (tab, lbl) in [
+                                (NavTab::Home, "Home (Discovery)"),
+                                (NavTab::Search, "Search Hugging Face"),
+                                (NavTab::Chat, "AI Chat"),
+                                (NavTab::MultiModel, "Multi Model"),
+                                (NavTab::LocalServer, "Local Server"),
+                                (NavTab::MyModels, "My Models"),
+                                (NavTab::Settings, "Application Settings"),
+                                (NavTab::Stats, "Stats & Memory"),
+                            ] {
+                                if ui.selectable_value(&mut prefs.startup_page, tab, lbl).changed() {
+                                    action = SettingsAction::SavePrefs;
+                                }
+                            }
+                        });
+                });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if theme::green_outline_button(ui, "Import LM Studio Chats & Presets").clicked()
+                    {
+                        action = SettingsAction::ImportFromLmStudio;
+                    }
+                    if theme::outline_button(ui, "Open App Data Folder").clicked() {
+                        action = SettingsAction::OpenAppDataDir;
+                    }
+                });
+            });
+
+            ui.add_space(14.0);
+            theme::card_frame().show(ui, |ui| {
+                ui.label(
+                    RichText::new("Default Local Server Endpoint")
+                        .size(14.0)
+                        .strong()
+                        .color(theme::p().heading_fg),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Host").size(12.0).color(theme::p().text_secondary));
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut prefs.server_host).desired_width(140.0))
+                        .changed()
+                    {
+                        action = SettingsAction::SavePrefs;
+                    }
+                    ui.label(RichText::new("Port").size(12.0).color(theme::p().text_secondary));
+                    if ui
+                        .add(egui::DragValue::new(&mut prefs.server_port).range(1024..=65535))
+                        .changed()
+                    {
+                        action = SettingsAction::SavePrefs;
+                    }
+                    if ui.checkbox(&mut prefs.server_cors, "Enable CORS (*)").changed() {
+                        action = SettingsAction::SavePrefs;
+                    }
+                });
+            });
+        }
+        SettingsTab::Appearance => {
+            theme::card_frame().show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let logo_resp = ui
+                            .add(
+                                icons::orchord_logo(20.0)
+                                    .sense(egui::Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if logo_resp.clicked() {
+                            let within = state
+                                .last_egg_click
+                                .is_some_and(|t| t.elapsed().as_secs_f32() < 3.5);
+                            state.easter_egg_clicks = if within {
+                                state.easter_egg_clicks.saturating_add(1)
+                            } else {
+                                1
+                            };
+                            state.last_egg_click = Some(std::time::Instant::now());
+                            if state.easter_egg_clicks >= 5 {
+                                state.easter_egg_clicks = 0;
+                                action = SettingsAction::UnlockClaudeEasterEgg;
+                            }
+                        }
+                        ui.label(
+                            RichText::new("Theme & Typography")
+                                .size(14.5)
+                                .strong()
+                                .color(theme::p().heading_fg),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Switch immediately without restarting. Preserves the studio workflow while adapting Orchord surfaces, gradients, and reading fonts.",
+                            )
+                            .size(12.0)
+                            .color(theme::p().text_secondary),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.add_space(14.0);
+
+                let mut theme_cards = vec![
+                    (
+                        AppTheme::OrchordMidnight,
+                        "Orchord Midnight (Default)",
+                        "Obsidian-midnight studio (#0D1017), luminous cyan-indigo accents (#467BF6), Instrument Sans UI + Newsreader serif replies + Fraunces headings + Commit Mono stats.",
+                        Color32::from_rgb(0x0D, 0x10, 0x17),
+                        Color32::from_rgb(0x46, 0x7B, 0xF6),
+                    ),
+                    (
+                        AppTheme::OrchordLight,
+                        "Orchord White",
+                        "Crisp gallery white canvas (#FFFFFF), slate ink typography, cobalt-indigo orchid accents (#2563EB), Instrument Sans + Newsreader + Fraunces + Commit Mono.",
+                        Color32::from_rgb(0xFF, 0xFF, 0xFF),
+                        Color32::from_rgb(0x25, 0x63, 0xEB),
+                    ),
+                    (
+                        AppTheme::OrchordMidnightBlue,
+                        "Orchord Midnight Blue (Gradient)",
+                        "Atmospheric multi-stop midnight blue gradient canvas (#050C1F -> #11265A), translucent navy glass cards, electric cyan highlights, full Orchord font stack.",
+                        Color32::from_rgb(0x0A, 0x17, 0x3B),
+                        Color32::from_rgb(0x38, 0xCA, 0xFF),
+                    ),
+                    (
+                        AppTheme::LmStudioClassic,
+                        "LM Studio Classic",
+                        "Original slate blue-grey workspace (#161B25), compact Inter/Segoe UI typography, high information density, blue/indigo controls.",
+                        Color32::from_rgb(0x16, 0x1B, 0x25),
+                        Color32::from_rgb(0x31, 0x59, 0xD7),
+                    ),
+                ];
+
+                if prefs.claude_easter_egg_unlocked
+                    || matches!(prefs.theme, AppTheme::ClaudeLight | AppTheme::ClaudeDark)
+                {
+                    theme_cards.push((
+                        AppTheme::ClaudeDark,
+                        "Claude Dark (Easter Egg)",
+                        "Warm charcoal canvas (#181817), terracotta highlights (#D97757), Anthropic typography stack & Ollama llama mascot.",
+                        Color32::from_rgb(0x18, 0x18, 0x17),
+                        Color32::from_rgb(0xD9, 0x77, 0x57),
+                    ));
+                    theme_cards.push((
+                        AppTheme::ClaudeLight,
+                        "Claude Light (Easter Egg)",
+                        "Warm cream ivory (#FAF9F5), parchment sidebars, restrained terracotta (#C96442), Anthropic typography stack & Ollama llama mascot.",
+                        Color32::from_rgb(0xFA, 0xF9, 0xF5),
+                        Color32::from_rgb(0xC9, 0x64, 0x42),
+                    ));
+                }
+
+                for (kind, title, desc, bg_swatch, acc_swatch) in theme_cards {
+                    let active = prefs.theme == kind;
+                    let card_resp = Frame::new()
+                        .fill(if active {
+                            theme::p().selected_blue
+                        } else {
+                            theme::p().bg_input
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if active {
+                                theme::p().accent_blue
+                            } else {
+                                theme::p().border
+                            },
+                        ))
+                        .corner_radius(6.0)
+                        .inner_margin(12.0)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                // Compact two-tone swatch
+                                let (sw_rect, _) =
+                                    ui.allocate_exact_size(vec2(34.0, 24.0), egui::Sense::hover());
+                                ui.painter().rect_filled(sw_rect, 4.0, bg_swatch);
+                                let acc_rect = egui::Rect::from_min_max(
+                                    egui::pos2(sw_rect.center().x, sw_rect.top()),
+                                    sw_rect.max,
+                                );
+                                ui.painter().rect_filled(acc_rect, 3.0, acc_swatch);
+                                ui.painter().rect_stroke(
+                                    sw_rect,
+                                    4.0,
+                                    Stroke::new(1.0, theme::p().border_strong),
+                                    egui::StrokeKind::Inside,
+                                );
+
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(title)
+                                                .size(13.0)
+                                                .strong()
+                                                .color(theme::p().text_primary),
+                                        );
+                                        if active {
+                                            theme::pill_badge_bordered(
+                                                ui,
+                                                "Active",
+                                                theme::p().accent_green_bg,
+                                                theme::p().accent_green,
+                                                theme::p().accent_green,
+                                            );
+                                        }
+                                    });
+                                    ui.label(
+                                        RichText::new(desc)
+                                            .size(11.5)
+                                            .color(theme::p().text_secondary),
+                                    );
+                                });
+                            });
+                        })
+                        .response
+                        .interact(egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if card_resp.clicked() && prefs.theme != kind {
+                        action = SettingsAction::ChangeTheme(kind);
+                    }
+                    ui.add_space(10.0);
+                }
+            });
+        }
+        SettingsTab::BackendsUpdates => {
+            theme::card_frame().show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    if icons::icon_text_button(
+                        ui,
+                        Icon::Refresh,
+                        if state.checking_updates {
+                            "Checking..."
+                        } else {
+                            "Check for Updates"
+                        },
+                        13.5,
+                        12.0,
+                        [142.0, 28.0],
+                        theme::p().accent_blue,
+                        Stroke::new(1.0, theme::p().accent_blue_hover),
+                        theme::p().text_on_accent,
+                        theme::p().text_on_accent,
+                        4,
+                    )
+                    .clicked()
+                        && !state.checking_updates
+                    {
+                        action = SettingsAction::CheckBackendUpdates;
+                    }
+
+                    let sel_info = state
+                        .selected_backend
+                        .and_then(|t| state.backends.iter().find(|b| b.target == t))
+                        .cloned();
+
+                    let can_update_sel = sel_info
+                        .as_ref()
+                        .map(|b| {
+                            !b.update_busy
+                                && b.release.is_some()
+                                && b.target != BackendTarget::LlamaCppCustom
+                                && (b.can_auto_update || (b.target == BackendTarget::Ollama && b.installed))
+                        })
+                        .unwrap_or(false);
+                    ui.add_enabled_ui(can_update_sel, |ui| {
+                        if theme::outline_button_sized(ui, "Update Selected Backend", [164.0, 28.0])
+                            .clicked()
+                            && let Some(b) = &sel_info
+                        {
+                            if b.target == BackendTarget::Ollama {
+                                if let Some(rel) = &b.release {
+                                    state.pending_ollama_confirm = Some(rel.clone());
+                                }
+                            } else {
+                                action = SettingsAction::UpdateBackend(b.target);
+                            }
+                        }
+                    });
+
+                    let any_safe_update = state.backends.iter().any(|b| {
+                        b.can_auto_update
+                            && b.installed
+                            && b.update_available == Some(true)
+                            && !b.update_busy
+                    });
+                    ui.add_enabled_ui(any_safe_update, |ui| {
+                        if theme::outline_button_sized(ui, "Update All Bundled", [134.0, 28.0])
+                            .on_hover_text("Safely updates outdated bundled llama.cpp backends with SHA-256 verification and automatic rollback")
+                            .clicked()
+                        {
+                            action = SettingsAction::UpdateAllSafeBackends;
+                        }
+                    });
+
+                    let has_rel_notes = sel_info
+                        .as_ref()
+                        .and_then(|b| b.release.as_ref())
+                        .is_some();
+                    ui.add_enabled_ui(has_rel_notes, |ui| {
+                        if theme::outline_button_sized(ui, "View Release Notes", [134.0, 28.0])
+                            .clicked()
+                            && let Some(b) = &sel_info
+                        {
+                            state.release_notes_target = Some(b.target);
+                        }
+                    });
+
+                    let can_rb = sel_info
+                        .as_ref()
+                        .map(|b| b.can_rollback && !b.update_busy)
+                        .unwrap_or(false);
+                    ui.add_enabled_ui(can_rb, |ui| {
+                        if theme::outline_button_sized(ui, "Rollback Previous", [124.0, 28.0])
+                            .clicked()
+                            && let Some(b) = &sel_info
+                        {
+                            action = SettingsAction::RollbackBackend(b.target);
+                        }
+                    });
+
+                    if theme::outline_button_sized(ui, "Rescan", [68.0, 28.0]).clicked() {
+                        action = SettingsAction::RefreshBackends;
+                    }
+                });
+
+                if let Some(summary) = &state.last_check_summary {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(summary)
+                            .size(11.5)
+                            .color(theme::p().text_secondary),
+                    );
+                }
+            });
+
+            ui.add_space(14.0);
+
+            if state.backends.is_empty() {
+                ui.label(
+                    RichText::new("Detecting installed backends...")
+                        .size(12.0)
+                        .color(theme::p().text_muted),
+                );
+            }
+
+            let backends_snapshot = state.backends.clone();
+            for b in backends_snapshot {
+                let selected = state.selected_backend == Some(b.target);
+                let card_resp = Frame::new()
+                    .fill(if selected {
+                        theme::p().selected_blue
+                    } else {
+                        theme::p().bg_panel
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if selected {
+                            theme::p().accent_blue
+                        } else {
+                            theme::p().border
+                        },
+                    ))
+                    .corner_radius(6.0)
+                    .inner_margin(12.0)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&b.name)
+                                    .size(13.5)
+                                    .strong()
+                                    .color(theme::p().text_primary),
+                            );
+                            if b.is_running {
+                                theme::pill_badge_bordered(
+                                    ui,
+                                    "Running",
+                                    theme::p().accent_green_bg,
+                                    theme::p().accent_green,
+                                    theme::p().accent_green,
+                                );
+                            } else {
+                                theme::pill_badge(
+                                    ui,
+                                    "Stopped",
+                                    theme::p().bg_input,
+                                    theme::p().text_muted,
+                                );
+                            }
+                            match b.update_available {
+                                Some(true) => theme::pill_badge_bordered(
+                                    ui,
+                                    "Update available",
+                                    theme::p().accent_amber_bg,
+                                    theme::p().accent_amber,
+                                    theme::p().accent_amber,
+                                ),
+                                Some(false) if b.installed => theme::pill_badge_bordered(
+                                    ui,
+                                    "Up to date",
+                                    theme::p().accent_green_bg,
+                                    theme::p().accent_green,
+                                    theme::p().accent_green,
+                                ),
+                                _ => theme::pill_badge(
+                                    ui,
+                                    if b.installed { "Installed" } else { "Not installed" },
+                                    theme::p().bg_input,
+                                    theme::p().text_secondary,
+                                ),
+                            }
+                            if b.can_rollback {
+                                theme::pill_badge(
+                                    ui,
+                                    "Backup ready",
+                                    theme::p().bg_input,
+                                    theme::p().accent_teal_fg,
+                                );
+                            }
+                        });
+
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Installed version: {}   •   Source: {}",
+                                b.installed_version, b.install_source
+                            ))
+                            .size(11.5)
+                            .color(theme::p().text_secondary),
+                        );
+                        ui.label(
+                            RichText::new(format!("Executable path: {}", b.exe_path))
+                                .size(11.0)
+                                .monospace()
+                                .color(theme::p().text_muted),
+                        );
+                        let latest_lbl = b
+                            .latest_version
+                            .as_deref()
+                            .unwrap_or("Not checked yet (click Check for Updates)");
+                        ui.label(
+                            RichText::new(format!(
+                                "Latest supported release: {latest_lbl}   •   Update status: {}",
+                                b.update_status
+                            ))
+                            .size(11.5)
+                            .color(theme::p().text_secondary),
+                        );
+                    })
+                    .response
+                    .interact(egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if card_resp.clicked() {
+                    state.selected_backend = Some(b.target);
+                }
+                ui.add_space(10.0);
+            }
+        }
+        SettingsTab::DownloadsStorage => {
+            theme::card_frame().show(ui, |ui| {
+                ui.label(
+                    RichText::new("Model & Cache Storage")
+                        .size(14.0)
+                        .strong()
+                        .color(theme::p().heading_fg),
+                );
+                ui.add_space(12.0);
+                let total_bytes: u64 = local_models.iter().map(|m| m.size_bytes).sum();
+                ui.label(
+                    RichText::new(format!(
+                        "Models folder: {} ({} files, {})",
+                        prefs.models_dir,
+                        local_models.len(),
+                        format_bytes(total_bytes)
+                    ))
+                    .size(12.0)
+                    .color(theme::p().text_secondary),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if theme::outline_button(ui, "Change Models Folder").clicked() {
+                        action = SettingsAction::ChangeModelsDir;
+                    }
+                    if theme::outline_button(ui, "Open Models Folder").clicked() {
+                        action = SettingsAction::OpenModelsDir;
+                    }
+                    if theme::outline_button(ui, "Clear HF Discovery & Search Caches").clicked() {
+                        action = SettingsAction::ClearHfCaches;
+                    }
+                });
+            });
+        }
+        SettingsTab::Advanced => {
+            theme::card_frame().show(ui, |ui| {
+                ui.label(
+                    RichText::new("Diagnostics & Hardware Telemetry")
+                        .size(14.0)
+                        .strong()
+                        .color(theme::p().heading_fg),
+                );
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(format!(
+                        "GPU: {}\nVRAM: {:.0} / {:.0} MB   •   System RAM: {:.2} / {:.2} GB\nApp Data Dir: {}",
+                        if telemetry.gpu_name.is_empty() { "Not detected" } else { &telemetry.gpu_name },
+                        telemetry.vram_used_mb,
+                        telemetry.vram_total_mb,
+                        telemetry.ram_used_gb,
+                        telemetry.ram_total_gb,
+                        app_data_dir().display()
+                    ))
+                    .size(12.0)
+                    .color(theme::p().text_secondary),
+                );
+                ui.add_space(12.0);
+                if theme::outline_button(ui, "Reset Application Preferences to Defaults").clicked()
+                {
+                    action = SettingsAction::ResetPrefsToDefaults;
+                }
+            });
+        }
+        SettingsTab::About => {
+            theme::card_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let egg_logo = ui
+                        .add(icons::orchord_logo(28.0).sense(egui::Sense::click()))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if egg_logo.clicked() {
+                        let within = state
+                            .last_egg_click
+                            .is_some_and(|t| t.elapsed().as_secs_f32() < 3.5);
+                        state.easter_egg_clicks = if within {
+                            state.easter_egg_clicks.saturating_add(1)
+                        } else {
+                            1
+                        };
+                        state.last_egg_click = Some(std::time::Instant::now());
+                        if state.easter_egg_clicks >= 5 {
+                            state.easter_egg_clicks = 0;
+                            action = SettingsAction::UnlockClaudeEasterEgg;
+                        }
+                    }
+                    ui.label(
+                        RichText::new("Orchord v1.0.0")
+                            .font(theme::display_font(19.0))
+                            .color(theme::p().heading_fg),
+                    );
+                });
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(
+                        "Native Rust/egui local LLM workstation orchestrating GGUF inference via llama.cpp (`llama-server.exe`), Flash Attention, KV cache quantisation, live Hugging Face model discovery, context-isolated response rewriting, hierarchical story summarization, passive memory telemetry, and staged backend updates.",
+                    )
+                    .size(12.5)
+                    .color(theme::p().text_secondary),
+                );
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(
+                        "Typography & Icons (Verified Open Licences):\n• Orchord Main Stack: Instrument Sans (UI), Newsreader (Reading & Italic Thoughts), Fraunces (Display Soft 80 / Opsz 72), Commit Mono (Code & Stats) — SIL Open Font License 1.1\n• Classic Stack: Inter + IBM Plex Mono — SIL OFL 1.1\n• Icons: Lucide Icons (ISC License)",
+                    )
+                    .size(11.5)
+                    .color(theme::p().text_muted),
+                );
+            });
+        }
+    }
+    action
+}

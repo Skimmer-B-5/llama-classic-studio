@@ -1,0 +1,7 @@
+/target/
+/backends/
+*.exe
+*.pdb
+assets/fonts/Anthropic*
+*.log
+preferences.json

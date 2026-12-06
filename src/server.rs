@@ -1,0 +1,1062 @@
+use crate::storage::app_data_dir;
+use crate::types::*;
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerStatus {
+    Stopped,
+    Starting,
+    Ready,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub enum StreamEvent {
+    Delta {
+        chat_id: String,
+        msg_id: u64,
+        content: String,
+        reasoning: String,
+    },
+    Done {
+        chat_id: String,
+        msg_id: u64,
+        tokens_per_sec: Option<f32>,
+        ttft_secs: Option<f32>,
+        gen_secs: f32,
+        stop_reason: Option<String>,
+    },
+    Error {
+        chat_id: String,
+        msg_id: u64,
+        message: String,
+    },
+}
+
+pub struct ServerHandle {
+    pub child: Option<Child>,
+    pub status: ServerStatus,
+    pub loaded_model_path: String,
+    pub loaded_model_name: String,
+    pub port: u16,
+    pub host: String,
+    pub logs: VecDeque<String>,
+    pub last_error: Option<String>,
+    pub last_tok_per_sec: Option<f32>,
+}
+
+impl Default for ServerHandle {
+    fn default() -> Self {
+        Self {
+            child: None,
+            status: ServerStatus::Stopped,
+            loaded_model_path: String::new(),
+            loaded_model_name: String::new(),
+            port: 1234,
+            host: "127.0.0.1".to_string(),
+            logs: VecDeque::with_capacity(600),
+            last_error: None,
+            last_tok_per_sec: None,
+        }
+    }
+}
+
+impl ServerHandle {
+    pub fn push_log(&mut self, line: String) {
+        if self.logs.len() >= 500 {
+            self.logs.pop_front();
+        }
+        self.logs.push_back(line);
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        self.status = ServerStatus::Stopped;
+        self.loaded_model_path.clear();
+        self.loaded_model_name.clear();
+        self.last_error = None;
+    }
+}
+
+pub fn resolve_backend_exe(kind: BackendKind, custom_path: &str) -> Option<PathBuf> {
+    if kind == BackendKind::Custom {
+        let p = PathBuf::from(custom_path.trim());
+        return p.exists().then_some(p);
+    }
+
+    let sub = match kind {
+        BackendKind::Vulkan => "vulkan",
+        BackendKind::Cuda12 | BackendKind::Cpu => "cuda",
+        BackendKind::Custom => return None,
+    };
+
+    let mut search_roots = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        search_roots.push(dir.to_path_buf());
+        if let Some(p1) = dir.parent() {
+            search_roots.push(p1.to_path_buf());
+            if let Some(p2) = p1.parent() {
+                search_roots.push(p2.to_path_buf());
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        search_roots.push(cwd);
+    }
+    search_roots.push(crate::storage::app_data_dir());
+
+    for root in search_roots {
+        let cand = root.join("backends").join(sub).join("llama-server.exe");
+        if cand.exists() {
+            return Some(cand);
+        }
+        // Fallback to vulkan if cuda zip is not yet extracted
+        let fallback = root.join("backends").join("vulkan").join("llama-server.exe");
+        if fallback.exists() && kind == BackendKind::Cpu {
+            return Some(fallback);
+        }
+    }
+    None
+}
+
+pub fn build_server_args(
+    model: &LocalModelInfo,
+    load: &LoadParams,
+    inf: &InferenceParams,
+    host: &str,
+    port: u16,
+    cors: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "-m".to_string(),
+        model.path.clone(),
+        "--host".to_string(),
+        host.to_string(),
+        "--port".to_string(),
+        port.to_string(),
+        "-c".to_string(),
+        load.n_ctx.to_string(),
+        "-b".to_string(),
+        load.n_batch.to_string(),
+        "-ub".to_string(),
+        load.n_ubatch.max(32).to_string(),
+        "-t".to_string(),
+        inf.n_threads.max(1).to_string(),
+        "--flash-attn".to_string(),
+        load.flash_attn.as_cli().to_string(),
+        "--cache-type-k".to_string(),
+        load.cache_type_k.as_cli().to_string(),
+        "--cache-type-v".to_string(),
+        load.cache_type_v.as_cli().to_string(),
+    ];
+
+    let ngl = if load.backend_kind == BackendKind::Cpu || !load.gpu_offload_enabled {
+        0
+    } else {
+        load.n_gpu_layers
+    };
+    args.push("-ngl".to_string());
+    args.push(ngl.to_string());
+
+    if load.use_mlock {
+        args.push("--mlock".to_string());
+    }
+    if !load.use_mmap {
+        args.push("--no-mmap".to_string());
+    }
+    if load.no_warmup {
+        args.push("--no-warmup".to_string());
+    }
+    if load.cont_batching {
+        args.push("--cont-batching".to_string());
+    } else {
+        args.push("--no-cont-batching".to_string());
+    }
+    if load.context_shift {
+        args.push("--context-shift".to_string());
+    } else {
+        args.push("--no-context-shift".to_string());
+    }
+    if load.cache_reuse > 0 {
+        args.push("--cache-reuse".to_string());
+        args.push(load.cache_reuse.to_string());
+    }
+    let slots_dir = app_data_dir().join("slots");
+    args.push("--slot-save-path".to_string());
+    args.push(slots_dir.to_string_lossy().to_string());
+
+    if load.n_cpu_moe > 0 {
+        args.push("--n-cpu-moe".to_string());
+        args.push(load.n_cpu_moe.to_string());
+    }
+    if load.rope_freq_base > 0.0 {
+        args.push("--rope-freq-base".to_string());
+        args.push(format!("{}", load.rope_freq_base));
+    }
+    if load.rope_freq_scale > 0.0 {
+        args.push("--rope-freq-scale".to_string());
+        args.push(format!("{}", load.rope_freq_scale));
+    }
+    if load.main_gpu > 0 {
+        args.push("--main-gpu".to_string());
+        args.push(load.main_gpu.to_string());
+    }
+    if load.jinja_auto {
+        args.push("--jinja".to_string());
+    } else {
+        args.push("--no-jinja".to_string());
+    }
+    if model.is_embedding {
+        args.push("--embeddings".to_string());
+    }
+    if !load.mmproj_path.trim().is_empty() && Path::new(load.mmproj_path.trim()).exists() {
+        args.push("--mmproj".to_string());
+        args.push(load.mmproj_path.trim().to_string());
+    }
+    if !load.draft_model_path.trim().is_empty() && Path::new(load.draft_model_path.trim()).exists() {
+        args.push("--spec-draft-model".to_string());
+        args.push(load.draft_model_path.trim().to_string());
+        args.push("--spec-draft-n-max".to_string());
+        args.push(load.draft_max.max(1).to_string());
+        args.push("--spec-draft-ngl".to_string());
+        args.push(load.n_gpu_layers_draft.to_string());
+    }
+    if cors {
+        args.push("--cors".to_string());
+        args.push("*".to_string());
+    }
+    args
+}
+
+pub fn launch_server(
+    handle: Arc<Mutex<ServerHandle>>,
+    rt: &tokio::runtime::Runtime,
+    model: LocalModelInfo,
+    load: LoadParams,
+    inf: InferenceParams,
+    host: String,
+    port: u16,
+    cors: bool,
+) {
+    let exe_opt = resolve_backend_exe(load.backend_kind, &load.custom_server_path);
+    let Some(exe) = exe_opt else {
+        if let Ok(mut g) = handle.lock() {
+            g.status = ServerStatus::Error;
+            g.last_error = Some(format!(
+                "Could not locate llama-server.exe for {:?}. Check backends/ folder or set Custom Binary path.",
+                load.backend_kind
+            ));
+        }
+        return;
+    };
+
+    let args = build_server_args(&model, &load, &inf, &host, port, cors);
+    {
+        if let Ok(mut g) = handle.lock() {
+            g.stop();
+            g.status = ServerStatus::Starting;
+            g.loaded_model_path = model.path.clone();
+            g.loaded_model_name = model.display_name.clone();
+            g.port = port;
+            g.host = host.clone();
+            g.last_error = None;
+            g.push_log(format!("> {} {}", exe.display(), args.join(" ")));
+        }
+    }
+
+    let mut cmd = Command::new(&exe);
+    if let Some(dir) = exe.parent() {
+        cmd.current_dir(dir);
+    }
+    cmd.args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+
+    match cmd.spawn() {
+        Ok(mut child) => {
+            if let Some(stdout) = child.stdout.take() {
+                let h_out = Arc::clone(&handle);
+                std::thread::spawn(move || {
+                    let reader = BufReader::new(stdout);
+                    for line in reader.lines().map_while(Result::ok) {
+                        if let Ok(mut g) = h_out.lock() {
+                            g.push_log(line);
+                        }
+                    }
+                });
+            }
+            if let Some(stderr) = child.stderr.take() {
+                let h_err = Arc::clone(&handle);
+                std::thread::spawn(move || {
+                    let reader = BufReader::new(stderr);
+                    for line in reader.lines().map_while(Result::ok) {
+                        if let Ok(mut g) = h_err.lock() {
+                            g.push_log(line);
+                        }
+                    }
+                });
+            }
+            if let Ok(mut g) = handle.lock() {
+                g.child = Some(child);
+            }
+
+            // Poll /health until ready or exited
+            let h_health = Arc::clone(&handle);
+            let target_path = model.path.clone();
+            rt.spawn(async move {
+                let client = reqwest::Client::new();
+                let url = format!("http://{host}:{port}/health");
+                for _ in 0..180 {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    let still_same = {
+                        let Ok(mut g) = h_health.lock() else {
+                            return;
+                        };
+                        if g.loaded_model_path != target_path || g.status == ServerStatus::Stopped {
+                            return;
+                        }
+                        if let Some(child) = &mut g.child
+                            && let Ok(Some(exit)) = child.try_wait()
+                        {
+                            g.status = ServerStatus::Error;
+                            g.last_error = Some(format!("llama-server exited with {exit}"));
+                            g.child = None;
+                            return;
+                        }
+                        true
+                    };
+                    if !still_same {
+                        return;
+                    }
+                    if let Ok(resp) = client.get(&url).send().await
+                        && resp.status().is_success()
+                    {
+                        if let Ok(mut g) = h_health.lock()
+                            && g.loaded_model_path == target_path
+                        {
+                            g.status = ServerStatus::Ready;
+                        }
+                        return;
+                    }
+                }
+                if let Ok(mut g) = h_health.lock()
+                    && g.status == ServerStatus::Starting
+                {
+                    g.status = ServerStatus::Error;
+                    g.last_error = Some("Timed out waiting for llama-server /health".to_string());
+                }
+            });
+        }
+        Err(e) => {
+            if let Ok(mut g) = handle.lock() {
+                g.status = ServerStatus::Error;
+                g.last_error = Some(format!("Failed to launch llama-server: {e}"));
+            }
+        }
+    }
+}
+
+pub fn estimate_tokens(text: &str) -> usize {
+    (text.chars().count() + 3) / 4
+}
+
+fn trim_messages_for_policy(
+    messages: &[ChatMessage],
+    system_prompt: &str,
+    n_ctx: u32,
+    n_predict: i32,
+    policy: ContextOverflowPolicy,
+) -> Result<Vec<(Role, String, Vec<ChatAttachment>)>, String> {
+    let reserve = if n_predict > 0 { n_predict as usize } else { 512 };
+    let budget = (n_ctx as usize).saturating_sub(reserve.min(n_ctx as usize / 2));
+
+    let mut list: Vec<(Role, String, Vec<ChatAttachment>)> = messages
+        .iter()
+        .filter_map(|m| {
+            m.current()
+                .map(|v| (m.role, v.content.clone(), v.attachments.clone()))
+        })
+        .collect();
+
+    let count_all = |items: &[(Role, String, Vec<ChatAttachment>)]| -> usize {
+        let sys_t = if system_prompt.trim().is_empty() {
+            0
+        } else {
+            estimate_tokens(system_prompt) + 8
+        };
+        sys_t
+            + items
+                .iter()
+                .map(|(_, c, att)| estimate_tokens(c) + att.len() * 256 + 6)
+                .sum::<usize>()
+    };
+
+    if count_all(&list) <= budget {
+        return Ok(list);
+    }
+
+    match policy {
+        ContextOverflowPolicy::StopAtLimit => Err(format!(
+            "Conversation (~{} tokens) exceeds context budget (~{} tokens) under 'Stop at limit' policy.",
+            count_all(&list),
+            budget
+        )),
+        ContextOverflowPolicy::RollingWindow => {
+            while list.len() > 1 && count_all(&list) > budget {
+                list.remove(0);
+            }
+            Ok(list)
+        }
+        ContextOverflowPolicy::KeepSystemAndFirstTruncateMiddle => {
+            while list.len() > 2 && count_all(&list) > budget {
+                list.remove(1);
+            }
+            Ok(list)
+        }
+    }
+}
+
+/// Formats conversation messages into a single raw prompt string using the chat's template prefixes/suffixes.
+pub fn effective_system_prompt(chat: &ChatSession) -> String {
+    let base = chat.system_prompt.trim();
+    let cont = chat.continuation_context.trim();
+    if cont.is_empty() {
+        return chat.system_prompt.clone();
+    }
+    let cont_block = format!(
+        "[STORY CONTINUATION BACKGROUND]\n\
+The following summary captures the established story canon, characters, writing style, and exact pause point from the previous conversation. Continue the story naturally from the CURRENT SCENE — CONTINUATION POINT without repeating the summary or concluding unresolved conflicts.\n\n\
+{cont}"
+    );
+    if base.is_empty() {
+        cont_block
+    } else {
+        format!("{base}\n\n{cont_block}")
+    }
+}
+
+pub fn format_raw_prompt(
+    chat: &ChatSession,
+    messages: &[(Role, String, Vec<ChatAttachment>)],
+    continue_last: bool,
+) -> String {
+    let inf = &chat.inference_params;
+    let mut prompt = String::new();
+    let eff_sys = effective_system_prompt(chat);
+    if !eff_sys.trim().is_empty() {
+        prompt.push_str(&inf.pre_prompt_prefix);
+        prompt.push_str(&eff_sys);
+        prompt.push_str(&inf.pre_prompt_suffix);
+    }
+    let total = messages.len();
+    for (i, (role, content, _)) in messages.iter().enumerate() {
+        let is_last_continue = continue_last && i + 1 == total && *role == Role::Assistant;
+        match role {
+            Role::User => {
+                prompt.push_str(&inf.input_prefix);
+                prompt.push_str(content);
+                prompt.push_str(&inf.input_suffix);
+            }
+            Role::Assistant => {
+                prompt.push_str(content);
+                if !is_last_continue {
+                    prompt.push('\n');
+                }
+            }
+            Role::System => {
+                prompt.push_str(content);
+            }
+        }
+    }
+    prompt
+}
+
+/// Builds the OpenAI-compatible `/v1/chat/completions` JSON payload for this chat.
+pub fn build_chat_api_payload(
+    chat: &ChatSession,
+    messages: &[(Role, String, Vec<ChatAttachment>)],
+    continue_last: bool,
+) -> Value {
+    let inf = &chat.inference_params;
+    let mut payload_msgs: Vec<Value> = Vec::new();
+    let eff_sys = effective_system_prompt(chat);
+    if !eff_sys.trim().is_empty() {
+        payload_msgs.push(json!({
+            "role": "system",
+            "content": eff_sys,
+        }));
+    }
+
+    for (role, content, attachments) in messages {
+        let role_str = match role {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::System => "system",
+        };
+        if attachments.is_empty() {
+            payload_msgs.push(json!({
+                "role": role_str,
+                "content": content,
+            }));
+        } else {
+            let mut parts = Vec::new();
+            if !content.is_empty() {
+                parts.push(json!({ "type": "text", "text": content }));
+            }
+            for att in attachments {
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": { "url": att.data_url }
+                }));
+            }
+            payload_msgs.push(json!({
+                "role": role_str,
+                "content": parts,
+            }));
+        }
+    }
+
+    let mut b = json!({
+        "messages": payload_msgs,
+        "stream": true,
+        "stream_options": { "include_usage": true },
+        "temperature": inf.temp,
+        "top_k": inf.top_k,
+        "max_tokens": if inf.n_predict <= 0 { Value::Null } else { json!(inf.n_predict) },
+        "presence_penalty": inf.presence_penalty,
+        "frequency_penalty": inf.frequency_penalty,
+    });
+
+    if let Some(obj) = b.as_object_mut() {
+        if inf.top_p_enabled {
+            obj.insert("top_p".to_string(), json!(inf.top_p));
+        } else {
+            obj.insert("top_p".to_string(), json!(1.0));
+        }
+        if inf.min_p_enabled {
+            obj.insert("min_p".to_string(), json!(inf.min_p));
+        }
+        if inf.repeat_penalty_enabled {
+            obj.insert("repeat_penalty".to_string(), json!(inf.repeat_penalty));
+            obj.insert("repeat_last_n".to_string(), json!(inf.repeat_last_n));
+        } else {
+            obj.insert("repeat_penalty".to_string(), json!(1.0));
+        }
+        if inf.dry_multiplier > 0.0 {
+            obj.insert("dry_multiplier".to_string(), json!(inf.dry_multiplier));
+        }
+        if inf.seed >= 0 {
+            obj.insert("seed".to_string(), json!(inf.seed));
+        }
+        if inf.reasoning_budget >= 0 {
+            obj.insert("reasoning_budget".to_string(), json!(inf.reasoning_budget));
+        }
+        if continue_last {
+            obj.insert("continue_final_message".to_string(), json!(true));
+            obj.insert("add_generation_prompt".to_string(), json!(false));
+        }
+    }
+    b
+}
+
+/// Builds isolated conversation turns for `Regenerate from Prompt`, including ONLY context strictly
+/// preceding `target_idx` plus the original response and rewrite instructions.
+pub fn build_rewrite_messages(
+    chat: &ChatSession,
+    target_idx: usize,
+    original_response: &str,
+    custom_instruction: &str,
+    preset: Option<CustomRewritePreset>,
+) -> Result<Vec<(Role, String, Vec<ChatAttachment>)>, String> {
+    let preceding_slice = chat.messages.get(..target_idx).unwrap_or(&chat.messages);
+    let eff_sys = effective_system_prompt(chat);
+    let mut trimmed = trim_messages_for_policy(
+        preceding_slice,
+        &eff_sys,
+        chat.load_params.n_ctx,
+        chat.inference_params.n_predict,
+        chat.overflow_policy,
+    )?;
+
+    let mut directive = String::from(
+        "Rewrite the following assistant response based strictly on the conversation context above.\n\n",
+    );
+    directive.push_str("[Original assistant response to rewrite]\n");
+    directive.push_str(original_response.trim());
+    directive.push_str("\n\n[Rewrite instructions]");
+    if let Some(p) = preset {
+        directive.push('\n');
+        if p.instruction.trim().is_empty() {
+            directive.push_str(&format!("Style preset ({})", p.label));
+        } else {
+            directive.push_str(&p.instruction);
+        }
+    }
+    let custom_clean = custom_instruction.trim();
+    if !custom_clean.is_empty() {
+        directive.push_str("\nCustom instruction: ");
+        directive.push_str(custom_clean);
+    }
+    directive.push_str(
+        "\n\nReturn only the rewritten assistant response without commentary or meta-explanation.",
+    );
+
+    trimmed.push((Role::User, directive, Vec::new()));
+    Ok(trimmed)
+}
+
+pub fn stream_chat_completion(
+    rt: &tokio::runtime::Runtime,
+    host: String,
+    port: u16,
+    chat: ChatSession,
+    target_msg_id: u64,
+    continue_last: bool,
+    tx: mpsc::UnboundedSender<StreamEvent>,
+) -> tokio::task::AbortHandle {
+    stream_prepared_completion(rt, host, port, chat, target_msg_id, continue_last, None, tx)
+}
+
+pub fn stream_rewrite_completion(
+    rt: &tokio::runtime::Runtime,
+    host: String,
+    port: u16,
+    chat: ChatSession,
+    target_idx: usize,
+    target_msg_id: u64,
+    original_response: String,
+    custom_instruction: String,
+    preset: Option<CustomRewritePreset>,
+    tx: mpsc::UnboundedSender<StreamEvent>,
+) -> tokio::task::AbortHandle {
+    let prepared = build_rewrite_messages(
+        &chat,
+        target_idx,
+        &original_response,
+        &custom_instruction,
+        preset,
+    );
+    stream_prepared_completion(
+        rt,
+        host,
+        port,
+        chat,
+        target_msg_id,
+        false,
+        Some(prepared),
+        tx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_prepared_completion(
+    rt: &tokio::runtime::Runtime,
+    host: String,
+    port: u16,
+    chat: ChatSession,
+    target_msg_id: u64,
+    continue_last: bool,
+    explicit_messages: Option<Result<Vec<(Role, String, Vec<ChatAttachment>)>, String>>,
+    tx: mpsc::UnboundedSender<StreamEvent>,
+) -> tokio::task::AbortHandle {
+    let join = rt.spawn(async move {
+        let req_started = std::time::Instant::now();
+        let trimmed_res = match explicit_messages {
+            Some(res) => res,
+            None => {
+                let eff_sys = effective_system_prompt(&chat);
+                trim_messages_for_policy(
+                    &chat.messages,
+                    &eff_sys,
+                    chat.load_params.n_ctx,
+                    chat.inference_params.n_predict,
+                    chat.overflow_policy,
+                )
+            }
+        };
+        let trimmed = match trimmed_res {
+            Ok(t) => t,
+            Err(err) => {
+                let _ = tx.send(StreamEvent::Error {
+                    chat_id: chat.id,
+                    msg_id: target_msg_id,
+                    message: err,
+                });
+                return;
+            }
+        };
+
+        let has_images = trimmed.iter().any(|(_, _, att)| !att.is_empty());
+        let use_raw_completion = !chat.load_params.jinja_auto && !has_images;
+        let inf = &chat.inference_params;
+        let client = reqwest::Client::new();
+
+        let (url, body) = if use_raw_completion {
+            let prompt = format_raw_prompt(&chat, &trimmed, continue_last);
+            let mut b = json!({
+                "prompt": prompt,
+                "stream": true,
+                "temperature": inf.temp,
+                "top_k": inf.top_k,
+                "n_predict": inf.n_predict,
+                "presence_penalty": inf.presence_penalty,
+                "frequency_penalty": inf.frequency_penalty,
+                "top_p": if inf.top_p_enabled { inf.top_p } else { 1.0 },
+                "min_p": if inf.min_p_enabled { inf.min_p } else { 0.0 },
+                "repeat_penalty": if inf.repeat_penalty_enabled { inf.repeat_penalty } else { 1.0 },
+                "repeat_last_n": inf.repeat_last_n,
+            });
+            if let Some(obj) = b.as_object_mut() {
+                if inf.dry_multiplier > 0.0 {
+                    obj.insert("dry_multiplier".to_string(), json!(inf.dry_multiplier));
+                }
+                if inf.seed >= 0 {
+                    obj.insert("seed".to_string(), json!(inf.seed));
+                }
+                if !inf.antiprompt.is_empty() {
+                    obj.insert("stop".to_string(), json!(inf.antiprompt));
+                }
+            }
+            (format!("http://{host}:{port}/completion"), b)
+        } else {
+            let b = build_chat_api_payload(&chat, &trimmed, continue_last);
+            (format!("http://{host}:{port}/v1/chat/completions"), b)
+        };
+
+        let resp = match client.post(&url).json(&body).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tx.send(StreamEvent::Error {
+                    chat_id: chat.id,
+                    msg_id: target_msg_id,
+                    message: format!("Request failed: {e}"),
+                });
+                return;
+            }
+        };
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            let _ = tx.send(StreamEvent::Error {
+                chat_id: chat.id,
+                msg_id: target_msg_id,
+                message: format!("llama-server returned {status}: {text}"),
+            });
+            return;
+        }
+
+        let mut stream = resp;
+        let mut line_buf = String::new();
+        let mut last_tps: Option<f32> = None;
+        let mut ttft_secs: Option<f32> = None;
+        let mut stop_reason: Option<String> = None;
+        let mut emitted_tokens: usize = 0;
+
+        while let Ok(Some(chunk)) = stream.chunk().await {
+            line_buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(pos) = line_buf.find('\n') {
+                let line = line_buf[..pos].trim().to_string();
+                line_buf.drain(..=pos);
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data == "[DONE]" {
+                    let gen_secs = req_started.elapsed().as_secs_f32();
+                    if last_tps.is_none() && emitted_tokens > 0 && gen_secs > 0.05 {
+                        last_tps = Some(emitted_tokens as f32 / gen_secs);
+                    }
+                    let _ = tx.send(StreamEvent::Done {
+                        chat_id: chat.id,
+                        msg_id: target_msg_id,
+                        tokens_per_sec: last_tps,
+                        ttft_secs,
+                        gen_secs,
+                        stop_reason,
+                    });
+                    return;
+                }
+                if let Ok(val) = serde_json::from_str::<Value>(data) {
+                    if let Some(tps) = val
+                        .get("timings")
+                        .and_then(|t| t.get("predicted_per_second"))
+                        .and_then(|v| v.as_f64())
+                    {
+                        last_tps = Some(tps as f32);
+                    }
+                    if use_raw_completion {
+                        let content = val
+                            .get("content")
+                            .and_then(|c| c.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if !content.is_empty() {
+                            if ttft_secs.is_none() {
+                                ttft_secs = Some(req_started.elapsed().as_secs_f32());
+                            }
+                            emitted_tokens += 1;
+                            let _ = tx.send(StreamEvent::Delta {
+                                chat_id: chat.id.clone(),
+                                msg_id: target_msg_id,
+                                content,
+                                reasoning: String::new(),
+                            });
+                        }
+                        if val.get("stop").and_then(|s| s.as_bool()) == Some(true) {
+                            let reason = if val.get("stopped_word").and_then(|b| b.as_bool()) == Some(true) {
+                                "stopStringFound"
+                            } else if val.get("stopped_eos").and_then(|b| b.as_bool()) == Some(true) {
+                                "eosFound"
+                            } else if val.get("stopped_limit").and_then(|b| b.as_bool()) == Some(true) {
+                                "maxTokens"
+                            } else {
+                                "stopped"
+                            };
+                            let gen_secs = req_started.elapsed().as_secs_f32();
+                            let _ = tx.send(StreamEvent::Done {
+                                chat_id: chat.id,
+                                msg_id: target_msg_id,
+                                tokens_per_sec: last_tps,
+                                ttft_secs,
+                                gen_secs,
+                                stop_reason: Some(reason.to_string()),
+                            });
+                            return;
+                        }
+                    } else if let Some(choice) = val.get("choices").and_then(|c| c.get(0)) {
+                        if let Some(fr) = choice.get("finish_reason").and_then(|s| s.as_str()) {
+                            stop_reason = Some(match fr {
+                                "stop" => "eosFound".to_string(),
+                                "length" => "maxTokens".to_string(),
+                                other => other.to_string(),
+                            });
+                        }
+                        let delta = choice.get("delta").unwrap_or(&Value::Null);
+                        let content = delta
+                            .get("content")
+                            .and_then(|c| c.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let reasoning = delta
+                            .get("reasoning_content")
+                            .and_then(|c| c.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if !content.is_empty() || !reasoning.is_empty() {
+                            if ttft_secs.is_none() {
+                                ttft_secs = Some(req_started.elapsed().as_secs_f32());
+                            }
+                            emitted_tokens += 1;
+                            let _ = tx.send(StreamEvent::Delta {
+                                chat_id: chat.id.clone(),
+                                msg_id: target_msg_id,
+                                content,
+                                reasoning,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = tx.send(StreamEvent::Done {
+            chat_id: chat.id,
+            msg_id: target_msg_id,
+            tokens_per_sec: last_tps,
+            ttft_secs,
+            gen_secs: req_started.elapsed().as_secs_f32(),
+            stop_reason,
+        });
+    });
+
+    join.abort_handle()
+}
+
+/// Splits `<think>...</think>` tags embedded inside assistant output so DeepSeek/Qwen reasoning renders cleanly.
+pub fn extract_think_blocks(raw: &str, explicit_reasoning: Option<&str>) -> (Option<String>, String) {
+    let mut thoughts = explicit_reasoning.unwrap_or("").to_string();
+    let mut answer = String::new();
+    let mut rest = raw;
+
+    while let Some(start) = rest.find("<think>") {
+        answer.push_str(&rest[..start]);
+        let after_start = &rest[start + 7..];
+        if let Some(end) = after_start.find("</think>") {
+            if !thoughts.is_empty() {
+                thoughts.push('\n');
+            }
+            thoughts.push_str(after_start[..end].trim());
+            rest = &after_start[end + 8..];
+        } else {
+            if !thoughts.is_empty() {
+                thoughts.push('\n');
+            }
+            thoughts.push_str(after_start.trim());
+            rest = "";
+            break;
+        }
+    }
+    answer.push_str(rest);
+
+    let think_opt = if thoughts.trim().is_empty() {
+        None
+    } else {
+        Some(thoughts.trim().to_string())
+    };
+    (think_opt, answer.trim_start().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_deepseek_think_blocks() {
+        let raw = "<think>step 1\nstep 2</think>\nFinal answer here.";
+        let (thoughts, answer) = extract_think_blocks(raw, None);
+        assert_eq!(thoughts.as_deref(), Some("step 1\nstep 2"));
+        assert_eq!(answer, "Final answer here.");
+    }
+
+    #[test]
+    fn builds_speed_and_vl_flags() {
+        let model = LocalModelInfo {
+            id: "m".into(),
+            display_name: "gemma3".into(),
+            repo_tag: "gemma3".into(),
+            file_name: "gemma3.gguf".into(),
+            path: "C:\\models\\gemma3.gguf".into(),
+            shard_paths: vec![],
+            size_bytes: 1000,
+            modified_secs: 0,
+            arch: "Gemma".into(),
+            quant: "Q4_K_M".into(),
+            is_embedding: false,
+            is_vision: true,
+            is_mmproj: false,
+            mmproj_candidates: vec![],
+            fit_status: FitStatus::FullGpuOffload,
+            gguf: GgufSummary::default(),
+            default_preset: "Auto (GGUF Jinja)".into(),
+        };
+        let mut load = LoadParams::default();
+        load.flash_attn = FlashAttnMode::On;
+        load.cache_type_k = KvCacheType::Q8_0;
+        load.cache_type_v = KvCacheType::Q4_0;
+        load.n_cpu_moe = 12;
+        load.cache_reuse = 256;
+        let inf = InferenceParams::default();
+        let args = build_server_args(&model, &load, &inf, "127.0.0.1", 1234, true);
+
+        assert!(args.windows(2).any(|w| w == ["--flash-attn", "on"]));
+        assert!(args.windows(2).any(|w| w == ["--cache-type-k", "q8_0"]));
+        assert!(args.windows(2).any(|w| w == ["--cache-type-v", "q4_0"]));
+        assert!(args.windows(2).any(|w| w == ["--n-cpu-moe", "12"]));
+        assert!(args.windows(2).any(|w| w == ["--cache-reuse", "256"]));
+        assert!(args.iter().any(|a| a == "--no-warmup"));
+        assert!(args.iter().any(|a| a == "--jinja"));
+        assert!(args.windows(2).any(|w| w == ["--cors", "*"]));
+
+        load.jinja_auto = false;
+        let args_no_jinja = build_server_args(&model, &load, &inf, "127.0.0.1", 1234, false);
+        assert!(args_no_jinja.iter().any(|a| a == "--no-jinja"));
+    }
+
+    #[test]
+    fn rewrite_context_excludes_subsequent_messages() {
+        let mk_msg = |id: u64, role: Role, text: &str| ChatMessage {
+            id,
+            role,
+            versions: vec![MessageVersion {
+                content: text.to_string(),
+                reasoning: None,
+                attachments: Vec::new(),
+                tokens_per_sec: None,
+                ttft_secs: None,
+                gen_secs: None,
+                stop_reason: None,
+                created_at: 0,
+            }],
+            selected_version: 0,
+        };
+
+        let mut chat = ChatSession::default();
+        chat.system_prompt = "ACTIVE_SYSTEM_PROMPT".into();
+        chat.messages = vec![
+            mk_msg(1, Role::User, "EARLIER_USER_TURN"),
+            mk_msg(2, Role::Assistant, "TARGET_ORIGINAL_ANSWER"),
+            mk_msg(3, Role::User, "SUBSEQUENT_SECRET_USER_TURN"),
+            mk_msg(4, Role::Assistant, "SUBSEQUENT_SECRET_AI_TURN"),
+        ];
+
+        let prepared = build_rewrite_messages(
+            &chat,
+            1,
+            "TARGET_ORIGINAL_ANSWER",
+            "Make it shorter.",
+            Some(CustomRewritePreset {
+                id: "concise".into(),
+                label: "Concise".into(),
+                instruction: "Style preset (Concise): Keep dialogue tight and direct.".into(),
+            }),
+        )
+        .expect("rewrite messages");
+
+        let payload = build_chat_api_payload(&chat, &prepared, false);
+        let serialized = payload.to_string();
+
+        assert!(serialized.contains("ACTIVE_SYSTEM_PROMPT"));
+        assert!(serialized.contains("EARLIER_USER_TURN"));
+        assert!(serialized.contains("TARGET_ORIGINAL_ANSWER"));
+        assert!(serialized.contains("Make it shorter."));
+        assert!(serialized.contains("Concise"));
+        assert!(!serialized.contains("SUBSEQUENT_SECRET_USER_TURN"));
+        assert!(!serialized.contains("SUBSEQUENT_SECRET_AI_TURN"));
+    }
+
+    #[test]
+    fn continuation_context_injects_single_system_block_for_chatml_gemma_and_jinja() {
+        let mut chat = ChatSession::default();
+        chat.id = "cont_chat".into();
+        chat.system_prompt = "Maintain third-person past tense.".into();
+        chat.continuation_of = Some("orig_chat".into());
+        chat.continuation_context = "### Story Overview\nElena recovered the compass.\n\n### CURRENT SCENE — CONTINUATION POINT\nWaiting beside the dock.".into();
+
+        // Only 1 new user turn in the new continuation chat (no historical turns copied)
+        let new_turn = vec![(Role::User, "I step onto the gangplank.".to_string(), Vec::new())];
+
+        // 1. Jinja / OpenAI chat completions payload (must contain exactly ONE system message at index 0 — Gemma & ChatML safe)
+        let api_payload = build_chat_api_payload(&chat, &new_turn, false);
+        let msgs = api_payload["messages"].as_array().expect("messages array");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["role"], "user");
+        let sys_content = msgs[0]["content"].as_str().unwrap();
+        assert!(sys_content.contains("Maintain third-person past tense."));
+        assert!(sys_content.contains("Elena recovered the compass."));
+        assert!(sys_content.contains("Waiting beside the dock."));
+
+        // 2. Raw /completion ChatML prompt must embed effective system prompt inside a single header block
+        let raw = format_raw_prompt(&chat, &new_turn, false);
+        assert_eq!(raw.matches("<|im_start|>system").count(), 1);
+        assert!(raw.contains("Maintain third-person past tense."));
+        assert!(raw.contains("Waiting beside the dock."));
+        assert!(raw.contains("I step onto the gangplank."));
+    }
+}
