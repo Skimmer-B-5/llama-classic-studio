@@ -1,0 +1,901 @@
+use super::*;
+fn param_row_u32(ui: &mut Ui, label: &str, key: &str, val: &mut u32) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.0).color(theme::p().text_secondary));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.add_sized([64.0, 24.0], egui::DragValue::new(val).speed(1)).changed() {
+                changed = true;
+            }
+            theme::param_key_pill(ui, key);
+        });
+    });
+    ui.add_space(2.0);
+    changed
+}
+
+fn param_row_i32(ui: &mut Ui, label: &str, key: &str, val: &mut i32) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.0).color(theme::p().text_secondary));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.add_sized([64.0, 24.0], egui::DragValue::new(val).speed(1)).changed() {
+                changed = true;
+            }
+            theme::param_key_pill(ui, key);
+        });
+    });
+    ui.add_space(2.0);
+    changed
+}
+
+fn param_row_f32(ui: &mut Ui, label: &str, key: &str, val: &mut f32, speed: f64) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.0).color(theme::p().text_secondary));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add_sized([64.0, 24.0], egui::DragValue::new(val).speed(speed).max_decimals(3))
+                .changed()
+            {
+                changed = true;
+            }
+            theme::param_key_pill(ui, key);
+        });
+    });
+    ui.add_space(2.0);
+    changed
+}
+
+fn param_checkbox_f32(
+    ui: &mut Ui,
+    enabled: &mut bool,
+    label: &str,
+    key: &str,
+    val: &mut f32,
+    speed: f64,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        if ui
+            .checkbox(enabled, RichText::new(label).size(12.0).color(theme::p().text_secondary))
+            .changed()
+        {
+            changed = true;
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add_enabled(*enabled, egui::DragValue::new(val).speed(speed).max_decimals(3))
+                .changed()
+            {
+                changed = true;
+            }
+            theme::param_key_pill(ui, key);
+        });
+    });
+    changed
+}
+
+fn render_danger_zone_buttons(ui: &mut Ui, rtl_order: bool, action: &mut ChatAction) {
+    ui.spacing_mut().item_spacing.x = 6.0;
+    ui.spacing_mut().button_padding = vec2(7.0, 3.0);
+    let btns = if rtl_order {
+        [
+            (
+                "Override Preset",
+                "Override selected preset with current settings",
+                ChatAction::OverridePreset,
+            ),
+            (
+                "Discard Changes",
+                "Discard changes and revert to preset",
+                ChatAction::DiscardPresetChanges,
+            ),
+        ]
+    } else {
+        [
+            (
+                "Discard Changes",
+                "Discard changes and revert to preset",
+                ChatAction::DiscardPresetChanges,
+            ),
+            (
+                "Override Preset",
+                "Override selected preset with current settings",
+                ChatAction::OverridePreset,
+            ),
+        ]
+    };
+    for (label, tip, act) in btns {
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(label)
+                        .size(10.5)
+                        .color(theme::p().text_secondary),
+                )
+                .fill(theme::p().bg_input)
+                .stroke(Stroke::new(1.0, theme::p().border))
+                .corner_radius(4.0),
+            )
+            .on_hover_text(tip)
+            .clicked()
+        {
+            *action = act;
+        }
+    }
+}
+
+fn settings_inner_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(theme::p().bg_card)
+        .stroke(Stroke::new(1.0, theme::p().border_subtle))
+        .corner_radius(5.0)
+        .inner_margin(egui::Margin::symmetric(12, 12))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 9.0;
+            add_contents(ui);
+        });
+}
+
+fn collapsible_row(ui: &mut Ui, open: &mut bool, label: &str) {
+    ui.add_space(2.0);
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), 38.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            let resp = ui.add(
+                egui::Button::new(RichText::new(label).size(12.0).color(theme::p().text_primary))
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let icon = if *open { Icon::ChevronDown } else { Icon::ChevronRight };
+                if icons::subtle_icon_button(ui, icon, 15.0, theme::p().text_secondary, label).clicked()
+                    || resp.clicked()
+                {
+                    *open = !*open;
+                }
+            });
+        },
+    );
+    ui.painter().hline(
+        ui.available_rect_before_wrap().x_range(),
+        ui.cursor().top(),
+        Stroke::new(1.0, theme::p().border),
+    );
+    ui.add_space(2.0);
+}
+
+pub fn render_settings_panel(
+    ui: &mut Ui,
+    chat: &mut ChatSession,
+    presets: &[PresetConfig],
+    loaded_model: Option<&LocalModelInfo>,
+    all_models: &[LocalModelInfo],
+    state: &mut ChatUiState,
+) -> ChatAction {
+    let mut action = ChatAction::None;
+    let mut dirty = false;
+
+    // Header ~40 px high
+    let hdr_w = ui.available_width();
+    let reset_lbl = if hdr_w < 228.0 {
+        "Reset Defaults"
+    } else {
+        "Reset to Default Settings"
+    };
+    ui.allocate_ui_with_layout(
+        vec2(hdr_w, 36.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.label(RichText::new("Settings").size(14.0).color(theme::p().text_primary));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::outline_button(ui, reset_lbl).clicked() {
+                    action = ChatAction::ResetDefaults;
+                }
+            });
+        },
+    );
+    ui.add_space(6.0);
+
+    ScrollArea::vertical()
+        .id_salt("settings_right_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 9.0;
+            // Preset section in #252C36 card
+            theme::card_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Preset").size(12.0).color(theme::p().accent_blue_pill_fg));
+                    ui.add(icons::svg_image(Icon::Info, 12.0, theme::p().text_muted));
+                });
+                ui.add_space(8.0);
+                let mut picked_preset = None;
+                let base_visuals = ui.visuals().clone();
+                ui.scope(|ui| {
+                    let v = ui.visuals_mut();
+                    v.widgets.inactive.bg_fill = theme::p().selected_blue;
+                    v.widgets.inactive.weak_bg_fill = theme::p().selected_blue;
+                    v.widgets.inactive.bg_stroke = Stroke::new(1.0, theme::p().accent_blue);
+                    v.widgets.hovered.bg_fill = theme::p().accent_blue;
+                    v.widgets.hovered.weak_bg_fill = theme::p().accent_blue;
+                    v.widgets.hovered.bg_stroke = Stroke::new(1.0, theme::p().accent_blue_hover);
+                    v.widgets.active.bg_fill = theme::p().accent_blue;
+                    v.widgets.active.weak_bg_fill = theme::p().accent_blue;
+                    v.widgets.open.bg_fill = theme::p().selected_blue;
+                    v.widgets.open.weak_bg_fill = theme::p().selected_blue;
+
+                    egui::ComboBox::from_id_salt("chat_preset_combo")
+                        .width(ui.available_width())
+                        .height(30.0)
+                        .truncate()
+                        .selected_text(
+                            RichText::new(&chat.preset_name)
+                                .size(12.5)
+                                .color(theme::p().text_primary),
+                        )
+                        .show_ui(ui, |ui| {
+                            *ui.visuals_mut() = base_visuals.clone();
+                            for p in presets {
+                                if ui
+                                    .selectable_label(chat.preset_name == p.name, &p.name)
+                                    .clicked()
+                                {
+                                    picked_preset = Some(p.clone());
+                                }
+                            }
+                        });
+                });
+                if let Some(p) = picked_preset {
+                    chat.preset_name = p.name;
+                    chat.load_params.jinja_auto = p.jinja_auto;
+                    chat.inference_params.input_prefix = p.inference_params.input_prefix;
+                    chat.inference_params.input_suffix = p.inference_params.input_suffix;
+                    chat.inference_params.pre_prompt_prefix = p.inference_params.pre_prompt_prefix;
+                    chat.inference_params.pre_prompt_suffix = p.inference_params.pre_prompt_suffix;
+                    chat.inference_params.antiprompt = p.inference_params.antiprompt;
+                    if !p.inference_params.pre_prompt.is_empty() {
+                        chat.system_prompt = p.inference_params.pre_prompt;
+                    }
+                    dirty = true;
+                }
+
+                ui.add_space(12.0);
+                let dz_w = ui.available_width();
+                if dz_w >= 262.0 {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Danger Zone").size(11.0).color(theme::p().text_muted));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            render_danger_zone_buttons(ui, true, &mut action);
+                        });
+                    });
+                } else {
+                    ui.label(RichText::new("Danger Zone").size(11.0).color(theme::p().text_muted));
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        render_danger_zone_buttons(ui, false, &mut action);
+                    });
+                }
+            });
+
+            ui.add_space(14.0);
+
+            // System Prompt section (#111821 textarea + #343C49 border)
+            ui.label(RichText::new("System Prompt").size(13.0).color(theme::p().accent_blue_pill_fg));
+            ui.add_space(6.0);
+            let sys_h = (ui.available_height() - 250.0).clamp(110.0, 340.0);
+            Frame::new()
+                .fill(theme::p().bg_input)
+                .stroke(Stroke::new(1.0, theme::p().border))
+                .corner_radius(5.0)
+                .inner_margin(10.0)
+                .show(ui, |ui| {
+                    ScrollArea::vertical()
+                        .id_salt("sys_prompt_scroll")
+                        .max_height(sys_h)
+                        .show(ui, |ui| {
+                            if ui
+                                .add(
+                                    TextEdit::multiline(&mut chat.system_prompt)
+                                        .frame(Frame::NONE)
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(13),
+                                )
+                                .changed()
+                            {
+                                dirty = true;
+                            }
+                        });
+                });
+
+            ui.add_space(14.0);
+
+            // Tools section header (~34px)
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 34.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(RichText::new("Tools").size(13.0).color(theme::p().text_primary));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icons::subtle_icon_button(
+                            ui,
+                            if state.open_tools { Icon::ChevronDown } else { Icon::ChevronRight },
+                            15.0,
+                            theme::p().text_secondary,
+                            "Toggle Tools",
+                        )
+                        .clicked()
+                        {
+                            state.open_tools = !state.open_tools;
+                        }
+                    });
+                },
+            );
+            ui.painter().hline(
+                ui.available_rect_before_wrap().x_range(),
+                ui.cursor().top(),
+                Stroke::new(1.0, theme::p().border),
+            );
+
+            if state.open_tools {
+                collapsible_row(ui, &mut state.open_params, "Parameters & Sampling");
+                if state.open_params {
+                    settings_inner_card(ui, |ui| {
+                            dirty |= param_row_u32(ui, "Context Length", "n_ctx", &mut chat.load_params.n_ctx);
+                            dirty |= param_row_f32(ui, "Temperature", "temp", &mut chat.inference_params.temp, 0.01);
+                            dirty |= param_row_i32(ui, "Tokens to generate", "n_predict", &mut chat.inference_params.n_predict);
+                            dirty |= param_row_u32(ui, "CPU Threads", "n_threads", &mut chat.inference_params.n_threads);
+                            ui.add_space(6.0);
+                            dirty |= param_row_i32(ui, "Top K Sampling", "top_k", &mut chat.inference_params.top_k);
+                            dirty |= param_checkbox_f32(
+                                ui,
+                                &mut chat.inference_params.repeat_penalty_enabled,
+                                "Repeat penalty",
+                                "repeat_penalty",
+                                &mut chat.inference_params.repeat_penalty,
+                                0.01,
+                            );
+                            dirty |= param_checkbox_f32(
+                                ui,
+                                &mut chat.inference_params.min_p_enabled,
+                                "Min P Sampling",
+                                "min_p",
+                                &mut chat.inference_params.min_p,
+                                0.01,
+                            );
+                            dirty |= param_checkbox_f32(
+                                ui,
+                                &mut chat.inference_params.top_p_enabled,
+                                "Top P Sampling",
+                                "top_p",
+                                &mut chat.inference_params.top_p,
+                                0.01,
+                            );
+                            dirty |= param_row_f32(ui, "Presence Penalty", "presence_penalty", &mut chat.inference_params.presence_penalty, 0.02);
+                            dirty |= param_row_f32(ui, "DRY Multiplier", "dry_multiplier", &mut chat.inference_params.dry_multiplier, 0.05);
+                            dirty |= param_row_i32(ui, "Reasoning Budget", "reasoning_budget", &mut chat.inference_params.reasoning_budget);
+
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Structured Output").size(12.0).color(theme::p().text_secondary));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let mode_lbl = match chat.inference_params.structured_output_mode {
+                                        StructuredOutputMode::None => "Off",
+                                        StructuredOutputMode::JsonSchema => "JSON Schema",
+                                        StructuredOutputMode::Gbnf => "GBNF Grammar",
+                                    };
+                                    egui::ComboBox::from_id_salt("structured_output_mode")
+                                        .selected_text(mode_lbl)
+                                        .width(120.0)
+                                        .show_ui(ui, |ui| {
+                                            dirty |= ui
+                                                .selectable_value(
+                                                    &mut chat.inference_params.structured_output_mode,
+                                                    StructuredOutputMode::None,
+                                                    "Off",
+                                                )
+                                                .changed();
+                                            dirty |= ui
+                                                .selectable_value(
+                                                    &mut chat.inference_params.structured_output_mode,
+                                                    StructuredOutputMode::JsonSchema,
+                                                    "JSON Schema",
+                                                )
+                                                .changed();
+                                            dirty |= ui
+                                                .selectable_value(
+                                                    &mut chat.inference_params.structured_output_mode,
+                                                    StructuredOutputMode::Gbnf,
+                                                    "GBNF Grammar",
+                                                )
+                                                .changed();
+                                        });
+                                });
+                            });
+                            if chat.inference_params.structured_output_mode != StructuredOutputMode::None {
+                                let hint = match chat.inference_params.structured_output_mode {
+                                    StructuredOutputMode::JsonSchema => "{\"type\":\"object\",\"properties\":{...}}",
+                                    StructuredOutputMode::Gbnf => "root ::= \"{\" ... \"}\"",
+                                    StructuredOutputMode::None => "",
+                                };
+                                let resp = ui.add(
+                                    TextEdit::multiline(&mut chat.inference_params.structured_output_spec)
+                                        .desired_rows(3)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text(hint)
+                                        .font(egui::TextStyle::Monospace),
+                                );
+                                if resp.changed() {
+                                    dirty = true;
+                                }
+                                if let Err(err) = crate::server::validate_structured_output(
+                                    chat.inference_params.structured_output_mode,
+                                    &chat.inference_params.structured_output_spec,
+                                ) {
+                                    ui.label(RichText::new(err).size(11.0).color(theme::p().accent_red));
+                                }
+                            }
+                        });
+                }
+
+                collapsible_row(ui, &mut state.open_gpu_settings, "GPU & Speed Settings");
+                if state.open_gpu_settings {
+                    settings_inner_card(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("GPU Acceleration").size(12.0).color(theme::p().accent_blue_pill_fg));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if theme::outline_button(ui, "4GB Fast Profile").clicked() {
+                                        action = ChatAction::ApplyFourGbFastProfile;
+                                    }
+                                });
+                            });
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut chat.load_params.gpu_offload_enabled, "GPU Offload").changed() {
+                                    dirty = true;
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add_enabled(
+                                            chat.load_params.gpu_offload_enabled,
+                                            egui::DragValue::new(&mut chat.load_params.n_gpu_layers).range(0..=999),
+                                        )
+                                        .changed()
+                                    {
+                                        dirty = true;
+                                    }
+                                    theme::param_key_pill(ui, "n_gpu_layers");
+                                });
+                            });
+
+                            let max_layers = loaded_model
+                                .map(|m| m.gguf.block_count.max(1))
+                                .unwrap_or(chat.load_params.max_model_layers.max(40))
+                                as i32;
+                            let slider_resp = ui.add_enabled(
+                                chat.load_params.gpu_offload_enabled,
+                                Slider::new(&mut chat.load_params.n_gpu_layers, 0..=max_layers).show_value(false),
+                            );
+                            if slider_resp.changed() {
+                                dirty = true;
+                            }
+                            let rect = slider_resp.rect;
+                            for step in 0..=16 {
+                                let x = rect.left() + (rect.width() * (step as f32 / 16.0));
+                                ui.painter().line_segment(
+                                    [egui::pos2(x, rect.bottom() + 1.0), egui::pos2(x, rect.bottom() + 5.0)],
+                                    Stroke::new(1.0, theme::p().text_muted),
+                                );
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(if loaded_model.is_some() {
+                                        format!("Model has {max_layers} layers")
+                                    } else {
+                                        "Load a model to see layer count".to_string()
+                                    })
+                                    .size(11.0)
+                                    .color(theme::p().accent_amber),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(RichText::new("max").size(11.0).color(theme::p().text_muted));
+                                });
+                            });
+
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("GPU Backend Type").size(11.5).color(theme::p().text_muted));
+                            egui::ComboBox::from_id_salt("gpu_backend_combo")
+                                .width(ui.available_width())
+                                .selected_text(chat.load_params.backend_kind.label())
+                                .show_ui(ui, |ui| {
+                                    for kind in [
+                                        BackendKind::Cuda12,
+                                        BackendKind::Vulkan,
+                                        BackendKind::Cpu,
+                                        BackendKind::Custom,
+                                    ] {
+                                        if ui
+                                            .selectable_value(&mut chat.load_params.backend_kind, kind, kind.label())
+                                            .changed()
+                                        {
+                                            dirty = true;
+                                        }
+                                    }
+                                });
+                            if chat.load_params.backend_kind == BackendKind::Custom {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        TextEdit::singleline(&mut chat.load_params.custom_server_path)
+                                            .hint_text("Path to custom llama-server.exe"),
+                                    );
+                                    if ui.small_button("Browse").clicked()
+                                        && let Some(p) = rfd::FileDialog::new().add_filter("Executable", &["exe"]).pick_file()
+                                    {
+                                        chat.load_params.custom_server_path = p.to_string_lossy().to_string();
+                                        dirty = true;
+                                    }
+                                });
+                            }
+
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut chat.load_params.use_mlock, "Keep entire model in RAM").changed() {
+                                    dirty = true;
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    theme::param_key_pill(ui, "use_mlock");
+                                });
+                            });
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut chat.load_params.use_mmap, "Memory-map model").changed() {
+                                    dirty = true;
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    theme::param_key_pill(ui, "mmap");
+                                });
+                            });
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut chat.load_params.no_warmup, "Fast load (skip warmup)").changed() {
+                                    dirty = true;
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    theme::param_key_pill(ui, "no_warmup");
+                                });
+                            });
+                            dirty |= param_row_u32(ui, "Prompt eval batch size", "n_batch", &mut chat.load_params.n_batch);
+                            dirty |= param_row_u32(ui, "Physical micro-batch", "n_ubatch", &mut chat.load_params.n_ubatch);
+
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Flash Attention").size(12.0).color(theme::p().text_secondary));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    egui::ComboBox::from_id_salt("flash_attn_combo")
+                                        .width(72.0)
+                                        .selected_text(chat.load_params.flash_attn.as_cli())
+                                        .show_ui(ui, |ui| {
+                                            for m in [FlashAttnMode::On, FlashAttnMode::Auto, FlashAttnMode::Off] {
+                                                if ui
+                                                    .selectable_value(&mut chat.load_params.flash_attn, m, m.as_cli())
+                                                    .changed()
+                                                {
+                                                    dirty = true;
+                                                }
+                                            }
+                                        });
+                                    theme::param_key_pill(ui, "flash_attn");
+                                });
+                            });
+
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("KV Cache K").size(12.0).color(theme::p().text_secondary));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    egui::ComboBox::from_id_salt("kv_k_combo")
+                                        .width(82.0)
+                                        .selected_text(chat.load_params.cache_type_k.as_cli())
+                                        .show_ui(ui, |ui| {
+                                            for kv in [KvCacheType::Q8_0, KvCacheType::Q4_0, KvCacheType::F16, KvCacheType::F32] {
+                                                if ui
+                                                    .selectable_value(&mut chat.load_params.cache_type_k, kv, kv.label())
+                                                    .changed()
+                                                {
+                                                    dirty = true;
+                                                }
+                                            }
+                                        });
+                                    theme::param_key_pill(ui, "cache_type_k");
+                                });
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("KV Cache V").size(12.0).color(theme::p().text_secondary));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    egui::ComboBox::from_id_salt("kv_v_combo")
+                                        .width(82.0)
+                                        .selected_text(chat.load_params.cache_type_v.as_cli())
+                                        .show_ui(ui, |ui| {
+                                            for kv in [KvCacheType::Q8_0, KvCacheType::Q4_0, KvCacheType::F16, KvCacheType::F32] {
+                                                if ui
+                                                    .selectable_value(&mut chat.load_params.cache_type_v, kv, kv.label())
+                                                    .changed()
+                                                {
+                                                    dirty = true;
+                                                }
+                                            }
+                                        });
+                                    theme::param_key_pill(ui, "cache_type_v");
+                                });
+                            });
+
+                            dirty |= param_row_u32(ui, "CPU MoE Layers", "n_cpu_moe", &mut chat.load_params.n_cpu_moe);
+                            dirty |= param_row_u32(ui, "Prefix Cache Reuse", "cache_reuse", &mut chat.load_params.cache_reuse);
+
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Vision Projector (VL --mmproj)").size(11.5).color(theme::p().accent_blue_pill_fg));
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    TextEdit::singleline(&mut chat.load_params.mmproj_path)
+                                        .hint_text("Optional mmproj*.gguf")
+                                        .desired_width((ui.available_width() - 56.0).max(80.0)),
+                                );
+                                if ui.small_button("Pick").clicked()
+                                    && let Some(p) = rfd::FileDialog::new().add_filter("GGUF", &["gguf"]).pick_file()
+                                {
+                                    chat.load_params.mmproj_path = p.to_string_lossy().to_string();
+                                    dirty = true;
+                                }
+                            });
+
+                            ui.label(RichText::new("Speculative Draft Model").size(11.5).color(theme::p().accent_blue_pill_fg));
+                            ui.horizontal(|ui| {
+                                egui::ComboBox::from_id_salt("draft_model_combo")
+                                    .width((ui.available_width() - 56.0).max(80.0))
+                                    .selected_text(if chat.load_params.draft_model_path.is_empty() {
+                                        "None".to_string()
+                                    } else {
+                                        Path::new(&chat.load_params.draft_model_path)
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("Selected")
+                                            .to_string()
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_value(&mut chat.load_params.draft_model_path, String::new(), "None")
+                                            .changed()
+                                        {
+                                            dirty = true;
+                                        }
+                                        for m in all_models.iter().filter(|m| !m.is_mmproj && !m.is_embedding) {
+                                            let short = compact_model_badge_name(&m.display_name);
+                                            if ui
+                                                .selectable_value(&mut chat.load_params.draft_model_path, m.path.clone(), short)
+                                                .on_hover_text(&m.display_name)
+                                                .changed()
+                                            {
+                                                dirty = true;
+                                            }
+                                        }
+                                    });
+                                if ui.small_button("Pick").clicked()
+                                    && let Some(p) = rfd::FileDialog::new().add_filter("GGUF", &["gguf"]).pick_file()
+                                {
+                                    chat.load_params.draft_model_path = p.to_string_lossy().to_string();
+                                    dirty = true;
+                                }
+                            });
+                            if !chat.load_params.draft_model_path.is_empty() {
+                                dirty |= param_row_u32(ui, "Draft Max Tokens", "draft_max", &mut chat.load_params.draft_max);
+                            }
+
+                            dirty |= param_row_f32(ui, "RoPE Freq Scale", "rope_freq_scale", &mut chat.load_params.rope_freq_scale, 0.01);
+                            dirty |= param_row_f32(ui, "RoPE Freq Base", "rope_freq_base", &mut chat.load_params.rope_freq_base, 100.0);
+
+                            if loaded_model.is_some() {
+                                ui.add_space(6.0);
+                                if theme::primary_blue_button(ui, "Apply & Reload Model").clicked() {
+                                    action = ChatAction::ReloadWithCurrentModel;
+                                }
+                            }
+                        });
+                }
+
+                collapsible_row(ui, &mut state.open_prompt_format, "Prompt Format");
+                if state.open_prompt_format {
+                    settings_inner_card(ui, |ui| {
+                            if ui
+                                .checkbox(
+                                    &mut chat.load_params.jinja_auto,
+                                    "Auto use GGUF Jinja template (--jinja)",
+                                )
+                                .changed()
+                            {
+                                dirty = true;
+                            }
+                            ui.label(RichText::new("Message format preview").size(11.5).color(theme::p().accent_blue_pill_fg));
+                            Frame::new()
+                                .fill(theme::p().bg_input)
+                                .stroke(Stroke::new(1.0, theme::p().border))
+                                .corner_radius(5.0)
+                                .inner_margin(8.0)
+                                .show(ui, |ui| {
+                                    let preview = if chat.load_params.jinja_auto {
+                                        "<GGUF tokenizer.chat_template via llama-server --jinja>".to_string()
+                                    } else {
+                                        format!(
+                                            "{}{{System}}{}\n{}{{User}}{}",
+                                            chat.inference_params.pre_prompt_prefix,
+                                            chat.inference_params.pre_prompt_suffix,
+                                            chat.inference_params.input_prefix,
+                                            chat.inference_params.input_suffix
+                                        )
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(preview)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(theme::p().text_primary),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                            ui.label(RichText::new("User Prefix / Suffix").size(11.5).color(theme::p().text_muted));
+                            if ui.text_edit_singleline(&mut chat.inference_params.input_prefix).changed() {
+                                dirty = true;
+                            }
+                            if ui.text_edit_singleline(&mut chat.inference_params.input_suffix).changed() {
+                                dirty = true;
+                            }
+                        });
+                }
+
+                collapsible_row(ui, &mut state.open_export_settings, "Export Chat Settings");
+                if state.open_export_settings {
+                    settings_inner_card(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("Config for '{}'", chat.title))
+                                    .size(11.5)
+                                    .color(theme::p().text_muted),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    TextEdit::singleline(&mut state.new_preset_name)
+                                        .hint_text("Preset name...")
+                                        .desired_width((ui.available_width() - 125.0).max(80.0)),
+                                );
+                                if ui.button("Save Preset").clicked() {
+                                    let name = if state.new_preset_name.trim().is_empty() {
+                                        format!("{} Preset", chat.title)
+                                    } else {
+                                        state.new_preset_name.trim().to_string()
+                                    };
+                                    action = ChatAction::SavePreset(name);
+                                    state.new_preset_name.clear();
+                                }
+                            });
+                            if theme::outline_button(ui, "Export Preset JSON").clicked() {
+                                action = ChatAction::ExportPresetJson;
+                            }
+                        });
+                }
+
+                collapsible_row(ui, &mut state.open_model_inspector, "Model Inspector");
+                if state.open_model_inspector {
+                    settings_inner_card(ui, |ui| {
+                            let mut map: HashMap<&str, serde_json::Value> = HashMap::new();
+                            if let Some(m) = loaded_model {
+                                map.insert("name", serde_json::json!(m.gguf.name));
+                                map.insert("arch", serde_json::json!(m.gguf.arch));
+                                map.insert("layers", serde_json::json!(m.gguf.block_count));
+                                map.insert("context_length", serde_json::json!(m.gguf.context_length));
+                                map.insert(
+                                    "rope",
+                                    serde_json::json!({
+                                        "freq_base": m.gguf.rope_freq_base,
+                                        "scaling_factor": m.gguf.rope_scaling_factor
+                                    }),
+                                );
+                            }
+                            let json_str = serde_json::to_string_pretty(&map).unwrap_or_else(|_| "{}".into());
+                            Frame::new()
+                                .fill(theme::p().bg_input)
+                                .stroke(Stroke::new(1.0, theme::p().border))
+                                .corner_radius(5.0)
+                                .inner_margin(8.0)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&json_str).monospace().size(11.5),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                            ui.horizontal(|ui| {
+                                if icons::icon_text_button(
+                                    ui,
+                                    Icon::Copy,
+                                    "Copy to Clipboard",
+                                    13.0,
+                                    11.5,
+                                    [126.0, 26.0],
+                                    theme::p().bg_input,
+                                    Stroke::new(1.0, theme::p().border),
+                                    theme::p().text_primary,
+                                    theme::p().text_secondary,
+                                    4,
+                                )
+                                .clicked()
+                                {
+                                    ui.ctx().copy_text(json_str);
+                                }
+                                if ui.small_button("Full Inspector").clicked() {
+                                    action = ChatAction::OpenModelInspectorModal;
+                                }
+                            });
+                        });
+                }
+
+                collapsible_row(ui, &mut state.open_overflow_policy, "Context Overflow Policy");
+                if state.open_overflow_policy {
+                    settings_inner_card(ui, |ui| {
+                            ui.label(
+                                RichText::new("Behavior for when the generated tokens length exceeds the context window size.")
+                                    .size(11.5)
+                                    .color(theme::p().accent_blue_pill_fg),
+                            );
+                            dirty |= ui
+                                .radio_value(&mut chat.overflow_policy, ContextOverflowPolicy::StopAtLimit, "Stop at limit")
+                                .changed();
+                            dirty |= ui
+                                .radio_value(
+                                    &mut chat.overflow_policy,
+                                    ContextOverflowPolicy::KeepSystemAndFirstTruncateMiddle,
+                                    "Keep the system prompt and the first user message, truncate middle",
+                                )
+                                .changed();
+                            dirty |= ui
+                                .radio_value(
+                                    &mut chat.overflow_policy,
+                                    ContextOverflowPolicy::RollingWindow,
+                                    "Maintain a rolling window and truncate past messages (default)",
+                                )
+                                .changed();
+                        });
+                }
+
+                collapsible_row(ui, &mut state.open_localization, "Localization");
+                if state.open_localization {
+                    settings_inner_card(ui, |ui| {
+                            ui.label(
+                                RichText::new("Set the text direction for the chat interface.")
+                                    .size(11.5)
+                                    .color(theme::p().accent_blue_pill_fg),
+                            );
+                            dirty |= ui.radio_value(&mut chat.rtl, false, "Left-to-Right").changed();
+                            dirty |= ui.radio_value(&mut chat.rtl, true, "Right-to-Left").changed();
+                        });
+                }
+
+                collapsible_row(ui, &mut state.open_notes, "Conversation Notes");
+                if state.open_notes {
+                    settings_inner_card(ui, |ui| {
+                            if ui
+                                .add(
+                                    TextEdit::multiline(&mut chat.notes)
+                                        .hint_text("Sticky notes for this chat...")
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(4),
+                                )
+                                .changed()
+                            {
+                                dirty = true;
+                            }
+                        });
+                }
+            }
+        });
+
+    if dirty && matches!(action, ChatAction::None) {
+        action = ChatAction::SaveChatsDirty;
+    }
+    action
+}
+
