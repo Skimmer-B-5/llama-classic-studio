@@ -3322,12 +3322,14 @@ pub fn render_multi_model(
                             models
                                 .iter()
                                 .find(|m| m.path == *path)
-                                .map(|m| m.display_name.as_str())
-                                .unwrap_or("Select GGUF model..."),
+                                .map(|m| crate::ui_chat::compact_model_badge_name(&m.display_name))
+                                .unwrap_or_else(|| "Select GGUF model...".to_string()),
                         )
                         .show_ui(ui, |ui| {
                             for m in models.iter().filter(|m| !m.is_mmproj && !m.is_embedding) {
-                                ui.selectable_value(path, m.path.clone(), &m.display_name);
+                                let short = crate::ui_chat::compact_model_badge_name(&m.display_name);
+                                ui.selectable_value(path, m.path.clone(), short)
+                                    .on_hover_text(&m.display_name);
                             }
                         });
                     if let Some(t) = tps {

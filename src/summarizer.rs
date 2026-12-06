@@ -857,6 +857,62 @@ async fn wait_if_chat_generation_active(active_chat_flag: &AtomicBool) {
     }
 }
 
+fn parse_sse_data_payload(data: &str) -> Result<Option<(String, String, bool)>, String> {
+    if data == "[DONE]" {
+        return Ok(Some((String::new(), String::new(), true)));
+    }
+    let Ok(val) = serde_json::from_str::<Value>(data) else {
+        return Ok(None);
+    };
+    if let Some(err_obj) = val.get("error") {
+        let msg = err_obj
+            .get("message")
+            .and_then(|m| m.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| err_obj.to_string());
+        return Err(format!("Backend returned error: {msg}"));
+    }
+
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut done = false;
+
+    if let Some(choice) = val.get("choices").and_then(|c| c.get(0)) {
+        if let Some(delta) = choice.get("delta") {
+            if let Some(t) = delta.get("content").and_then(|v| v.as_str()) {
+                content.push_str(t);
+            }
+            if let Some(r) = delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(|v| v.as_str())
+            {
+                reasoning.push_str(r);
+            }
+        }
+        if choice
+            .get("finish_reason")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty())
+        {
+            done = true;
+        }
+    } else {
+        if let Some(t) = val.get("content").and_then(|v| v.as_str()) {
+            content.push_str(t);
+        }
+        if val.get("stop").and_then(|s| s.as_bool()) == Some(true) {
+            done = true;
+        }
+    }
+
+    if content.is_empty() && reasoning.is_empty() && !done {
+        Ok(None)
+    } else {
+        Ok(Some((content, reasoning, done)))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_llm_prompt(
     client: &reqwest::Client,
@@ -867,6 +923,7 @@ async fn run_llm_prompt(
     user_msg: &str,
     max_tokens: usize,
     active_chat_flag: &AtomicBool,
+    progress: Option<(&mpsc::UnboundedSender<SummaryProgressMsg>, u64, f32, f32, &str)>,
 ) -> Result<String, String> {
     wait_if_chat_generation_active(active_chat_flag).await;
 
@@ -925,38 +982,77 @@ async fn run_llm_prompt(
     }
 
     let mut out = String::new();
+    let mut reasoning_buf = String::new();
     let mut line_buf = String::new();
+    let mut received_chunks: usize = 0;
+    let mut last_progress_report = std::time::Instant::now();
 
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("Stream read error during summarization: {e}"))?
-    {
+    loop {
+        let chunk_res = tokio::time::timeout(Duration::from_secs(90), resp.chunk())
+            .await
+            .map_err(|_| {
+                "Timed out waiting 90s for model output during summarization (check server logs or context size)."
+                    .to_string()
+            })?
+            .map_err(|e| format!("Stream read error during summarization: {e}"))?;
+
+        let Some(chunk) = chunk_res else {
+            break;
+        };
         let s = String::from_utf8_lossy(&chunk);
         line_buf.push_str(&s);
+
+        let mut hit_done = false;
         while let Some(nl) = line_buf.find('\n') {
             let line = line_buf[..nl].trim().to_string();
             line_buf.drain(..=nl);
             let Some(data) = line.strip_prefix("data:").map(str::trim) else {
                 continue;
             };
-            if data == "[DONE]" {
-                return Ok(out);
-            }
-            if let Ok(val) = serde_json::from_str::<Value>(data) {
-                if let Some(delta) = val
-                    .get("choices")
-                    .and_then(|c| c.get(0))
-                    .and_then(|c0| c0.get("delta"))
-                    .and_then(|d| d.get("content"))
-                    .and_then(|t| t.as_str())
-                {
-                    out.push_str(delta);
-                } else if let Some(tok) = val.get("content").and_then(|t| t.as_str()) {
-                    out.push_str(tok);
+            if let Some((c, r, done)) = parse_sse_data_payload(data)? {
+                out.push_str(&c);
+                reasoning_buf.push_str(&r);
+                received_chunks += 1;
+                if done {
+                    hit_done = true;
+                    break;
                 }
             }
         }
+
+        if let Some((tx, job_id, f0, f1, label_prefix)) = progress
+            && (received_chunks % 8 == 1 || last_progress_report.elapsed() >= Duration::from_millis(450))
+        {
+            last_progress_report = std::time::Instant::now();
+            let approx_gen_tok = ((out.len() + reasoning_buf.len()) / 4).max(1);
+            let est_ratio = (approx_gen_tok as f32 / max_tokens.max(120) as f32).clamp(0.02, 0.96);
+            let frac = f0 + (f1 - f0) * est_ratio;
+            let _ = tx.send(SummaryProgressMsg::Stage {
+                job_id,
+                fraction: frac,
+                label: format!("{label_prefix} (~{approx_gen_tok} tokens generated)..."),
+            });
+        }
+
+        if hit_done {
+            break;
+        }
+    }
+
+    // Flush any remaining trailing line without a newline if stream closed at EOF.
+    let trailing = line_buf.trim();
+    if let Some(data) = trailing.strip_prefix("data:").map(str::trim)
+        && let Some((c, r, _)) = parse_sse_data_payload(data)?
+    {
+        out.push_str(&c);
+        reasoning_buf.push_str(&r);
+    }
+
+    if out.trim().is_empty() && !reasoning_buf.trim().is_empty() {
+        return Err(
+            "Model spent all tokens inside internal reasoning without producing a final summary. Increase Target Tokens or disable thinking and Retry."
+                .to_string(),
+        );
     }
 
     Ok(out)
@@ -1020,12 +1116,45 @@ pub fn spawn_summarization_job(
 
         let budgets = compute_chunk_budgets(chat.load_params.n_ctx, mode, target_summary_tokens);
         let tok_fn = |s: &str| estimate_tokens_accurate(s);
-        let chunks = build_chronological_chunks(
+        let verbatim_ending =
+            build_verbatim_ending_excerpt(&turns, budgets.verbatim_tail_budget, &tok_fn);
+        let mut chunks = build_chronological_chunks(
             &turns,
             budgets.max_chunk_input_tokens,
             budgets.overlap_tokens,
             &tok_fn,
         );
+
+        // Ensure single-pass synthesis never overflows n_ctx once synthesis template + verbatim tail are added
+        let mut use_single_pass = chunks.len() == 1;
+        if use_single_pass {
+            let (probe_sys, probe_user) = build_final_synthesis_prompt(
+                &chat,
+                std::slice::from_ref(&chunks[0].combined_text),
+                &verbatim_ending,
+                mode,
+                target_summary_tokens,
+                total_original_tokens,
+            );
+            let single_input_tok = tok_fn(&probe_sys) + tok_fn(&probe_user);
+            let ctx_limit = (chat.load_params.n_ctx as usize).max(512);
+            if single_input_tok + budgets.synthesis_output_tokens > ctx_limit {
+                use_single_pass = false;
+                if turns.len() > 1 {
+                    let safer_chunk_budget = budgets.max_chunk_input_tokens.min(
+                        ctx_limit
+                            .saturating_sub(budgets.synthesis_output_tokens + tok_fn(&verbatim_ending) + 480)
+                            .max(128),
+                    );
+                    chunks = build_chronological_chunks(
+                        &turns,
+                        safer_chunk_budget,
+                        budgets.overlap_tokens.min(safer_chunk_budget / 3),
+                        &tok_fn,
+                    );
+                }
+            }
+        }
 
         let total_chunks = chunks.len().max(1);
         let _ = tx.send(SummaryProgressMsg::Started {
@@ -1040,19 +1169,18 @@ pub fn spawn_summarization_job(
         let mut completed_chunks: Vec<SummaryChunkRecord> = Vec::with_capacity(chunks.len());
         let mut synthesis_passes = 0usize;
 
-        if chunks.len() == 1 {
+        if use_single_pass {
             // Single-pass full story structured summarization (still includes verbatim ending & validation)
             let chunk = &chunks[0];
+            let label_prefix = format!(
+                "Summarizing full conversation (1/1 chunk, ~{} tokens)",
+                total_original_tokens
+            );
             let _ = tx.send(SummaryProgressMsg::Stage {
                 job_id,
                 fraction: 0.35,
-                label: format!(
-                    "Summarizing full conversation (1/1 chunk, ~{} tokens)...",
-                    total_original_tokens
-                ),
+                label: format!("{label_prefix}..."),
             });
-            let verbatim_ending =
-                build_verbatim_ending_excerpt(&turns, budgets.verbatim_tail_budget, &tok_fn);
             let (sys, user) = build_final_synthesis_prompt(
                 &chat,
                 std::slice::from_ref(&chunk.combined_text),
@@ -1070,10 +1198,16 @@ pub fn spawn_summarization_job(
                 &user,
                 budgets.synthesis_output_tokens,
                 &active_chat_generation,
+                Some((&tx, job_id, 0.35, 0.90, &label_prefix)),
             )
             .await
             {
                 Ok(raw) => {
+                    let _ = tx.send(SummaryProgressMsg::Stage {
+                        job_id,
+                        fraction: 0.93,
+                        label: "Validating & saving story continuity dossier...".to_string(),
+                    });
                     synthesis_passes = 1;
                     let validated = validate_and_normalize_summary(
                         &raw,
@@ -1162,6 +1296,14 @@ pub fn spawn_summarization_job(
                 ),
             });
 
+            let chunk_label_prefix = format!(
+                "Summarizing chunk {}/{} (turns {}..={})",
+                chunk.chunk_index + 1,
+                total_chunks,
+                chunk.start_msg_idx + 1,
+                chunk.end_msg_idx + 1
+            );
+            let next_frac = 0.08 + 0.62 * ((chunk.chunk_index + 1) as f32 / total_chunks as f32);
             let (sys, user) =
                 build_chunk_map_prompt(chunk, total_chunks, &chat.system_prompt, mode);
             let chunk_text = match run_llm_prompt(
@@ -1173,6 +1315,7 @@ pub fn spawn_summarization_job(
                 &user,
                 budgets.chunk_output_tokens,
                 &active_chat_generation,
+                Some((&tx, job_id, frac, next_frac, &chunk_label_prefix)),
             )
             .await
             {
@@ -1265,6 +1408,14 @@ pub fn spawn_summarization_job(
                 });
                 let joined = group.join("\n\n---\n\n");
                 let (sys, user) = build_reduce_group_prompt(g_idx, total_g, &joined, mode);
+                let merge_prefix = format!(
+                    "Merging intermediate chronicles (pass {}, group {}/{})",
+                    synthesis_passes,
+                    g_idx + 1,
+                    total_g
+                );
+                let g_start = 0.72 + 0.14 * (g_idx as f32 / total_g as f32);
+                let g_end = 0.72 + 0.14 * ((g_idx + 1) as f32 / total_g as f32);
                 match run_llm_prompt(
                     &client,
                     &host,
@@ -1274,6 +1425,7 @@ pub fn spawn_summarization_job(
                     &user,
                     budgets.chunk_output_tokens,
                     &active_chat_generation,
+                    Some((&tx, job_id, g_start, g_end, &merge_prefix)),
                 )
                 .await
                 {
@@ -1317,6 +1469,7 @@ pub fn spawn_summarization_job(
             &user,
             budgets.synthesis_output_tokens,
             &active_chat_generation,
+            Some((&tx, job_id, 0.88, 0.98, "Synthesizing unified story continuity dossier")),
         )
         .await
         {
@@ -1870,5 +2023,30 @@ mod tests {
         assert_eq!(folders.len(), 1);
         assert_eq!(folders[0].name, "Silver Moon Chronicle");
         assert_eq!(part3.story_folder_id.as_deref(), Some(folders[0].id.as_str()));
+    }
+
+    #[test]
+    fn sse_parser_handles_completion_without_done_and_errors() {
+        let ok_chunk = parse_sse_data_payload(
+            "{\"choices\":[{\"delta\":{\"content\":\"### Story Overview\"},\"finish_reason\":null}]}",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ok_chunk.0, "### Story Overview");
+        assert!(!ok_chunk.2);
+
+        let eof_chunk = parse_sse_data_payload(
+            r#"{"choices":[{"delta":{"content":" Done."},"finish_reason":"stop"}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(eof_chunk.0, " Done.");
+        assert!(eof_chunk.2);
+
+        let err = parse_sse_data_payload(
+            r#"{"error":{"message":"exceeded model context size","type":"invalid_request_error"}}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("exceeded model context size"));
     }
 }

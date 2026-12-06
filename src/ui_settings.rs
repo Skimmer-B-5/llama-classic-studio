@@ -349,7 +349,7 @@ fn render_tab_body(
                 });
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if theme::green_outline_button(ui, "Import LM Studio Chats & Presets").clicked()
+                    if theme::outline_button(ui, "Import LM Studio Chats & Presets").clicked()
                     {
                         action = SettingsAction::ImportFromLmStudio;
                     }
@@ -547,6 +547,162 @@ fn render_tab_body(
                     }
                     ui.add_space(10.0);
                 }
+            });
+
+            ui.add_space(14.0);
+            theme::card_frame().show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Chat Typography & Line Spacing")
+                                .size(14.5)
+                                .strong()
+                                .color(theme::p().heading_fg),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::outline_button(ui, "Reset Default (18 px / 1.65x)")
+                                .clicked()
+                            {
+                                prefs.chat_font_size = 18.0;
+                                prefs.chat_line_height_mult = 1.65;
+                                theme::set_chat_typography(
+                                    prefs.chat_font_size,
+                                    prefs.chat_line_height_mult,
+                                );
+                                action = SettingsAction::SavePrefs;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Adjust reading font size and line height across user messages (DM Sans) and assistant replies (Source Serif 4).",
+                        )
+                        .size(12.0)
+                        .color(theme::p().text_secondary),
+                    );
+                    ui.add_space(12.0);
+
+                    let mut typo_changed = false;
+                    egui::Grid::new("appearance_typo_grid")
+                        .num_columns(3)
+                        .spacing([14.0, 10.0])
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Chat Font Size")
+                                    .size(12.5)
+                                    .color(theme::p().text_primary),
+                            );
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut prefs.chat_font_size, 13.0..=24.0)
+                                        .step_by(0.5)
+                                        .show_value(false),
+                                )
+                                .changed()
+                            {
+                                typo_changed = true;
+                            }
+                            ui.label(
+                                RichText::new(format!("{:.1} px", prefs.chat_font_size))
+                                    .font(theme::stats_font(12.0))
+                                    .color(theme::p().text_secondary),
+                            );
+                            ui.end_row();
+
+                            ui.label(
+                                RichText::new("Line Spacing")
+                                    .size(12.5)
+                                    .color(theme::p().text_primary),
+                            );
+                            if ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut prefs.chat_line_height_mult,
+                                        1.25..=2.10,
+                                    )
+                                    .step_by(0.05)
+                                    .show_value(false),
+                                )
+                                .changed()
+                            {
+                                typo_changed = true;
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "{:.2}x ({:.1} px)",
+                                    prefs.chat_line_height_mult,
+                                    prefs.chat_font_size * prefs.chat_line_height_mult
+                                ))
+                                .font(theme::stats_font(12.0))
+                                .color(theme::p().text_secondary),
+                            );
+                            ui.end_row();
+                        });
+
+                    if typo_changed {
+                        theme::set_chat_typography(
+                            prefs.chat_font_size,
+                            prefs.chat_line_height_mult,
+                        );
+                        action = SettingsAction::SavePrefs;
+                    }
+
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new("Live Typography Sample")
+                            .size(11.5)
+                            .strong()
+                            .color(theme::p().text_muted),
+                    );
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(theme::p().bg_main)
+                        .stroke(Stroke::new(1.0, theme::p().border))
+                        .corner_radius(6.0)
+                        .inner_margin(14.0)
+                        .show(ui, |ui| {
+                            ui.set_width((ui.available_width() - 28.0).max(160.0));
+                            ui.label(
+                                RichText::new("USER (DM Sans)")
+                                    .font(theme::stats_font(10.5))
+                                    .color(theme::p().text_muted),
+                            );
+                            ui.add_space(3.0);
+                            crate::markdown::render_message_body_styled(
+                                ui,
+                                "Did she say anything before stepping through the doorway?",
+                                OutputRenderMode::Markdown,
+                                false,
+                                "settings_typo_preview_user",
+                                false,
+                            );
+                            ui.add_space(10.0);
+                            Frame::new()
+                                .fill(theme::p().bg_ai_surface)
+                                .stroke(Stroke::new(1.0, theme::p().border_subtle))
+                                .corner_radius(6.0)
+                                .inner_margin(12.0)
+                                .show(ui, |ui| {
+                                    ui.set_width((ui.available_width() - 24.0).max(140.0));
+                                    ui.label(
+                                        RichText::new("ASSISTANT (Source Serif 4)")
+                                            .font(theme::stats_font(10.5))
+                                            .color(theme::p().text_muted),
+                                    );
+                                    ui.add_space(3.0);
+                                    crate::markdown::render_message_body_styled(
+                                        ui,
+                                        "Geetanjali: *she* hesitated near the threshold. *fiercely* No lantern burned inside.\n\nOnly the rain answered across the quiet stones.",
+                                        OutputRenderMode::Markdown,
+                                        false,
+                                        "settings_typo_preview_ai",
+                                        true,
+                                    );
+                                });
+                        });
+                });
             });
         }
         SettingsTab::BackendsUpdates => {

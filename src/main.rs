@@ -110,6 +110,24 @@ where
             i += 1;
             continue;
         }
+        if arg == "--scale" && i + 1 < args.len() {
+            if let Ok(s) = args[i + 1].parse::<f32>()
+                && (0.5..=3.0).contains(&s)
+            {
+                launch.scale_factor = Some(s);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--scale=") {
+            if let Ok(s) = val.parse::<f32>()
+                && (0.5..=3.0).contains(&s)
+            {
+                launch.scale_factor = Some(s);
+            }
+            i += 1;
+            continue;
+        }
         if arg == "--theme" && i + 1 < args.len() {
             launch.theme = match args[i + 1].to_ascii_lowercase().as_str() {
                 "midnight" | "orchord" | "orchord-midnight" => Some(AppTheme::OrchordMidnight),
@@ -212,8 +230,13 @@ mod tests {
             "orchord.exe",
             "--page=mymodels",
             "--search-query=qwen",
+            "--scale=1.25",
         ]);
         assert_eq!(parsed_eq.launch.initial_page, Some(NavTab::MyModels));
         assert_eq!(parsed_eq.launch.search_query.as_deref(), Some("qwen"));
+        assert_eq!(parsed_eq.launch.scale_factor, Some(1.25));
+
+        let parsed_scale = parse_cli_args_from(["orchord.exe", "--scale", "1.5"]);
+        assert_eq!(parsed_scale.launch.scale_factor, Some(1.5));
     }
 }
