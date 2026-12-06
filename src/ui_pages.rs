@@ -1298,18 +1298,18 @@ fn render_home_discovery_panel(
                                                 theme::pill_badge_bordered(
                                                     ui,
                                                     "NEW",
-                                                    theme::p().accent_green_bg,
-                                                    theme::p().accent_green,
-                                                    theme::p().accent_green,
+                                                    theme::p().tag_bg,
+                                                    theme::p().tag_border,
+                                                    theme::p().tag_fg,
                                                 );
                                             }
                                             Some(RepoFreshness::UpdatedRecently) => {
                                                 theme::pill_badge_bordered(
                                                     ui,
                                                     "Updated Recently",
-                                                    theme::p().accent_blue_pill_bg,
-                                                    theme::p().accent_blue_border,
-                                                    theme::p().accent_blue_pill_fg,
+                                                    theme::p().tag_bg,
+                                                    theme::p().tag_border,
+                                                    theme::p().tag_fg,
                                                 );
                                             }
                                             None => {}
@@ -2591,7 +2591,7 @@ pub fn render_my_models(
             {
                 action = PageAction::RescanModels;
             }
-            if theme::green_outline_button(ui, "Import LM Studio Chats/Presets").clicked() {
+            if theme::outline_button(ui, "Import LM Studio Chats/Presets").clicked() {
                 action = PageAction::ImportFromLmStudio;
             }
         });

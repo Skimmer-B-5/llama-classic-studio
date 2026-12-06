@@ -480,26 +480,26 @@ fn render_tab_body(
                     let active = prefs.theme == kind;
                     let card_resp = Frame::new()
                         .fill(if active {
-                            theme::p().selected_blue
+                            theme::p().selected_chat_bg
                         } else {
                             theme::p().bg_input
                         })
                         .stroke(Stroke::new(
                             1.0,
                             if active {
-                                theme::p().accent_blue
+                                theme::p().accent_blue_border
                             } else {
                                 theme::p().border
                             },
                         ))
                         .corner_radius(6.0)
-                        .inner_margin(12.0)
+                        .inner_margin(egui::Margin::symmetric(10, 7))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 // Compact two-tone swatch
                                 let (sw_rect, _) =
-                                    ui.allocate_exact_size(vec2(34.0, 24.0), egui::Sense::hover());
+                                    ui.allocate_exact_size(vec2(32.0, 22.0), egui::Sense::hover());
                                 ui.painter().rect_filled(sw_rect, 4.0, bg_swatch);
                                 let acc_rect = egui::Rect::from_min_max(
                                     egui::pos2(sw_rect.center().x, sw_rect.top()),
@@ -517,7 +517,7 @@ fn render_tab_body(
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             RichText::new(title)
-                                                .size(13.0)
+                                                .size(12.5)
                                                 .strong()
                                                 .color(theme::p().text_primary),
                                         );
@@ -525,15 +525,15 @@ fn render_tab_body(
                                             theme::pill_badge_bordered(
                                                 ui,
                                                 "Active",
-                                                theme::p().accent_green_bg,
-                                                theme::p().accent_green,
-                                                theme::p().accent_green,
+                                                theme::p().tag_bg,
+                                                theme::p().tag_border,
+                                                theme::p().tag_fg,
                                             );
                                         }
                                     });
                                     ui.label(
                                         RichText::new(desc)
-                                            .size(11.5)
+                                            .size(11.0)
                                             .color(theme::p().text_secondary),
                                     );
                                 });
@@ -545,7 +545,7 @@ fn render_tab_body(
                     if card_resp.clicked() && prefs.theme != kind {
                         action = SettingsAction::ChangeTheme(kind);
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(5.0);
                 }
             });
 

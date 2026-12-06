@@ -472,7 +472,7 @@ impl StudioApp {
                     id: 1,
                     role: Role::User,
                     versions: vec![MessageVersion {
-                        content: "We climb the flooded stairs toward the lantern room.".into(),
+                        content: "We climb the flooded stairs toward the lantern room while the tide batters the sea wall below.".into(),
                         reasoning: None,
                         attachments: Vec::new(),
                         tokens_per_sec: None,
@@ -487,14 +487,44 @@ impl StudioApp {
                     id: 2,
                     role: Role::Assistant,
                     versions: vec![MessageVersion {
-                        content: "Vane stops with one gloved hand on the rusted iron latch. *fiercely* No lantern burned inside the stairwell.\n\nGeetanjali: *she* listened carefully to the tide below. ***Do not* draw yet** until the floodgate seals.".into(),
+                        content: "Vane stops with one gloved hand on the rusted iron latch. *fiercely* No lantern burned inside the stairwell, yet salt mist curled along the flagstones as if a draft still answered the rising swell beyond the outer jetty.\n\nGeetanjali: *she* listened carefully to the bronze pendulum slowing behind the oak panelling, counting each ragged beat against the storm. ***Do not* draw yet** until the eastern floodgate seals and the harbor lanterns go dark along the quay.\n\n\"Hold the astrolabe steady,\" Elena murmured, wiping rain from the engraved brass rings before the ink on the chart blurred beyond reading. Even a *single misaligned vernier degree* could scatter their bearings across the reefs.".into(),
                         reasoning: None,
                         attachments: Vec::new(),
                         tokens_per_sec: Some(41.2),
                         ttft_secs: Some(0.28),
-                        gen_secs: Some(0.95),
+                        gen_secs: Some(2.45),
                         stop_reason: Some("stop".into()),
                         created_at: 1733400200000,
+                    }],
+                    selected_version: 0,
+                },
+                ChatMessage {
+                    id: 3,
+                    role: Role::User,
+                    versions: vec![MessageVersion {
+                        content: "I steady the brass ring against the doorframe and point toward the salt-crusted pressure dial above the lintel.".into(),
+                        reasoning: None,
+                        attachments: Vec::new(),
+                        tokens_per_sec: None,
+                        ttft_secs: None,
+                        gen_secs: None,
+                        stop_reason: None,
+                        created_at: 1733400250000,
+                    }],
+                    selected_version: 0,
+                },
+                ChatMessage {
+                    id: 4,
+                    role: Role::Assistant,
+                    versions: vec![MessageVersion {
+                        content: "Beyond the narrow lancet window, the lighthouse beam swept once across the slate-grey water and vanished behind a squall. Within the vaulted chamber, every gear tooth clicked into place with *quiet, unhurried finality* as the tide locked the lower sluices shut.".into(),
+                        reasoning: None,
+                        attachments: Vec::new(),
+                        tokens_per_sec: Some(42.8),
+                        ttft_secs: Some(0.24),
+                        gen_secs: Some(1.62),
+                        stop_reason: Some("stop".into()),
+                        created_at: 1733400300000,
                     }],
                     selected_version: 0,
                 },
@@ -561,16 +591,21 @@ impl StudioApp {
             br1.story_folder_id = Some(folder.id.clone());
             br1.branched_from = Some(orig.id.clone());
 
+            let mut sample1 = ChatSession::default();
+            sample1.id = "demo_sample_1".into();
+            sample1.title = "Harbor Cipher Translation".into();
+            sample1.created_at = 1733390000000;
+
+            let mut sample2 = ChatSession::default();
+            sample2.id = "demo_sample_2".into();
+            sample2.title = "Coastal Tide Tables & Bearings".into();
+            sample2.created_at = 1733380000000;
+
             app.story_folders = vec![folder];
+            app.summaries.clear();
             app.summaries.insert(rec.summary_id.clone(), rec);
-            app.chats.insert(0, orig);
-            app.chats.insert(0, br1);
-            app.chats.insert(0, cont2);
-            app.prefs.active_chat_id = if launch.open_summary {
-                "demo_orig_1".into()
-            } else {
-                "demo_cont_2".into()
-            };
+            app.chats = vec![cont2, br1, orig, sample1, sample2];
+            app.prefs.active_chat_id = "demo_orig_1".into();
         }
 
         if launch.open_summary {
@@ -2921,14 +2956,14 @@ impl StudioApp {
                         let edge_slot_w = if show_edge_btns { 46.0 } else { 0.0 };
                         let mid_w = (avail_w - edge_slot_w * 2.0).max(160.0);
                         let show_tel = mid_w >= 470.0;
-                        let tel_w = if show_tel { 122.0 } else { 0.0 };
-                        let tel_gap = if show_tel { 10.0 } else { 0.0 };
+                        let tel_w = if show_tel { 132.0 } else { 0.0 };
+                        let tel_gap = if show_tel { 12.0 } else { 0.0 };
                         let eject_w = if mid_w >= 340.0 { 104.0 } else { 88.0 };
                         let eject_gap = 10.0;
                         let selector_w =
-                            (mid_w - tel_w - tel_gap - eject_w - eject_gap).clamp(120.0, 720.0);
+                            (mid_w - tel_w - tel_gap - eject_w - eject_gap - 16.0).clamp(120.0, 720.0);
                         let cluster_w = tel_w + tel_gap + selector_w + eject_gap + eject_w;
-                        let side_pad = ((mid_w - cluster_w) * 0.5).max(0.0);
+                        let side_pad = ((mid_w - cluster_w) * 0.5).max(8.0);
 
                         ui.allocate_ui_with_layout(
                             egui::vec2(avail_w, 34.0),
@@ -2969,7 +3004,7 @@ impl StudioApp {
                                         egui::Sense::hover(),
                                     );
                                     let p = ui.painter();
-                                    let split_x = tel_rect.left() + 60.0;
+                                    let split_x = tel_rect.left() + 68.0;
                                     let val_x = split_x + 6.0;
                                     let row1_y = tel_rect.center().y - 7.5;
                                     let row2_y = tel_rect.center().y + 7.5;
