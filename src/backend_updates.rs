@@ -518,8 +518,69 @@ pub fn rollback_backend_dir(target_dir: &Path, backup_dir: &Path) -> Result<Stri
     probe_exe_version(&target_dir.join("llama-server.exe"))
 }
 
+pub fn detect_gpu_backend_target() -> BackendTarget {
+    if nvml_wrapper::Nvml::init()
+        .and_then(|n| n.device_by_index(0).map(|_| ()))
+        .is_ok()
+    {
+        return BackendTarget::LlamaCppCuda;
+    }
+    let has_nvidia_smi = Command::new("nvidia-smi")
+        .arg("-L")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if has_nvidia_smi {
+        return BackendTarget::LlamaCppCuda;
+    }
+    let windir = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    if windir.join("System32").join("vulkan-1.dll").exists() {
+        return BackendTarget::LlamaCppVulkan;
+    }
+    BackendTarget::LlamaCppCpu
+}
+
+pub fn spawn_first_run_backend_install(
+    rt: &tokio::runtime::Runtime,
+    target: BackendTarget,
+    server: Arc<Mutex<ServerHandle>>,
+    tx: mpsc::UnboundedSender<UpdateProgressMsg>,
+) {
+    rt.spawn(async move {
+        let _ = tx.send(UpdateProgressMsg::Status {
+            target,
+            msg: "Fetching latest llama.cpp release...".to_string(),
+        });
+        let (llama_rel, _) = fetch_official_releases().await;
+        match llama_rel {
+            Ok(release) => {
+                run_llama_backend_update(target, release, server, tx).await;
+            }
+            Err(err) => {
+                let _ = tx.send(UpdateProgressMsg::Finished {
+                    target,
+                    ok: false,
+                    msg: format!("First-run backend check failed: {err}"),
+                    new_version: None,
+                });
+            }
+        }
+    });
+}
+
 pub fn spawn_llama_backend_update(
     rt: &tokio::runtime::Runtime,
+    target: BackendTarget,
+    release: BackendReleaseInfo,
+    server: Arc<Mutex<ServerHandle>>,
+    tx: mpsc::UnboundedSender<UpdateProgressMsg>,
+) {
+    rt.spawn(run_llama_backend_update(target, release, server, tx));
+}
+
+async fn run_llama_backend_update(
     target: BackendTarget,
     release: BackendReleaseInfo,
     server: Arc<Mutex<ServerHandle>>,
@@ -537,7 +598,7 @@ pub fn spawn_llama_backend_update(
     let backup_dir = target_backup_dir(target);
     let stage_dir = target_staging_dir(target);
 
-    rt.spawn(async move {
+    {
         let send_status = |msg: &str| {
             let _ = tx.send(UpdateProgressMsg::Status {
                 target,
@@ -788,7 +849,7 @@ pub fn spawn_rollback_backend(
                 });
             }
         }
-    });
+    }
 }
 
 #[cfg(test)]
