@@ -8,6 +8,19 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+fn query_nvml(nvml: &nvml_wrapper::Nvml) -> Option<(String, f32, f32, Option<f32>)> {
+    let dev = nvml.device_by_index(0).ok()?;
+    let name = dev.name().unwrap_or_else(|_| "NVIDIA GPU".to_string());
+    let mem = dev.memory_info().ok()?;
+    let used_mb = (mem.used as f32) / (1024.0 * 1024.0);
+    let total_mb = (mem.total as f32) / (1024.0 * 1024.0);
+    let util = dev
+        .utilization_rates()
+        .ok()
+        .map(|u| (u.gpu as f32).clamp(0.0, 100.0));
+    Some((name, used_mb, total_mb, util))
+}
+
 fn query_nvidia_smi() -> Option<(String, f32, f32, Option<f32>)> {
     let out = Command::new("nvidia-smi")
         .args([
@@ -74,12 +87,17 @@ pub fn spawn_telemetry_poller(state: Arc<Mutex<SystemTelemetry>>) {
         };
         let pid = Pid::from_u32(std::process::id());
         let mut tick = 0u32;
-        let mut has_nvidia = true;
-        let mut cached_gpu = query_nvidia_smi();
-        if cached_gpu.is_none() {
-            has_nvidia = false;
-        }
-        let mut cached_win_gpu_util = if has_nvidia {
+        let nvml = nvml_wrapper::Nvml::init().ok();
+        let mut has_nvml = nvml.as_ref().and_then(query_nvml).is_some();
+        let mut has_nvidia_smi = !has_nvml && query_nvidia_smi().is_some();
+        let mut cached_gpu = if has_nvml {
+            nvml.as_ref().and_then(query_nvml)
+        } else if has_nvidia_smi {
+            query_nvidia_smi()
+        } else {
+            None
+        };
+        let mut cached_win_gpu_util = if has_nvml || has_nvidia_smi {
             None
         } else {
             query_windows_gpu_util()
@@ -94,12 +112,19 @@ pub fn spawn_telemetry_poller(state: Arc<Mutex<SystemTelemetry>>) {
                 ProcessRefreshKind::nothing().with_memory(),
             );
 
-            // Poll GPU every 2 ticks (~3s) via nvidia-smi, or typeperf fallback on non-NVIDIA hosts every 3 ticks.
-            if has_nvidia && tick % 2 == 0 {
+            // Poll GPU via NVML (in-process, zero subprocess overhead), falling back to nvidia-smi or typeperf.
+            if has_nvml && tick % 2 == 0 {
+                if let Some(gpu) = nvml.as_ref().and_then(query_nvml) {
+                    cached_gpu = Some(gpu);
+                } else {
+                    has_nvml = false;
+                    has_nvidia_smi = query_nvidia_smi().is_some();
+                }
+            } else if has_nvidia_smi && tick % 2 == 0 {
                 if let Some(gpu) = query_nvidia_smi() {
                     cached_gpu = Some(gpu);
                 }
-            } else if !has_nvidia && tick % 3 == 0 {
+            } else if !has_nvml && !has_nvidia_smi && tick % 3 == 0 {
                 if let Some(util) = query_windows_gpu_util() {
                     cached_win_gpu_util = Some(util);
                 }

@@ -2596,6 +2596,7 @@ dependencies = [
  "egui",
  "egui_extras",
  "image",
+ "parking_lot",
  "pulldown-cmark",
  "reqwest",
  "rfd",
