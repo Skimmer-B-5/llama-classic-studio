@@ -363,6 +363,86 @@ pub fn estimate_tokens(text: &str) -> usize {
     (text.chars().count() + 3) / 4
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ServerKvStats {
+    pub used_tokens: Option<usize>,
+    pub total_tokens: Option<usize>,
+}
+
+pub async fn tokenize_text(
+    client: &reqwest::Client,
+    host: &str,
+    port: u16,
+    content: &str,
+) -> Option<usize> {
+    let url = format!("http://{host}:{port}/tokenize");
+    let resp = client
+        .post(&url)
+        .timeout(std::time::Duration::from_secs(2))
+        .json(&serde_json::json!({ "content": content }))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: serde_json::Value = resp.json().await.ok()?;
+    val.get("tokens")
+        .and_then(|t| t.as_array())
+        .map(|arr| arr.len())
+}
+
+pub async fn fetch_kv_cache_usage(
+    client: &reqwest::Client,
+    host: &str,
+    port: u16,
+) -> Option<ServerKvStats> {
+    let mut stats = ServerKvStats::default();
+    let slots_url = format!("http://{host}:{port}/slots");
+    if let Ok(resp) = client
+        .get(&slots_url)
+        .timeout(std::time::Duration::from_secs(2))
+        .send()
+        .await
+        && resp.status().is_success()
+        && let Ok(val) = resp.json::<serde_json::Value>().await
+        && let Some(slot0) = val.as_array().and_then(|a| a.first())
+    {
+        stats.total_tokens = slot0.get("n_ctx").and_then(|v| v.as_u64()).map(|n| n as usize);
+        stats.used_tokens = slot0
+            .get("n_past")
+            .and_then(|v| v.as_u64())
+            .or_else(|| {
+                slot0
+                    .get("next_token")
+                    .and_then(|nt| nt.get("n_past"))
+                    .and_then(|v| v.as_u64())
+            })
+            .map(|n| n as usize);
+    }
+
+    if stats.total_tokens.is_none() {
+        let props_url = format!("http://{host}:{port}/props");
+        if let Ok(resp) = client
+            .get(&props_url)
+            .timeout(std::time::Duration::from_secs(2))
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(val) = resp.json::<serde_json::Value>().await
+        {
+            stats.total_tokens = val
+                .get("default_generation_settings")
+                .and_then(|g| g.get("n_ctx"))
+                .and_then(|v| v.as_u64())
+                .or_else(|| val.get("n_ctx").and_then(|v| v.as_u64()))
+                .map(|n| n as usize);
+        }
+    }
+
+    (stats.used_tokens.is_some() || stats.total_tokens.is_some()).then_some(stats)
+}
+
 fn trim_messages_for_policy(
     messages: &[ChatMessage],
     system_prompt: &str,

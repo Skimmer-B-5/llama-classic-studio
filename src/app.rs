@@ -95,6 +95,14 @@ enum AsyncMsg {
         chat_id: String,
         title: String,
     },
+    TokenizeInputDone {
+        text: String,
+        tokens: Option<usize>,
+    },
+    KvStatsDone {
+        used: Option<usize>,
+        total: Option<usize>,
+    },
     Toast(String),
 }
 
@@ -1606,6 +1614,21 @@ impl StudioApp {
                 }
                 AsyncMsg::Toast(msg) => {
                     self.set_toast(msg);
+                }
+                AsyncMsg::TokenizeInputDone { text, tokens } => {
+                    self.chat_ui.input_tokenize_in_flight = false;
+                    if self.chat_ui.input_text == text {
+                        self.chat_ui.last_tokenized_input = text;
+                        self.chat_ui.accurate_input_tokens = tokens;
+                    }
+                }
+                AsyncMsg::KvStatsDone { used, total } => {
+                    if used.is_some() {
+                        self.chat_ui.kv_cache_used_tokens = used;
+                    }
+                    if total.is_some() {
+                        self.chat_ui.kv_cache_total_tokens = total;
+                    }
                 }
             }
         }
@@ -4174,6 +4197,61 @@ impl StudioApp {
             self.stats_last_saved = now;
         }
     }
+    fn drive_token_and_kv_telemetry(&mut self, srv_status: ServerStatus) {
+        if srv_status != ServerStatus::Ready {
+            self.chat_ui.kv_cache_used_tokens = None;
+            self.chat_ui.kv_cache_total_tokens = None;
+            self.chat_ui.accurate_input_tokens = None;
+            self.chat_ui.input_tokenize_dirty_at = None;
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self.chat_ui.input_text.is_empty() {
+            self.chat_ui.last_tokenized_input.clear();
+            self.chat_ui.accurate_input_tokens = Some(0);
+            self.chat_ui.input_tokenize_dirty_at = None;
+        } else if self.chat_ui.input_text != self.chat_ui.last_tokenized_input {
+            let dirty_at = *self.chat_ui.input_tokenize_dirty_at.get_or_insert(now);
+            if now.duration_since(dirty_at) >= std::time::Duration::from_millis(350)
+                && !self.chat_ui.input_tokenize_in_flight
+            {
+                self.chat_ui.input_tokenize_in_flight = true;
+                self.chat_ui.input_tokenize_dirty_at = None;
+                let text = self.chat_ui.input_text.clone();
+                let host = self.prefs.server_host.clone();
+                let port = self.prefs.server_port;
+                let tx = self.async_tx.clone();
+                self.rt.spawn(async move {
+                    let client = reqwest::Client::new();
+                    let tokens = crate::server::tokenize_text(&client, &host, port, &text).await;
+                    let _ = tx.send(AsyncMsg::TokenizeInputDone { text, tokens });
+                });
+            }
+        }
+
+        let need_kv_poll = self
+            .chat_ui
+            .last_kv_poll_at
+            .is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_millis(2500));
+        if need_kv_poll {
+            self.chat_ui.last_kv_poll_at = Some(now);
+            let host = self.prefs.server_host.clone();
+            let port = self.prefs.server_port;
+            let tx = self.async_tx.clone();
+            self.rt.spawn(async move {
+                let client = reqwest::Client::new();
+                if let Some(stats) =
+                    crate::server::fetch_kv_cache_usage(&client, &host, port).await
+                {
+                    let _ = tx.send(AsyncMsg::KvStatsDone {
+                        used: stats.used_tokens,
+                        total: stats.total_tokens,
+                    });
+                }
+            });
+        }
+    }
+
     fn render_fts_search_modal(&mut self, ctx: &egui::Context) {
         if !self.show_fts_modal {
             return;
@@ -4464,6 +4542,7 @@ impl eframe::App for StudioApp {
             srv_status == ServerStatus::Ready,
         );
         self.handle_summary_modal_action(sum_act);
+        self.drive_token_and_kv_telemetry(srv_status);
         self.render_fts_search_modal(&ctx);
 
         if let Some(ref bench_path) = self.bench_out.clone() {
