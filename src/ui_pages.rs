@@ -798,35 +798,8 @@ pub fn render_home(
                 .show(ui, |ui| {
                     ui.set_width((full_w - h_pad * 2.0).max(300.0));
 
-                    // Top hero header bar
+                    // Top hero header bar: quiet doc links on right, no floating promo pill above headline
                     ui.horizontal(|ui| {
-                        let gpu_label = if telemetry.gpu_name.is_empty() {
-                            "Local Hardware".to_string()
-                        } else {
-                            telemetry.gpu_name.clone()
-                        };
-                        let badge_label = if theme::is_classic_theme() {
-                            "Llama Classic Studio v0.2.28"
-                        } else {
-                            "Orchord v1.0.0"
-                        };
-                        if theme::tinted_outline_button_sized(
-                            ui,
-                            badge_label,
-                            theme::p().accent_blue_pill_bg,
-                            theme::p().accent_blue_border,
-                            theme::p().text_primary,
-                            [if theme::is_classic_theme() { 165.0 } else { 132.0 }, 24.0],
-                        )
-                        .on_hover_text(format!(
-                            "{gpu_label} • {:.0} MB VRAM / {:.2} GB RAM",
-                            telemetry.vram_total_mb, telemetry.ram_total_gb
-                        ))
-                        .clicked()
-                        {
-                            action = PageAction::Navigate(NavTab::MyModels);
-                        }
-
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let links = [
                                 ("Hugging Face GGUF", "https://huggingface.co/models?library=gguf"),
@@ -835,14 +808,14 @@ pub fn render_home(
                             ];
                             for (idx, (lbl, url)) in links.iter().rev().enumerate() {
                                 if idx > 0 {
-                                    ui.label(RichText::new("|").size(11.0).color(theme::p().text_muted));
+                                    ui.label(RichText::new("·").size(11.0).color(theme::p().text_muted));
                                 }
                                 if ui
                                     .add(
                                         egui::Button::new(
                                             RichText::new(*lbl)
                                                 .size(11.5)
-                                                .color(theme::p().accent_blue_pill_fg),
+                                                .color(theme::p().text_secondary),
                                         )
                                         .fill(Color32::TRANSPARENT)
                                         .stroke(Stroke::NONE),
@@ -891,7 +864,7 @@ pub fn render_home(
                             state,
                             search_w,
                             36.0,
-                            "Search Hugging Face GGUF models (gemma, deepseek, qwen, llama...)",
+                            "Search GGUF models (gemma, deepseek, qwen, llama)",
                         );
                         if !matches!(search_act, PageAction::None) {
                             action = search_act;
@@ -998,7 +971,7 @@ fn render_home_welcome_card(ui: &mut Ui, card_w: f32, compact: bool) -> PageActi
     Frame::new()
         .fill(theme::p().bg_history)
         .stroke(Stroke::new(1.0, theme::p().border))
-        .corner_radius(6.0)
+        .corner_radius(8.0)
         .inner_margin(if compact { 12.0 } else { 16.0 })
         .show(ui, |ui| {
             let col0_w = (card_w - if compact { 24.0 } else { 32.0 }).max(200.0);
@@ -1006,17 +979,12 @@ fn render_home_welcome_card(ui: &mut Ui, card_w: f32, compact: bool) -> PageActi
             ui.set_max_width(col0_w);
             ui.horizontal(|ui| {
                 ui.set_width(col0_w);
-                ui.add(icons::svg_image(
-                    Icon::Bolt,
-                    15.0,
-                    theme::p().accent_blue_pill_fg,
-                ));
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(if theme::is_classic_theme() {
-                                                "Welcome to Llama Classic!"
+                                                "Llama Classic Studio"
                                             } else {
-                                                "Welcome to Orchord!"
+                                                "Orchord Studio"
                                             })
                                             .font(theme::display_font(if col0_w < 300.0 {
                                                 15.0

@@ -5,7 +5,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -500,6 +500,7 @@ pub async fn fetch_repo_details(
         };
         let fit_status = estimate_fit(total_size, vram_total_mb, ram_total_gb);
         let shard_filenames: Vec<String> = shards.iter().map(|s| s.0.clone()).collect();
+        let shard_sizes: Vec<u64> = shards.iter().map(|s| s.1).collect();
         let download_urls: Vec<String> = shard_filenames
             .iter()
             .map(|f| format!("https://huggingface.co/{repo_id}/resolve/main/{f}?download=true"))
@@ -507,6 +508,7 @@ pub async fn fetch_repo_details(
         files.push(HfModelFile {
             label,
             shard_filenames,
+            shard_sizes,
             download_urls,
             size_bytes: total_size,
             quant,
@@ -518,6 +520,19 @@ pub async fn fetch_repo_details(
     Ok((readme, files))
 }
 
+pub fn part_path_for(dest: &Path) -> PathBuf {
+    let mut os = dest.as_os_str().to_os_string();
+    os.push(".part");
+    PathBuf::from(os)
+}
+
+fn finalize_part_file(part_path: &Path, dest: &Path) -> std::io::Result<()> {
+    if dest.exists() {
+        let _ = fs::remove_file(dest);
+    }
+    fs::rename(part_path, dest)
+}
+
 pub fn start_model_download(
     rt: &tokio::runtime::Runtime,
     tasks: Arc<Mutex<Vec<DownloadTask>>>,
@@ -525,28 +540,93 @@ pub fn start_model_download(
     repo_id: String,
     file: HfModelFile,
     models_root: String,
-) {
+) -> u64 {
     let repo_dir: PathBuf = repo_id
         .split('/')
         .fold(PathBuf::from(&models_root), |acc, seg| acc.join(seg));
 
+    // Reuse an existing matching task instead of spawning duplicate concurrent writers to the same file.
+    let mut existing_action: Option<(u64, u64, String, HfModelFile, String, Arc<tokio::sync::Mutex<()>>)> = None;
+    let mut already_active_id: Option<u64> = None;
     if let Ok(mut guard) = tasks.lock() {
-        guard.push(DownloadTask {
-            id: task_id,
-            repo_id: repo_id.clone(),
-            label: file.label.clone(),
-            total_bytes: file.size_bytes,
-            downloaded_bytes: 0,
-            speed_bps: 0.0,
-            state: DownloadState::Downloading,
-            error: None,
-            dest_dir: repo_dir.to_string_lossy().to_string(),
-            models_root: models_root.clone(),
-            file_spec: file.clone(),
-        });
+        if let Some(existing) = guard
+            .iter_mut()
+            .find(|t| t.repo_id == repo_id && t.label == file.label && t.models_root == models_root)
+        {
+            match existing.state {
+                DownloadState::Downloading => {
+                    already_active_id = Some(existing.id);
+                }
+                DownloadState::Paused | DownloadState::Failed | DownloadState::Cancelled => {
+                    existing.worker_gen = existing.worker_gen.wrapping_add(1);
+                    existing.state = DownloadState::Downloading;
+                    existing.error = None;
+                    existing.speed_bps = 0.0;
+                    existing.file_spec = file.clone();
+                    existing_action = Some((
+                        existing.id,
+                        existing.worker_gen,
+                        existing.repo_id.clone(),
+                        existing.file_spec.clone(),
+                        existing.models_root.clone(),
+                        Arc::clone(&existing.io_lock),
+                    ));
+                }
+                DownloadState::Completed => {
+                    // Verify files are actually still on disk; if user deleted them, re-download cleanly.
+                    let all_present = existing
+                        .file_spec
+                        .shard_filenames
+                        .iter()
+                        .all(|rel| PathBuf::from(&existing.dest_dir).join(rel).exists());
+                    if all_present {
+                        already_active_id = Some(existing.id);
+                    } else {
+                        existing.worker_gen = existing.worker_gen.wrapping_add(1);
+                        existing.state = DownloadState::Downloading;
+                        existing.downloaded_bytes = 0;
+                        existing.error = None;
+                        existing.speed_bps = 0.0;
+                        existing_action = Some((
+                            existing.id,
+                            existing.worker_gen,
+                            existing.repo_id.clone(),
+                            existing.file_spec.clone(),
+                            existing.models_root.clone(),
+                            Arc::clone(&existing.io_lock),
+                        ));
+                    }
+                }
+            }
+        }
+        if already_active_id.is_none() && existing_action.is_none() {
+            let mut task = DownloadTask::new(
+                task_id,
+                repo_id.clone(),
+                file.label.clone(),
+                file.size_bytes,
+                0,
+                DownloadState::Downloading,
+                None,
+                repo_dir.to_string_lossy().to_string(),
+                models_root.clone(),
+                file.clone(),
+            );
+            task.worker_gen = 1;
+            let lock = Arc::clone(&task.io_lock);
+            guard.push(task);
+            existing_action = Some((task_id, 1, repo_id, file, models_root, lock));
+        }
     }
 
-    spawn_download_worker(rt, tasks, task_id, repo_id, file, models_root);
+    if let Some(id) = already_active_id {
+        return id;
+    }
+    if let Some((tid, wgen, r, f, root, lock)) = existing_action {
+        spawn_download_worker(rt, tasks, tid, wgen, r, f, root, lock);
+        return tid;
+    }
+    task_id
 }
 
 pub fn resume_model_download(
@@ -564,16 +644,19 @@ pub fn resume_model_download(
         if task.state == DownloadState::Downloading || task.state == DownloadState::Completed {
             return;
         }
+        task.worker_gen = task.worker_gen.wrapping_add(1);
         task.state = DownloadState::Downloading;
         task.error = None;
         task.speed_bps = 0.0;
         (
+            task.worker_gen,
             task.repo_id.clone(),
             task.file_spec.clone(),
             task.models_root.clone(),
+            Arc::clone(&task.io_lock),
         )
     };
-    spawn_download_worker(rt, tasks, task_id, info.0, info.1, info.2);
+    spawn_download_worker(rt, tasks, task_id, info.0, info.1, info.2, info.3, info.4);
 }
 
 pub fn pause_model_download(tasks: &Arc<Mutex<Vec<DownloadTask>>>, task_id: u64) {
@@ -595,45 +678,68 @@ pub fn stop_model_download(tasks: &Arc<Mutex<Vec<DownloadTask>>>, task_id: u64) 
             return;
         };
         let was_downloading = t.state == DownloadState::Downloading;
+        t.worker_gen = t.worker_gen.wrapping_add(1);
         t.state = DownloadState::Cancelled;
         t.speed_bps = 0.0;
         t.error = None;
+        t.downloaded_bytes = 0;
         if was_downloading {
             None
         } else {
             Some((t.dest_dir.clone(), t.file_spec.shard_filenames.clone()))
         }
     };
-    // If paused/failed/not actively writing, remove leftover .gguf.part files immediately.
+    // If paused/failed/not actively writing, remove leftover .part files immediately.
     if let Some((dest_dir, shards)) = cleanup {
         for rel in shards {
-            let part = PathBuf::from(&dest_dir).join(rel).with_extension("gguf.part");
-            let _ = fs::remove_file(part);
+            let _ = fs::remove_file(part_path_for(&PathBuf::from(&dest_dir).join(rel)));
         }
     }
 }
 
+pub fn remove_download_task(tasks: &Arc<Mutex<Vec<DownloadTask>>>, task_id: u64) {
+    stop_model_download(tasks, task_id);
+    if let Ok(mut guard) = tasks.lock() {
+        guard.retain(|t| t.id != task_id);
+    }
+}
+
+pub fn clear_inactive_downloads(tasks: &Arc<Mutex<Vec<DownloadTask>>>) {
+    if let Ok(mut guard) = tasks.lock() {
+        guard.retain(|t| matches!(t.state, DownloadState::Downloading | DownloadState::Paused));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_download_worker(
     rt: &tokio::runtime::Runtime,
     tasks: Arc<Mutex<Vec<DownloadTask>>>,
     task_id: u64,
+    worker_gen: u64,
     repo_id: String,
     file: HfModelFile,
     models_root: String,
+    io_lock: Arc<tokio::sync::Mutex<()>>,
 ) {
     let repo_dir: PathBuf = repo_id
         .split('/')
         .fold(PathBuf::from(&models_root), |acc, seg| acc.join(seg));
 
     rt.spawn(async move {
+        // Ensure any previous worker on this task has completely flushed & closed its file handle.
+        let _io_guard = io_lock.lock().await;
+        if !worker_is_active(&tasks, task_id, worker_gen) {
+            return;
+        }
+
         let client = match reqwest::Client::builder()
-            .user_agent("LlamaClassicStudio/0.2")
-            .connect_timeout(std::time::Duration::from_secs(15))
+            .user_agent("Orchord/1.0")
+            .connect_timeout(std::time::Duration::from_secs(20))
             .build()
         {
             Ok(c) => c,
             Err(e) => {
-                mark_failed(&tasks, task_id, e.to_string());
+                mark_failed_if_gen(&tasks, task_id, worker_gen, e.to_string());
                 return;
             }
         };
@@ -641,7 +747,7 @@ fn spawn_download_worker(
         let mut pre_existing: u64 = 0;
         for rel_path in &file.shard_filenames {
             let dest = repo_dir.join(rel_path);
-            let part_path = dest.with_extension("gguf.part");
+            let part_path = part_path_for(&dest);
             if dest.exists() {
                 pre_existing += fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
             } else if part_path.exists() {
@@ -649,62 +755,131 @@ fn spawn_download_worker(
             }
         }
         let mut cumulative_done: u64 = 0;
-        let session_baseline = pre_existing;
         if pre_existing > 0
             && let Ok(mut guard) = tasks.lock()
-            && let Some(t) = guard.iter_mut().find(|x| x.id == task_id)
+            && let Some(t) = guard
+                .iter_mut()
+                .find(|x| x.id == task_id && x.worker_gen == worker_gen)
         {
             t.downloaded_bytes = pre_existing;
         }
-        let started = Instant::now();
+        let mut speed_window_start = Instant::now();
+        let mut speed_window_bytes: u64 = 0;
+        let mut ewma_speed_bps: f64 = 0.0;
 
-        for (rel_path, url) in file.shard_filenames.iter().zip(file.download_urls.iter()) {
-            let control = poll_download_control(&tasks, task_id);
-            if control == DownloadState::Paused {
-                return;
-            }
-            if control == DownloadState::Cancelled {
-                let _ = fs::remove_file(repo_dir.join(rel_path).with_extension("gguf.part"));
-                return;
+        for (shard_idx, (rel_path, url)) in file
+            .shard_filenames
+            .iter()
+            .zip(file.download_urls.iter())
+            .enumerate()
+        {
+            match poll_worker_control(&tasks, task_id, worker_gen) {
+                WorkerControl::Continue => {}
+                WorkerControl::Paused | WorkerControl::Superseded => return,
+                WorkerControl::Cancelled => {
+                    let _ = fs::remove_file(part_path_for(&repo_dir.join(rel_path)));
+                    return;
+                }
             }
 
             let dest = repo_dir.join(rel_path);
             if let Some(parent) = dest.parent()
                 && let Err(e) = fs::create_dir_all(parent)
             {
-                mark_failed(&tasks, task_id, e.to_string());
+                mark_failed_if_gen(&tasks, task_id, worker_gen, e.to_string());
                 return;
             }
-            // Skip shards already completed on disk during resume/retry
+            let expected_shard = file.shard_sizes.get(shard_idx).copied().unwrap_or(0);
+            // Skip shards already completed on disk during resume/retry.
             if dest.exists() {
-                cumulative_done += fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-                continue;
+                let len = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+                if expected_shard == 0 || len == expected_shard {
+                    cumulative_done += len;
+                    continue;
+                }
+                // Corrupt/partial final file on disk from older bug: move to .part or remove before retrying.
+                let _ = fs::remove_file(&dest);
             }
 
-            let part_path = dest.with_extension("gguf.part");
+            let part_path = part_path_for(&dest);
             let mut existing = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+            if expected_shard > 0 && existing == expected_shard {
+                if let Err(e) = finalize_part_file(&part_path, &dest) {
+                    mark_failed_if_gen(&tasks, task_id, worker_gen, e.to_string());
+                    return;
+                }
+                cumulative_done += expected_shard;
+                continue;
+            }
+            if expected_shard > 0 && existing > expected_shard {
+                let _ = fs::remove_file(&part_path);
+                existing = 0;
+            }
 
             let mut req = client.get(url);
             if existing > 0 {
                 req = req.header("Range", format!("bytes={existing}-"));
             }
 
-            let mut resp = match req.send().await {
-                Ok(r) => r,
-                Err(e) => {
-                    mark_failed(&tasks, task_id, e.to_string());
+            let mut resp = match tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                req.send(),
+            )
+            .await
+            {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    mark_failed_if_gen(&tasks, task_id, worker_gen, e.to_string());
+                    return;
+                }
+                Err(_) => {
+                    mark_failed_if_gen(
+                        &tasks,
+                        task_id,
+                        worker_gen,
+                        "Connection timed out waiting for server".to_string(),
+                    );
                     return;
                 }
             };
 
-            // If server returns 416 (e.g. .part size mismatch), restart shard cleanly from byte 0
+            // On 416, check Content-Range `bytes */TOTAL` — if `.part` ALREADY matches TOTAL, promote it instead of wiping!
             if resp.status().as_u16() == 416 && existing > 0 {
+                let server_total = resp
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.rsplit('/').next())
+                    .and_then(|n| n.trim().parse::<u64>().ok())
+                    .unwrap_or(expected_shard);
+                if server_total > 0 && existing == server_total {
+                    if let Err(e) = finalize_part_file(&part_path, &dest) {
+                        mark_failed_if_gen(&tasks, task_id, worker_gen, e.to_string());
+                        return;
+                    }
+                    cumulative_done += server_total;
+                    continue;
+                }
                 let _ = fs::remove_file(&part_path);
                 existing = 0;
-                resp = match client.get(url).send().await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        mark_failed(&tasks, task_id, e.to_string());
+                resp = match tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    client.get(url).send(),
+                )
+                .await
+                {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => {
+                        mark_failed_if_gen(&tasks, task_id, worker_gen, e.to_string());
+                        return;
+                    }
+                    Err(_) => {
+                        mark_failed_if_gen(
+                            &tasks,
+                            task_id,
+                            worker_gen,
+                            "Connection timed out waiting for server".to_string(),
+                        );
                         return;
                     }
                 };
@@ -712,8 +887,28 @@ fn spawn_download_worker(
 
             let append = resp.status().as_u16() == 206;
             if !resp.status().is_success() {
-                mark_failed(&tasks, task_id, format!("HTTP {}", resp.status()));
+                mark_failed_if_gen(
+                    &tasks,
+                    task_id,
+                    worker_gen,
+                    format!("HTTP {}", resp.status()),
+                );
                 return;
+            }
+
+            if file.shard_filenames.len() == 1
+                && let Some(clen) = resp.content_length()
+            {
+                let real_total = if append { existing + clen } else { clen };
+                if let Ok(mut guard) = tasks.lock()
+                    && let Some(t) = guard
+                        .iter_mut()
+                        .find(|x| x.id == task_id && x.worker_gen == worker_gen)
+                {
+                    if t.total_bytes == 0 {
+                        t.total_bytes = real_total;
+                    }
+                }
             }
 
             let mut file_handle = match OpenOptions::new()
@@ -725,7 +920,7 @@ fn spawn_download_worker(
             {
                 Ok(f) => f,
                 Err(e) => {
-                    mark_failed(&tasks, task_id, e.to_string());
+                    mark_failed_if_gen(&tasks, task_id, worker_gen, e.to_string());
                     return;
                 }
             };
@@ -736,52 +931,88 @@ fn spawn_download_worker(
 
             let mut stream = resp;
             loop {
-                match poll_download_control(&tasks, task_id) {
-                    DownloadState::Paused => {
+                match poll_worker_control(&tasks, task_id, worker_gen) {
+                    WorkerControl::Continue => {}
+                    WorkerControl::Paused | WorkerControl::Superseded => {
                         let _ = file_handle.flush();
                         return;
                     }
-                    DownloadState::Cancelled => {
+                    WorkerControl::Cancelled => {
                         drop(file_handle);
                         let _ = fs::remove_file(&part_path);
                         return;
                     }
-                    _ => {}
                 }
-                match stream.chunk().await {
-                    Ok(Some(chunk)) => {
+                let next_chunk = tokio::time::timeout(
+                    std::time::Duration::from_secs(45),
+                    stream.chunk(),
+                )
+                .await;
+                match next_chunk {
+                    Ok(Ok(Some(chunk))) => {
                         if let Err(e) = file_handle.write_all(&chunk) {
-                            mark_failed(&tasks, task_id, e.to_string());
+                            mark_failed_if_gen(&tasks, task_id, worker_gen, e.to_string());
                             return;
                         }
-                        cumulative_done += chunk.len() as u64;
-                        let elapsed = started.elapsed().as_secs_f64().max(0.1);
-                        let session_bytes = cumulative_done.saturating_sub(session_baseline);
+                        let chunk_len = chunk.len() as u64;
+                        cumulative_done += chunk_len;
+                        speed_window_bytes += chunk_len;
+                        let win_secs = speed_window_start.elapsed().as_secs_f64();
+                        if win_secs >= 0.35 || ewma_speed_bps == 0.0 {
+                            let inst = (speed_window_bytes as f64) / win_secs.max(0.05);
+                            ewma_speed_bps = if ewma_speed_bps == 0.0 {
+                                inst
+                            } else {
+                                ewma_speed_bps * 0.65 + inst * 0.35
+                            };
+                            if win_secs >= 0.5 {
+                                speed_window_start = Instant::now();
+                                speed_window_bytes = 0;
+                            }
+                        }
                         if let Ok(mut guard) = tasks.lock()
-                            && let Some(t) = guard.iter_mut().find(|x| x.id == task_id)
+                            && let Some(t) = guard
+                                .iter_mut()
+                                .find(|x| x.id == task_id && x.worker_gen == worker_gen)
                         {
                             t.downloaded_bytes = cumulative_done;
-                            t.speed_bps = (session_bytes as f64) / elapsed;
+                            t.speed_bps = ewma_speed_bps;
                         }
                     }
-                    Ok(None) => break,
-                    Err(e) => {
+                    Ok(Ok(None)) => break,
+                    Ok(Err(e)) => {
                         let _ = file_handle.flush();
-                        mark_failed(&tasks, task_id, e.to_string());
+                        mark_failed_if_gen(&tasks, task_id, worker_gen, e.to_string());
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = file_handle.flush();
+                        mark_failed_if_gen(
+                            &tasks,
+                            task_id,
+                            worker_gen,
+                            "Download stream stalled (45s idle timeout)".to_string(),
+                        );
                         return;
                     }
                 }
             }
 
+            if let Err(e) = file_handle.flush() {
+                mark_failed_if_gen(&tasks, task_id, worker_gen, e.to_string());
+                return;
+            }
             drop(file_handle);
-            if let Err(e) = fs::rename(&part_path, &dest) {
-                mark_failed(&tasks, task_id, e.to_string());
+            if let Err(e) = finalize_part_file(&part_path, &dest) {
+                mark_failed_if_gen(&tasks, task_id, worker_gen, e.to_string());
                 return;
             }
         }
 
         if let Ok(mut guard) = tasks.lock()
-            && let Some(t) = guard.iter_mut().find(|x| x.id == task_id)
+            && let Some(t) = guard
+                .iter_mut()
+                .find(|x| x.id == task_id && x.worker_gen == worker_gen)
             && t.state == DownloadState::Downloading
         {
             t.state = DownloadState::Completed;
@@ -791,19 +1022,51 @@ fn spawn_download_worker(
     });
 }
 
-fn poll_download_control(tasks: &Arc<Mutex<Vec<DownloadTask>>>, id: u64) -> DownloadState {
-    tasks
-        .lock()
-        .ok()
-        .and_then(|g| g.iter().find(|t| t.id == id).map(|t| t.state))
-        .unwrap_or(DownloadState::Cancelled)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerControl {
+    Continue,
+    Paused,
+    Cancelled,
+    Superseded,
 }
 
-fn mark_failed(tasks: &Arc<Mutex<Vec<DownloadTask>>>, id: u64, msg: String) {
+fn poll_worker_control(
+    tasks: &Arc<Mutex<Vec<DownloadTask>>>,
+    id: u64,
+    worker_gen: u64,
+) -> WorkerControl {
+    let Ok(guard) = tasks.lock() else {
+        return WorkerControl::Cancelled;
+    };
+    let Some(t) = guard.iter().find(|t| t.id == id) else {
+        return WorkerControl::Cancelled;
+    };
+    if t.worker_gen != worker_gen {
+        return WorkerControl::Superseded;
+    }
+    match t.state {
+        DownloadState::Downloading => WorkerControl::Continue,
+        DownloadState::Paused => WorkerControl::Paused,
+        DownloadState::Cancelled => WorkerControl::Cancelled,
+        DownloadState::Completed | DownloadState::Failed => WorkerControl::Superseded,
+    }
+}
+
+fn worker_is_active(tasks: &Arc<Mutex<Vec<DownloadTask>>>, id: u64, worker_gen: u64) -> bool {
+    poll_worker_control(tasks, id, worker_gen) == WorkerControl::Continue
+}
+
+fn mark_failed_if_gen(
+    tasks: &Arc<Mutex<Vec<DownloadTask>>>,
+    id: u64,
+    worker_gen: u64,
+    msg: String,
+) {
     if let Ok(mut g) = tasks.lock()
-        && let Some(t) = g.iter_mut().find(|t| t.id == id)
+        && let Some(t) = g.iter_mut().find(|t| t.id == id && t.worker_gen == worker_gen)
     {
         t.state = DownloadState::Failed;
+        t.speed_bps = 0.0;
         t.error = Some(msg);
     }
 }
@@ -952,6 +1215,7 @@ mod tests {
         let spec = HfModelFile {
             label: "Q4".into(),
             shard_filenames: vec!["model.gguf".into()],
+            shard_sizes: vec![11],
             download_urls: vec![format!("http://127.0.0.1:{port}/model.gguf")],
             size_bytes: 11,
             quant: "Q4_K_M".into(),
@@ -960,19 +1224,18 @@ mod tests {
         };
         {
             let mut g = tasks.lock().unwrap();
-            g.push(DownloadTask {
-                id: 1,
-                repo_id: "org/demo".into(),
-                label: "Q4".into(),
-                total_bytes: 11,
-                downloaded_bytes: 6,
-                speed_bps: 0.0,
-                state: DownloadState::Paused,
-                error: None,
-                dest_dir: repo_dir.to_string_lossy().to_string(),
-                models_root: dir.to_string_lossy().to_string(),
-                file_spec: spec.clone(),
-            });
+            g.push(DownloadTask::new(
+                1,
+                "org/demo".into(),
+                "Q4".into(),
+                11,
+                6,
+                DownloadState::Paused,
+                None,
+                repo_dir.to_string_lossy().to_string(),
+                dir.to_string_lossy().to_string(),
+                spec.clone(),
+            ));
         }
 
         // Resume paused task via Range request -> completes cleanly & merges HELLO_ + WORLD
@@ -988,32 +1251,33 @@ mod tests {
         assert_eq!(&merged, b"HELLO_WORLD");
         let _ = rt.block_on(srv);
 
-        // Verify pause & stop cleanup state transitions
-        let part2 = repo_dir.join("other.gguf.part");
+        // Verify pause, stop, dedup & .part naming cleanup
+        let part2 = part_path_for(&repo_dir.join("other.v1.5.gguf"));
+        assert_eq!(part2.file_name().unwrap().to_str().unwrap(), "other.v1.5.gguf.part");
         fs::write(&part2, b"PARTIAL").unwrap();
         {
             let mut g = tasks.lock().unwrap();
-            g.push(DownloadTask {
-                id: 2,
-                repo_id: "org/demo".into(),
-                label: "Q5".into(),
-                total_bytes: 100,
-                downloaded_bytes: 7,
-                speed_bps: 500.0,
-                state: DownloadState::Downloading,
-                error: None,
-                dest_dir: repo_dir.to_string_lossy().to_string(),
-                models_root: dir.to_string_lossy().to_string(),
-                file_spec: HfModelFile {
+            g.push(DownloadTask::new(
+                2,
+                "org/demo".into(),
+                "Q5".into(),
+                100,
+                7,
+                DownloadState::Downloading,
+                None,
+                repo_dir.to_string_lossy().to_string(),
+                dir.to_string_lossy().to_string(),
+                HfModelFile {
                     label: "Q5".into(),
-                    shard_filenames: vec!["other.gguf".into()],
-                    download_urls: vec!["http://127.0.0.1:1/other.gguf".into()],
+                    shard_filenames: vec!["other.v1.5.gguf".into()],
+                    shard_sizes: vec![100],
+                    download_urls: vec!["http://127.0.0.1:1/other.v1.5.gguf".into()],
                     size_bytes: 100,
                     quant: "Q5_K_M".into(),
                     is_mmproj: false,
                     fit_status: FitStatus::FullGpuOffload,
                 },
-            });
+            ));
         }
         pause_model_download(&tasks, 2);
         assert_eq!(tasks.lock().unwrap()[1].state, DownloadState::Paused);
@@ -1022,6 +1286,17 @@ mod tests {
         stop_model_download(&tasks, 2);
         assert_eq!(tasks.lock().unwrap()[1].state, DownloadState::Cancelled);
         assert!(!part2.exists());
+
+        // Deduplicated start_model_download returns existing task id rather than cloning
+        let returned_id = start_model_download(
+            &rt,
+            Arc::clone(&tasks),
+            99,
+            "org/demo".into(),
+            spec,
+            dir.to_string_lossy().to_string(),
+        );
+        assert_eq!(returned_id, 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

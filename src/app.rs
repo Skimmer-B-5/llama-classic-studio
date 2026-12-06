@@ -5,8 +5,9 @@ use crate::backend_updates::{
 };
 use crate::gguf::{format_bytes, infer_quant_from_name};
 use crate::hf::{
-    fetch_home_discovery, fetch_repo_details, pause_model_download, resume_model_download,
-    search_gguf_models, start_model_download, stop_model_download,
+    clear_inactive_downloads, fetch_home_discovery, fetch_repo_details, pause_model_download,
+    remove_download_task, resume_model_download, search_gguf_models, start_model_download,
+    stop_model_download,
 };
 use crate::icons::{self, Icon};
 use crate::server::{
@@ -117,7 +118,7 @@ pub struct StudioApp {
     upd_tx: mpsc::UnboundedSender<UpdateProgressMsg>,
     upd_rx: mpsc::UnboundedReceiver<UpdateProgressMsg>,
     active_abort: Option<tokio::task::AbortHandle>,
-    last_completed_downloads: usize,
+    completed_download_ids: std::collections::HashSet<u64>,
     toast: Option<(String, std::time::Instant)>,
     screenshot_out: Option<String>,
     screenshot_frames: u32,
@@ -152,6 +153,8 @@ pub struct StudioApp {
     scale_override: Option<f32>,
     prev_server_status: ServerStatus,
     auto_title_in_flight: std::collections::HashSet<String>,
+    prev_nav: NavTab,
+    nav_transition_at: Option<std::time::Instant>,
 }
 
 #[derive(Debug, Default)]
@@ -258,10 +261,14 @@ impl StudioApp {
         let mut stats = UserStatsMemory::load();
         let was_seeded = stats.seeded_from_archive;
         if !launch.story_demo {
+            let had_split = stats.total_user_words > 0 || stats.total_assistant_words > 0;
             stats.seed_from_chats_once(&chats, summaries.len());
+            stats.backfill_split_from_chats_if_needed(&chats);
+            let just_backfilled = !had_split
+                && (stats.total_user_words > 0 || stats.total_assistant_words > 0);
             if launch.screenshot_out.is_none() {
                 stats.session_count = stats.session_count.saturating_add(1);
-                if !was_seeded {
+                if !was_seeded || just_backfilled {
                     stats.save();
                 }
             }
@@ -310,7 +317,7 @@ impl StudioApp {
             upd_tx,
             upd_rx,
             active_abort: None,
-            last_completed_downloads: 0,
+            completed_download_ids: std::collections::HashSet::new(),
             toast: None,
             screenshot_out: launch.screenshot_out,
             screenshot_frames: 0,
@@ -345,6 +352,8 @@ impl StudioApp {
             scale_override: launch.scale_factor,
             prev_server_status: ServerStatus::Stopped,
             auto_title_in_flight: std::collections::HashSet::new(),
+            prev_nav: initial_nav,
+            nav_transition_at: None,
         };
 
         // Restore persisted search query, sort, filters, and cached lists immediately.
@@ -393,48 +402,50 @@ impl StudioApp {
             app.chat_ui.input_text = "She steps quietly onto the lantern gallery while rain sweeps over the bay.\nHer fingers tighten around the warm brass astrolabe.\n\"Wait,\" she breathes, glancing toward the half-open iron hatch.\n\"Someone else arrived before midnight.\"".into();
 
             if let Ok(mut dl) = app.downloads.lock() {
-                dl.push(DownloadTask {
-                    id: 901,
-                    repo_id: "bartowski/Llama-3.2-3B-Instruct-GGUF".into(),
-                    label: "Q4_K_M (2.02 GB)".into(),
-                    total_bytes: 2_020_000_000,
-                    downloaded_bytes: 610_000_000,
-                    speed_bps: 0.0,
-                    state: DownloadState::Failed,
-                    error: Some("Connection reset by peer".into()),
-                    dest_dir: app.prefs.models_dir.clone(),
-                    models_root: app.prefs.models_dir.clone(),
-                    file_spec: HfModelFile {
+                dl.push(DownloadTask::new(
+                    901,
+                    "bartowski/Llama-3.2-3B-Instruct-GGUF".into(),
+                    "Q4_K_M (2.02 GB)".into(),
+                    2_020_000_000,
+                    610_000_000,
+                    DownloadState::Failed,
+                    Some("Connection reset by peer".into()),
+                    app.prefs.models_dir.clone(),
+                    app.prefs.models_dir.clone(),
+                    HfModelFile {
                         label: "Q4_K_M".into(),
                         shard_filenames: vec!["Llama-3.2-3B-Instruct-Q4_K_M.gguf".into()],
+                        shard_sizes: vec![2_020_000_000],
                         download_urls: vec!["https://example.invalid/model.gguf".into()],
                         size_bytes: 2_020_000_000,
                         quant: "Q4_K_M".into(),
                         is_mmproj: false,
                         fit_status: FitStatus::FullGpuOffload,
                     },
-                });
-                dl.push(DownloadTask {
-                    id: 902,
-                    repo_id: "unsloth/gemma-3-4b-it-GGUF".into(),
-                    label: "Q4_K_M (2.49 GB)".into(),
-                    total_bytes: 2_490_000_000,
-                    downloaded_bytes: 1_590_000_000,
-                    speed_bps: 18_400_000.0,
-                    state: DownloadState::Downloading,
-                    error: None,
-                    dest_dir: app.prefs.models_dir.clone(),
-                    models_root: app.prefs.models_dir.clone(),
-                    file_spec: HfModelFile {
+                ));
+                let mut dl2 = DownloadTask::new(
+                    902,
+                    "unsloth/gemma-3-4b-it-GGUF".into(),
+                    "Q4_K_M (2.49 GB)".into(),
+                    2_490_000_000,
+                    1_590_000_000,
+                    DownloadState::Downloading,
+                    None,
+                    app.prefs.models_dir.clone(),
+                    app.prefs.models_dir.clone(),
+                    HfModelFile {
                         label: "Q4_K_M".into(),
                         shard_filenames: vec!["gemma-3-4b-it-Q4_K_M.gguf".into()],
+                        shard_sizes: vec![2_490_000_000],
                         download_urls: vec!["https://example.invalid/model2.gguf".into()],
                         size_bytes: 2_490_000_000,
                         quant: "Q4_K_M".into(),
                         is_mmproj: false,
                         fit_status: FitStatus::FullGpuOffload,
                     },
-                });
+                );
+                dl2.speed_bps = 18_400_000.0;
+                dl.push(dl2);
             }
             app.show_downloads_drawer = launch.open_downloads;
 
@@ -451,12 +462,20 @@ impl StudioApp {
                 22,
             );
             app.stats.observe_message_at(
-                "Whispering softly near the lantern table, keeping the lantern silver glow bright.",
+                "Whispering softly near the lantern table, keeping the lantern silver glow bright?",
                 Role::User,
                 "Moonlit Tavern",
                 true,
                 22,
             );
+            app.stats.observe_message_at(
+                "\"Stay low beneath the window arch,\" Vane murmured as amber lanternlight spilled over the brass astrolabe and rain drummed against the iron shutter.",
+                Role::Assistant,
+                "Moonlit Tavern",
+                true,
+                22,
+            );
+            app.stats.observe_generation_speed(Some(42.8));
             app.stats.observe_model_load("MN-Violet-Lotus-12B-Q3_K_M");
             app.stats.observe_model_load("gemma-3-4b-it-Q4_K_M");
         }
@@ -606,6 +625,14 @@ impl StudioApp {
             app.summaries.insert(rec.summary_id.clone(), rec);
             app.chats = vec![cont2, br1, orig, sample1, sample2];
             app.prefs.active_chat_id = "demo_orig_1".into();
+            if !launch.feature_demo {
+                app.stats = UserStatsMemory::default();
+                app.stats.total_active_secs = 14_400;
+                app.stats.session_count = 7;
+                app.stats.total_downloads_completed = 3;
+                app.stats.seed_from_chats_once(&app.chats, app.summaries.len());
+                app.stats.observe_model_load("MN-Violet-Lotus-12B-Q3_K_M");
+            }
         }
 
         if launch.open_summary {
@@ -1372,6 +1399,7 @@ impl StudioApp {
                         if let Some(content) = saved_content {
                             self.stats
                                 .observe_message(&content, Role::Assistant, &ctitle, is_cont);
+                            self.stats.observe_generation_speed(tokens_per_sec);
                             self.stats_dirty = true;
                         }
                         if should_auto_title {
@@ -2408,8 +2436,7 @@ impl StudioApp {
             }
             PageAction::DownloadFile(repo_id, file) => {
                 let id = self.next_download_id;
-                self.next_download_id += 1;
-                start_model_download(
+                let used_id = start_model_download(
                     &self.rt,
                     Arc::clone(&self.downloads),
                     id,
@@ -2417,8 +2444,14 @@ impl StudioApp {
                     file,
                     self.prefs.models_dir.clone(),
                 );
+                if used_id == id {
+                    self.next_download_id += 1;
+                    self.set_toast("Model download started");
+                } else {
+                    self.set_toast("Model download already active or resumed");
+                }
+                self.completed_download_ids.remove(&used_id);
                 self.show_downloads_drawer = true;
-                self.set_toast("Model download started");
             }
             PageAction::OpenUrl(url) => {
                 let _ = Command::new("cmd")
@@ -2955,8 +2988,16 @@ impl StudioApp {
                         let show_edge_btns = self.nav == NavTab::Chat;
                         let edge_slot_w = if show_edge_btns { 46.0 } else { 0.0 };
                         let mid_w = (avail_w - edge_slot_w * 2.0).max(160.0);
-                        let show_tel = mid_w >= 470.0;
-                        let tel_w = if show_tel { 132.0 } else { 0.0 };
+                        let has_gpu_metrics =
+                            tel.gpu_load_percent.is_some() || tel.vram_total_mb > 0.0;
+                        let show_tel = mid_w >= 520.0;
+                        let tel_w = if !show_tel {
+                            0.0
+                        } else if has_gpu_metrics {
+                            198.0
+                        } else {
+                            132.0
+                        };
                         let tel_gap = if show_tel { 12.0 } else { 0.0 };
                         let eject_w = if mid_w >= 340.0 { 104.0 } else { 88.0 };
                         let eject_gap = 10.0;
@@ -3004,15 +3045,15 @@ impl StudioApp {
                                         egui::Sense::hover(),
                                     );
                                     let p = ui.painter();
-                                    let split_x = tel_rect.left() + 68.0;
-                                    let val_x = split_x + 6.0;
+                                    let split_x = tel_rect.left() + 30.0;
+                                    let val_x = split_x + 5.0;
                                     let row1_y = tel_rect.center().y - 7.5;
                                     let row2_y = tel_rect.center().y + 7.5;
-                                    let tel_font = theme::stats_font(11.5);
+                                    let tel_font = theme::stats_font(11.0);
                                     p.text(
                                         egui::pos2(split_x, row1_y),
                                         egui::Align2::RIGHT_CENTER,
-                                        "RAM Usage",
+                                        "RAM",
                                         tel_font.clone(),
                                         theme::p().text_muted,
                                     );
@@ -3026,24 +3067,76 @@ impl StudioApp {
                                     p.text(
                                         egui::pos2(split_x, row2_y),
                                         egui::Align2::RIGHT_CENTER,
-                                        "CPU:",
+                                        "CPU",
                                         tel_font.clone(),
                                         theme::p().text_muted,
                                     );
                                     p.text(
                                         egui::pos2(val_x, row2_y),
                                         egui::Align2::LEFT_CENTER,
-                                        format!("{:.2} %", tel.cpu_percent),
-                                        tel_font,
+                                        format!("{:.1}%", tel.cpu_percent),
+                                        tel_font.clone(),
                                         theme::p().text_secondary,
                                     );
+                                    if has_gpu_metrics {
+                                        let g_split = tel_rect.left() + 132.0;
+                                        let g_val = g_split + 5.0;
+                                        let gpu_str = tel
+                                            .gpu_load_percent
+                                            .map(|u| format!("{u:.0}%"))
+                                            .unwrap_or_else(|| "--".to_string());
+                                        p.text(
+                                            egui::pos2(g_split, row1_y),
+                                            egui::Align2::RIGHT_CENTER,
+                                            "GPU",
+                                            tel_font.clone(),
+                                            theme::p().text_muted,
+                                        );
+                                        p.text(
+                                            egui::pos2(g_val, row1_y),
+                                            egui::Align2::LEFT_CENTER,
+                                            gpu_str,
+                                            tel_font.clone(),
+                                            theme::p().text_secondary,
+                                        );
+                                        let vram_str = if tel.vram_total_mb >= 1024.0 {
+                                            format!("{:.1}G", tel.vram_used_mb / 1024.0)
+                                        } else if tel.vram_total_mb > 0.0 {
+                                            format!("{:.0}M", tel.vram_used_mb)
+                                        } else {
+                                            "--".to_string()
+                                        };
+                                        p.text(
+                                            egui::pos2(g_split, row2_y),
+                                            egui::Align2::RIGHT_CENTER,
+                                            "VRAM",
+                                            tel_font.clone(),
+                                            theme::p().text_muted,
+                                        );
+                                        p.text(
+                                            egui::pos2(g_val, row2_y),
+                                            egui::Align2::LEFT_CENTER,
+                                            vram_str,
+                                            tel_font,
+                                            theme::p().text_secondary,
+                                        );
+                                    }
+                                    let gpu_name = if tel.gpu_name.is_empty() {
+                                        "System GPU".to_string()
+                                    } else {
+                                        tel.gpu_name.clone()
+                                    };
+                                    let gpu_load_lbl = tel
+                                        .gpu_load_percent
+                                        .map(|u| format!("{u:.0}%"))
+                                        .unwrap_or_else(|| "N/A".to_string());
                                     tel_resp.on_hover_text(format!(
-                                        "System RAM: {:.2} / {:.2} GB\nVRAM: {:.0} / {:.0} MB\nCPU: {:.2} %",
+                                        "RAM: {:.2} / {:.2} GB\nCPU: {:.1}%\n{gpu_name}: {gpu_load_lbl}\nVRAM: {:.0} / {:.0} MB",
                                         tel.ram_used_gb,
                                         tel.ram_total_gb,
+                                        tel.cpu_percent,
                                         tel.vram_used_mb,
-                                        tel.vram_total_mb,
-                                        tel.cpu_percent
+                                        tel.vram_total_mb
                                     ));
                                     ui.add_space(tel_gap);
                                 }
@@ -3265,6 +3358,30 @@ impl StudioApp {
         srv_logs: &[String],
         srv_err: Option<&str>,
     ) {
+        if self.nav != self.prev_nav {
+            self.prev_nav = self.nav;
+            self.nav_transition_at = if self.screenshot_out.is_some() {
+                None
+            } else {
+                Some(std::time::Instant::now())
+            };
+        }
+        let tab_opacity = if let Some(t0) = self.nav_transition_at {
+            let dt = t0.elapsed().as_secs_f32();
+            let dur = 0.14;
+            if dt >= dur {
+                self.nav_transition_at = None;
+                1.0
+            } else {
+                let p = (dt / dur).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - p).powi(3);
+                ui.ctx().request_repaint();
+                0.76 + 0.24 * ease
+            }
+        } else {
+            1.0
+        };
+
         match self.nav {
             NavTab::Chat => {
                 let narrow_chat = ui.ctx().content_rect().width() < 1160.0;
@@ -3279,18 +3396,41 @@ impl StudioApp {
                     (313.0, 295.0, 350.0)
                 };
 
-                if self.show_chats_sidebar {
-                    egui::Panel::left("chats_list_panel")
-                        .default_size(chats_default)
-                        .min_size(chats_min)
-                        .max_size(chats_max)
-                        .frame(
-                            Frame::new()
-                                .fill(theme::p().bg_history)
-                                .stroke(Stroke::new(1.0, theme::p().border))
-                                .inner_margin(8.0),
-                        )
-                        .show(ui, |ui| {
+                let ctx = ui.ctx().clone();
+                let chats_t = if self.screenshot_out.is_some() {
+                    if self.show_chats_sidebar { 1.0 } else { 0.0 }
+                } else {
+                    let lin = ctx.animate_bool_with_time(
+                        ui.make_persistent_id("anim_chats_sidebar"),
+                        self.show_chats_sidebar,
+                        0.19,
+                    );
+                    1.0 - (1.0 - lin).powi(3)
+                };
+                if chats_t > 0.02 {
+                    let mut left_panel = egui::Panel::left("chats_list_panel").frame(
+                        Frame::new()
+                            .fill(theme::p().bg_history)
+                            .stroke(Stroke::new(1.0, theme::p().border))
+                            .inner_margin(8.0),
+                    );
+                    if (chats_t - 1.0).abs() < 0.005 {
+                        left_panel = left_panel
+                            .default_size(chats_default)
+                            .min_size(chats_min)
+                            .max_size(chats_max);
+                    } else {
+                        left_panel = left_panel
+                            .exact_size((chats_default * chats_t).max(1.0))
+                            .resizable(false);
+                    }
+                    left_panel.show(ui, |ui| {
+                        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                        if chats_t > 0.14 {
+                            let alpha = ((chats_t - 0.14) / 0.86).clamp(0.0, 1.0) * tab_opacity;
+                            if alpha < 0.999 {
+                                ui.multiply_opacity(alpha);
+                            }
                             let active_id = self.prefs.active_chat_id.clone();
                             let act = render_story_chats_sidebar(
                                 ui,
@@ -3302,21 +3442,44 @@ impl StudioApp {
                             );
                             let ctx = ui.ctx().clone();
                             self.handle_chat_action(&ctx, act);
-                        });
+                        }
+                    });
                 }
 
-                if self.chat_ui.show_settings_panel {
-                    egui::Panel::right("chat_settings_panel")
-                        .default_size(settings_default)
-                        .min_size(settings_min)
-                        .max_size(settings_max)
-                        .frame(
-                            Frame::new()
-                                .fill(theme::p().bg_settings)
-                                .stroke(Stroke::new(1.0, theme::p().border))
-                                .inner_margin(10.0),
-                        )
-                        .show(ui, |ui| {
+                let settings_t = if self.screenshot_out.is_some() {
+                    if self.chat_ui.show_settings_panel { 1.0 } else { 0.0 }
+                } else {
+                    let lin = ctx.animate_bool_with_time(
+                        ui.make_persistent_id("anim_settings_sidebar"),
+                        self.chat_ui.show_settings_panel,
+                        0.19,
+                    );
+                    1.0 - (1.0 - lin).powi(3)
+                };
+                if settings_t > 0.02 {
+                    let mut right_panel = egui::Panel::right("chat_settings_panel").frame(
+                        Frame::new()
+                            .fill(theme::p().bg_settings)
+                            .stroke(Stroke::new(1.0, theme::p().border))
+                            .inner_margin(10.0),
+                    );
+                    if (settings_t - 1.0).abs() < 0.005 {
+                        right_panel = right_panel
+                            .default_size(settings_default)
+                            .min_size(settings_min)
+                            .max_size(settings_max);
+                    } else {
+                        right_panel = right_panel
+                            .exact_size((settings_default * settings_t).max(1.0))
+                            .resizable(false);
+                    }
+                    right_panel.show(ui, |ui| {
+                        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                        if settings_t > 0.14 {
+                            let alpha = ((settings_t - 0.14) / 0.86).clamp(0.0, 1.0) * tab_opacity;
+                            if alpha < 0.999 {
+                                ui.multiply_opacity(alpha);
+                            }
                             let idx = self.active_chat_index();
                             let loaded_model = self
                                 .local_models
@@ -3335,7 +3498,8 @@ impl StudioApp {
                             );
                             let ctx = ui.ctx().clone();
                             self.handle_chat_action(&ctx, act);
-                        });
+                        }
+                    });
                 }
 
                 let center_fill = if self.prefs.theme == AppTheme::OrchordMidnightBlue {
@@ -3347,6 +3511,9 @@ impl StudioApp {
                     .frame(Frame::new().fill(center_fill))
                     .show(ui, |ui| {
                         theme::paint_workspace_gradient(ui);
+                        if tab_opacity < 0.999 {
+                            ui.multiply_opacity(tab_opacity);
+                        }
                         let idx = self.active_chat_index();
                         let loaded_model = self
                             .local_models
@@ -3389,6 +3556,9 @@ impl StudioApp {
                     .frame(Frame::new().fill(fill).inner_margin(0.0))
                     .show(ui, |ui| {
                         theme::paint_workspace_gradient(ui);
+                        if tab_opacity < 0.999 {
+                            ui.multiply_opacity(tab_opacity);
+                        }
                         let act = render_home(ui, &mut self.pages_ui, tel);
                         self.handle_page_action(act);
                     });
@@ -3403,6 +3573,9 @@ impl StudioApp {
                     .frame(Frame::new().fill(fill).inner_margin(0.0))
                     .show(ui, |ui| {
                         theme::paint_workspace_gradient(ui);
+                        if tab_opacity < 0.999 {
+                            ui.multiply_opacity(tab_opacity);
+                        }
                         let act = render_search(ui, &mut self.pages_ui, tel);
                         self.handle_page_action(act);
                     });
@@ -3417,6 +3590,9 @@ impl StudioApp {
                     .frame(Frame::new().fill(fill).inner_margin(16.0))
                     .show(ui, |ui| {
                         theme::paint_workspace_gradient(ui);
+                        if tab_opacity < 0.999 {
+                            ui.multiply_opacity(tab_opacity);
+                        }
                         let models = self.local_models.clone();
                         let hist_missing = self.missing_historical_models();
                         let dir = self.prefs.models_dir.clone();
@@ -3439,9 +3615,12 @@ impl StudioApp {
                     theme::p().bg_main
                 };
                 egui::CentralPanel::default()
-                    .frame(Frame::new().fill(fill).inner_margin(14.0))
+                    .frame(Frame::new().fill(fill).inner_margin(16.0))
                     .show(ui, |ui| {
                         theme::paint_workspace_gradient(ui);
+                        if tab_opacity < 0.999 {
+                            ui.multiply_opacity(tab_opacity);
+                        }
                         let act = render_local_server(
                             ui,
                             &mut self.prefs,
@@ -3460,9 +3639,12 @@ impl StudioApp {
                     theme::p().bg_main
                 };
                 egui::CentralPanel::default()
-                    .frame(Frame::new().fill(fill).inner_margin(14.0))
+                    .frame(Frame::new().fill(fill).inner_margin(16.0))
                     .show(ui, |ui| {
                         theme::paint_workspace_gradient(ui);
+                        if tab_opacity < 0.999 {
+                            ui.multiply_opacity(tab_opacity);
+                        }
                         let models = self.local_models.clone();
                         let act = render_multi_model(ui, &mut self.pages_ui, &models);
                         self.handle_page_action(act);
@@ -3478,6 +3660,9 @@ impl StudioApp {
                     .frame(Frame::new().fill(fill).inner_margin(16.0))
                     .show(ui, |ui| {
                         theme::paint_workspace_gradient(ui);
+                        if tab_opacity < 0.999 {
+                            ui.multiply_opacity(tab_opacity);
+                        }
                         let ctx = ui.ctx().clone();
                         let models = self.local_models.clone();
                         let act = render_app_settings(
@@ -3500,14 +3685,21 @@ impl StudioApp {
                     .frame(Frame::new().fill(fill).inner_margin(16.0))
                     .show(ui, |ui| {
                         theme::paint_workspace_gradient(ui);
-                        let act =
-                            render_stats_page(ui, &self.stats, &mut self.stats_confirm_reset);
+                        if tab_opacity < 0.999 {
+                            ui.multiply_opacity(tab_opacity);
+                        }
+                        let act = render_stats_page(
+                            ui,
+                            &self.stats,
+                            &self.chats,
+                            &mut self.stats_confirm_reset,
+                        );
                         if matches!(act, StatsAction::ResetStats) {
                             self.stats = UserStatsMemory::default();
                             self.stats.seeded_from_archive = true;
                             self.stats.save();
                             self.stats_dirty = false;
-                            self.set_toast("Reset activity stats & passive memory");
+                            self.set_toast("Reset activity stats & memory");
                         }
                     });
             }
@@ -3517,9 +3709,11 @@ impl StudioApp {
     fn render_downloads_window(&mut self, ctx: &egui::Context) {
         let mut open_dl = self.show_downloads_drawer;
         let mut trigger_rescan = false;
+        let mut clear_finished = false;
         let mut pause_ids: Vec<u64> = Vec::new();
         let mut resume_ids: Vec<u64> = Vec::new();
         let mut stop_ids: Vec<u64> = Vec::new();
+        let mut remove_ids: Vec<u64> = Vec::new();
         if open_dl {
             egui::Window::new("Model Downloads")
                 .open(&mut open_dl)
@@ -3528,20 +3722,29 @@ impl StudioApp {
                 .show(ctx, |ui| {
                     if let Ok(guard) = self.downloads.lock() {
                         if guard.is_empty() {
-                            ui.label(RichText::new("No downloads yet.").color(theme::p().text_muted));
+                            ui.label(RichText::new("No downloads yet").color(theme::p().text_muted));
+                        } else if guard.iter().any(|t| !matches!(t.state, DownloadState::Downloading | DownloadState::Paused)) {
+                            ui.horizontal(|ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if theme::outline_button(ui, "Clear Finished").clicked() {
+                                        clear_finished = true;
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
                         }
                         ScrollArea::vertical().show(ui, |ui| {
                             for task in guard.iter().rev() {
                                 Frame::new()
                                     .fill(theme::p().bg_input)
                                     .stroke(Stroke::new(1.0, theme::p().border))
-                                    .corner_radius(5.0)
+                                    .corner_radius(6.0)
                                     .inner_margin(8.0)
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 RichText::new(format!(
-                                                    "{} • {}",
+                                                    "{} · {}",
                                                     task.repo_id, task.label
                                                 ))
                                                 .size(12.0)
@@ -3556,7 +3759,7 @@ impl StudioApp {
                                                 DownloadState::Paused => (
                                                     "Paused",
                                                     theme::p().accent_amber_bg,
-                                                    theme::p().accent_amber,
+                                                    theme::p().accent_amber_fg,
                                                 ),
                                                 DownloadState::Completed => (
                                                     "Completed",
@@ -3616,6 +3819,21 @@ impl StudioApp {
                                                         DownloadState::Paused | DownloadState::Failed => {
                                                             if icons::icon_button(
                                                                 ui,
+                                                                Icon::Close,
+                                                                11.0,
+                                                                [22.0, 22.0],
+                                                                theme::p().bg_panel,
+                                                                Stroke::new(1.0, theme::p().border),
+                                                                theme::p().text_muted,
+                                                                4,
+                                                            )
+                                                            .on_hover_text("Remove entry & partial file")
+                                                            .clicked()
+                                                            {
+                                                                remove_ids.push(task.id);
+                                                            }
+                                                            if icons::icon_button(
+                                                                ui,
                                                                 Icon::Stop,
                                                                 12.0,
                                                                 [24.0, 22.0],
@@ -3648,6 +3866,21 @@ impl StudioApp {
                                                         DownloadState::Cancelled => {
                                                             if icons::icon_button(
                                                                 ui,
+                                                                Icon::Close,
+                                                                11.0,
+                                                                [22.0, 22.0],
+                                                                theme::p().bg_panel,
+                                                                Stroke::new(1.0, theme::p().border),
+                                                                theme::p().text_muted,
+                                                                4,
+                                                            )
+                                                            .on_hover_text("Remove entry")
+                                                            .clicked()
+                                                            {
+                                                                remove_ids.push(task.id);
+                                                            }
+                                                            if icons::icon_button(
+                                                                ui,
                                                                 Icon::Play,
                                                                 12.0,
                                                                 [24.0, 22.0],
@@ -3663,6 +3896,21 @@ impl StudioApp {
                                                             }
                                                         }
                                                         DownloadState::Completed => {
+                                                            if icons::icon_button(
+                                                                ui,
+                                                                Icon::Close,
+                                                                11.0,
+                                                                [22.0, 22.0],
+                                                                theme::p().bg_panel,
+                                                                Stroke::new(1.0, theme::p().border),
+                                                                theme::p().text_muted,
+                                                                4,
+                                                            )
+                                                            .on_hover_text("Dismiss from download list")
+                                                            .clicked()
+                                                            {
+                                                                remove_ids.push(task.id);
+                                                            }
                                                             if ui.small_button("Folder").clicked() {
                                                                 let _ = Command::new("explorer")
                                                                     .arg(&task.dest_dir)
@@ -3676,18 +3924,35 @@ impl StudioApp {
                                                 },
                                             );
                                         });
-                                        let pct = if task.total_bytes > 0 {
-                                            (task.downloaded_bytes as f32 / task.total_bytes as f32)
-                                                .clamp(0.0, 1.0)
+                                        let (pct, bar_txt) = if task.total_bytes > 0 {
+                                            (
+                                                (task.downloaded_bytes as f32 / task.total_bytes as f32)
+                                                    .clamp(0.0, 1.0),
+                                                format!(
+                                                    "{} / {}  ({:.1} MB/s)",
+                                                    format_bytes(task.downloaded_bytes),
+                                                    format_bytes(task.total_bytes),
+                                                    task.speed_bps / (1024.0 * 1024.0)
+                                                ),
+                                            )
                                         } else {
-                                            0.0
+                                            let p = if task.state == DownloadState::Completed {
+                                                1.0
+                                            } else if task.downloaded_bytes > 0 {
+                                                0.25
+                                            } else {
+                                                0.0
+                                            };
+                                            (
+                                                p,
+                                                format!(
+                                                    "{}  ({:.1} MB/s)",
+                                                    format_bytes(task.downloaded_bytes),
+                                                    task.speed_bps / (1024.0 * 1024.0)
+                                                ),
+                                            )
                                         };
-                                        ui.add(egui::ProgressBar::new(pct).text(format!(
-                                            "{} / {}  ({:.1} MB/s)",
-                                            format_bytes(task.downloaded_bytes),
-                                            format_bytes(task.total_bytes),
-                                            task.speed_bps / (1024.0 * 1024.0)
-                                        )));
+                                        ui.add(egui::ProgressBar::new(pct).text(bar_txt));
                                         if let Some(err) = &task.error {
                                             ui.label(
                                                 RichText::new(format!("{err} — click Play to resume"))
@@ -3710,7 +3975,15 @@ impl StudioApp {
             stop_model_download(&self.downloads, id);
         }
         for id in resume_ids {
+            self.completed_download_ids.remove(&id);
             resume_model_download(&self.rt, Arc::clone(&self.downloads), id);
+        }
+        for id in remove_ids {
+            self.completed_download_ids.remove(&id);
+            remove_download_task(&self.downloads, id);
+        }
+        if clear_finished {
+            clear_inactive_downloads(&self.downloads);
         }
         if trigger_rescan {
             self.rescan_models();
@@ -3909,18 +4182,27 @@ impl eframe::App for StudioApp {
             ctx.request_repaint();
         }
 
-        let completed_now = self
-            .downloads
-            .lock()
-            .map(|g| g.iter().filter(|d| d.state == DownloadState::Completed).count())
-            .unwrap_or(0);
-        let downloading_now = self
-            .downloads
-            .lock()
-            .map(|g| g.iter().filter(|d| d.state == DownloadState::Downloading).count())
-            .unwrap_or(0);
-        if completed_now > self.last_completed_downloads {
-            self.last_completed_downloads = completed_now;
+        let mut newly_completed = false;
+        let (completed_now, downloading_now) = if let Ok(g) = self.downloads.lock() {
+            let mut comp = 0usize;
+            let mut down = 0usize;
+            for d in g.iter() {
+                match d.state {
+                    DownloadState::Completed => {
+                        comp += 1;
+                        if self.completed_download_ids.insert(d.id) {
+                            newly_completed = true;
+                        }
+                    }
+                    DownloadState::Downloading => down += 1,
+                    _ => {}
+                }
+            }
+            (comp, down)
+        } else {
+            (0, 0)
+        };
+        if newly_completed {
             self.rescan_models();
             self.stats.observe_download_completed();
             self.stats_dirty = true;
