@@ -1,10 +1,146 @@
 use crate::gguf::{estimate_fit, inspect_gguf, infer_quant_from_name, pretty_arch_badge};
 use crate::types::*;
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
+
+static RECOVERY_NOTICES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn record_recovery_notice(msg: impl Into<String>) {
+    let mut guard = RECOVERY_NOTICES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.push(msg.into());
+}
+
+pub fn take_recovery_notices() -> Vec<String> {
+    let mut guard = RECOVERY_NOTICES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::mem::take(&mut *guard)
+}
+
+pub fn bak_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".bak");
+    PathBuf::from(os)
+}
+
+pub fn tmp_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".tmp");
+    PathBuf::from(os)
+}
+
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8], verify_existing_json: bool) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let tmp = tmp_path_for(path);
+    {
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+
+    if path.exists() {
+        let should_backup = if verify_existing_json {
+            fs::read(path)
+                .ok()
+                .is_some_and(|raw| serde_json::from_slice::<serde::de::IgnoredAny>(&raw).is_ok())
+        } else {
+            fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false)
+        };
+        if should_backup {
+            let bak = bak_path_for(path);
+            let _ = fs::copy(path, &bak);
+        }
+    }
+
+    if let Err(err) = fs::rename(&tmp, path) {
+        if path.exists() && fs::remove_file(path).is_ok() {
+            fs::rename(&tmp, path)?;
+        } else {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+pub fn atomic_write_json_pretty<T: Serialize + ?Sized>(path: &Path, value: &T) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    atomic_write_bytes(path, &bytes, true)
+}
+
+pub fn atomic_write_json_compact<T: Serialize + ?Sized>(path: &Path, value: &T) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    atomic_write_bytes(path, &bytes, true)
+}
+
+pub fn load_json_with_bak_fallback<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    let bak = bak_path_for(path);
+    let label = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data file");
+
+    match fs::read_to_string(path) {
+        Ok(raw) => match serde_json::from_str::<T>(&raw) {
+            Ok(val) => Some(val),
+            Err(err) => {
+                if let Ok(bak_raw) = fs::read_to_string(&bak)
+                    && let Ok(bak_val) = serde_json::from_str::<T>(&bak_raw)
+                {
+                    record_recovery_notice(format!(
+                        "Recovered {label} from .bak after parse error ({err})"
+                    ));
+                    return Some(bak_val);
+                }
+                record_recovery_notice(format!(
+                    "Failed to load {label}: parse error ({err}) and no valid .bak"
+                ));
+                None
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok(bak_raw) = fs::read_to_string(&bak)
+                && let Ok(bak_val) = serde_json::from_str::<T>(&bak_raw)
+            {
+                record_recovery_notice(format!(
+                    "Recovered {label} from .bak (primary file missing)"
+                ));
+                return Some(bak_val);
+            }
+            None
+        }
+        Err(err) => {
+            if let Ok(bak_raw) = fs::read_to_string(&bak)
+                && let Ok(bak_val) = serde_json::from_str::<T>(&bak_raw)
+            {
+                record_recovery_notice(format!(
+                    "Recovered {label} from .bak after read error ({err})"
+                ));
+                return Some(bak_val);
+            }
+            record_recovery_notice(format!("Failed to read {label}: {err}"));
+            None
+        }
+    }
+}
 
 pub fn app_data_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA")
@@ -26,50 +162,41 @@ pub fn lm_studio_cache_dir() -> PathBuf {
 
 pub fn load_preferences() -> AppPreferences {
     let path = app_data_dir().join("preferences.json");
-    if let Ok(raw) = fs::read_to_string(&path)
-        && let Ok(prefs) = serde_json::from_str::<AppPreferences>(&raw)
-    {
-        return prefs;
-    }
-    AppPreferences::default()
+    load_json_with_bak_fallback::<AppPreferences>(&path).unwrap_or_default()
 }
 
 pub fn save_preferences(prefs: &AppPreferences) {
     let path = app_data_dir().join("preferences.json");
-    if let Ok(json) = serde_json::to_string_pretty(prefs) {
-        let _ = fs::write(path, json);
-    }
+    let _ = atomic_write_json_pretty(&path, prefs);
 }
 
 pub fn load_home_discovery_cache() -> Option<HomeDiscoveryData> {
     let path = app_data_dir().join("discovery_cache.json");
-    let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+    load_json_with_bak_fallback(&path)
 }
 
 pub fn save_home_discovery_cache(data: &HomeDiscoveryData) {
     let path = app_data_dir().join("discovery_cache.json");
-    if let Ok(json) = serde_json::to_string(data) {
-        let _ = fs::write(path, json);
-    }
+    let _ = atomic_write_json_compact(&path, data);
 }
 
 pub fn load_search_cache() -> Option<SearchCacheData> {
     let path = app_data_dir().join("search_cache.json");
-    let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+    load_json_with_bak_fallback(&path)
 }
 
 pub fn save_search_cache(data: &SearchCacheData) {
     let path = app_data_dir().join("search_cache.json");
-    if let Ok(json) = serde_json::to_string(data) {
-        let _ = fs::write(path, json);
-    }
+    let _ = atomic_write_json_compact(&path, data);
 }
 
 pub fn clear_hf_caches() {
-    let _ = fs::remove_file(app_data_dir().join("discovery_cache.json"));
-    let _ = fs::remove_file(app_data_dir().join("search_cache.json"));
+    for name in ["discovery_cache.json", "search_cache.json"] {
+        let p = app_data_dir().join(name);
+        let _ = fs::remove_file(&p);
+        let _ = fs::remove_file(bak_path_for(&p));
+        let _ = fs::remove_file(tmp_path_for(&p));
+    }
 }
 
 pub fn builtin_presets() -> Vec<PresetConfig> {
@@ -228,8 +355,7 @@ pub fn load_presets() -> Vec<PresetConfig> {
         for entry in entries.flatten() {
             let p = entry.path();
             if p.extension().and_then(|e| e.to_str()) == Some("json")
-                && let Ok(raw) = fs::read_to_string(&p)
-                && let Ok(preset) = serde_json::from_str::<PresetConfig>(&raw)
+                && let Some(preset) = load_json_with_bak_fallback::<PresetConfig>(&p)
             {
                 let key = preset.name.to_lowercase();
                 if seen.contains(&key) {
@@ -253,9 +379,7 @@ pub fn save_preset(preset: &PresetConfig) {
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
         .collect();
     let path = app_data_dir().join("presets").join(format!("{safe_stem}.json"));
-    if let Ok(json) = serde_json::to_string_pretty(preset) {
-        let _ = fs::write(path, json);
-    }
+    let _ = atomic_write_json_pretty(&path, preset);
 }
 
 pub fn save_chat(chat: &ChatSession) {
@@ -265,9 +389,7 @@ pub fn save_chat(chat: &ChatSession) {
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
         .collect();
     let path = app_data_dir().join("chats").join(format!("{safe_id}.json"));
-    if let Ok(json) = serde_json::to_string_pretty(chat) {
-        let _ = fs::write(path, json);
-    }
+    let _ = atomic_write_json_pretty(&path, chat);
 }
 
 pub fn delete_chat_file(chat_id: &str) {
@@ -276,7 +398,9 @@ pub fn delete_chat_file(chat_id: &str) {
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
         .collect();
     let path = app_data_dir().join("chats").join(format!("{safe_id}.json"));
-    let _ = fs::remove_file(path);
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(bak_path_for(&path));
+    let _ = fs::remove_file(tmp_path_for(&path));
 }
 
 pub fn load_chats() -> Vec<ChatSession> {
@@ -286,8 +410,7 @@ pub fn load_chats() -> Vec<ChatSession> {
         for entry in entries.flatten() {
             let p = entry.path();
             if p.extension().and_then(|e| e.to_str()) == Some("json")
-                && let Ok(raw) = fs::read_to_string(&p)
-                && let Ok(chat) = serde_json::from_str::<ChatSession>(&raw)
+                && let Some(chat) = load_json_with_bak_fallback::<ChatSession>(&p)
             {
                 chats.push(chat);
             }
@@ -314,19 +437,15 @@ pub fn summaries_dir_in(base: &Path) -> PathBuf {
 
 pub fn load_story_folders_from(base: &Path) -> Vec<crate::types::StoryFolder> {
     let path = story_folders_path_in(base);
-    let mut folders: Vec<crate::types::StoryFolder> = fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let mut folders: Vec<crate::types::StoryFolder> =
+        load_json_with_bak_fallback(&path).unwrap_or_default();
     folders.sort_by(|a, b| b.created_at.cmp(&a.created_at));
     folders
 }
 
 pub fn save_story_folders_to(base: &Path, folders: &[crate::types::StoryFolder]) {
     let _ = fs::create_dir_all(base);
-    if let Ok(json) = serde_json::to_string_pretty(folders) {
-        let _ = fs::write(story_folders_path_in(base), json);
-    }
+    let _ = atomic_write_json_pretty(&story_folders_path_in(base), folders);
 }
 
 pub fn load_story_folders() -> Vec<crate::types::StoryFolder> {
@@ -352,18 +471,15 @@ pub fn summary_record_path_in(base: &Path, summary_id: &str) -> PathBuf {
 }
 
 pub fn save_summary_record_to(base: &Path, record: &crate::types::ConversationSummaryRecord) {
-    if let Ok(json) = serde_json::to_string_pretty(record) {
-        let _ = fs::write(summary_record_path_in(base, &record.summary_id), json);
-    }
+    let path = summary_record_path_in(base, &record.summary_id);
+    let _ = atomic_write_json_pretty(&path, record);
 }
 
 pub fn load_summary_record_from(
     base: &Path,
     summary_id: &str,
 ) -> Option<crate::types::ConversationSummaryRecord> {
-    fs::read_to_string(summary_record_path_in(base, summary_id))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+    load_json_with_bak_fallback(&summary_record_path_in(base, summary_id))
 }
 
 pub fn load_all_summaries_from(
@@ -375,8 +491,8 @@ pub fn load_all_summaries_from(
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) == Some("json")
-                && let Ok(raw) = fs::read_to_string(&path)
-                && let Ok(rec) = serde_json::from_str::<crate::types::ConversationSummaryRecord>(&raw)
+                && let Some(rec) =
+                    load_json_with_bak_fallback::<crate::types::ConversationSummaryRecord>(&path)
             {
                 map.insert(rec.summary_id.clone(), rec);
             }
@@ -396,19 +512,15 @@ pub fn load_all_summaries(
 
 pub fn load_historical_models_from(base: &Path) -> Vec<crate::types::HistoricalModelEntry> {
     let path = base.join("historical_models.json");
-    let mut list: Vec<crate::types::HistoricalModelEntry> = fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let mut list: Vec<crate::types::HistoricalModelEntry> =
+        load_json_with_bak_fallback(&path).unwrap_or_default();
     list.sort_by(|a, b| b.last_used_at.cmp(&a.last_used_at));
     list
 }
 
 pub fn save_historical_models_to(base: &Path, entries: &[crate::types::HistoricalModelEntry]) {
     let _ = fs::create_dir_all(base);
-    if let Ok(json) = serde_json::to_string_pretty(entries) {
-        let _ = fs::write(base.join("historical_models.json"), json);
-    }
+    let _ = atomic_write_json_pretty(&base.join("historical_models.json"), entries);
 }
 
 pub fn load_historical_models() -> Vec<crate::types::HistoricalModelEntry> {

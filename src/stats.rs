@@ -377,10 +377,7 @@ impl UserStatsMemory {
 
     pub fn load_from(base: &Path) -> Self {
         let path = crate::storage::user_stats_path_in(base);
-        let mut s: Self = fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+        let mut s: Self = crate::storage::load_json_with_bak_fallback(&path).unwrap_or_default();
         s.ensure_buckets();
         s
     }
@@ -388,9 +385,7 @@ impl UserStatsMemory {
     pub fn save_to(&self, base: &Path) {
         let _ = fs::create_dir_all(base);
         let path = crate::storage::user_stats_path_in(base);
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, json);
-        }
+        let _ = crate::storage::atomic_write_json_pretty(&path, self);
     }
 
     pub fn load() -> Self {

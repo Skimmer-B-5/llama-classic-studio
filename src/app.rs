@@ -663,6 +663,11 @@ impl StudioApp {
         app.spawn_home_discovery_request();
         app.refresh_detected_backends();
 
+        let recovery_notices = crate::storage::take_recovery_notices();
+        if !recovery_notices.is_empty() {
+            app.set_toast(recovery_notices.join(" | "));
+        }
+
         app
     }
 
