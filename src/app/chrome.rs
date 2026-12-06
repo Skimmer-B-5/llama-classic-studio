@@ -1640,5 +1640,3 @@ impl StudioApp {
         }
     }
 }
-
-}
