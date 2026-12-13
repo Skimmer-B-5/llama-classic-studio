@@ -1002,7 +1002,7 @@ fn render_home_welcome_card(ui: &mut Ui, card_w: f32, compact: bool) -> PageActi
                                             RichText::new(if theme::is_classic_theme() {
                                                 "v0.2.28"
                                             } else {
-                                                "v1.0.0"
+                                                concat!("v", env!("CARGO_PKG_VERSION"))
                                             })
                                             .font(theme::stats_font(11.5))
                                             .color(theme::p().text_muted),

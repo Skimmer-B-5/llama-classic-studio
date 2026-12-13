@@ -105,6 +105,7 @@ pub enum ChatAction {
     StopGeneration,
     ContinueLast,
     RegenerateFrom(u64),
+    RegenerateFromLatestUser,
     RewriteMessageFromPrompt {
         msg_id: u64,
         instruction: String,
@@ -1161,7 +1162,7 @@ fn render_message_action_icons(
             );
             let mut close_now = false;
             let rw_popup = egui::Popup::menu(&wand_resp)
-                .width(316.0)
+                .width(320.0)
                 .gap(6.0)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .frame(
@@ -1175,7 +1176,7 @@ fn render_message_action_icons(
                             spread: 0,
                             color: theme::p().shadow_popup,
                         })
-                        .inner_margin(10.0),
+                        .inner_margin(12.0),
                 );
             let popup_open = rw_popup.is_open();
             if wand_resp.clicked() && state.rewrite_target_msg_id != Some(msg_id) {
@@ -1192,9 +1193,11 @@ fn render_message_action_icons(
             }
 
             rw_popup.show(|ui| {
-                ui.set_width(304.0);
-                ui.set_max_width(304.0);
+                let inner_w = ui.available_width().clamp(260.0, 296.0);
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
                 ui.horizontal(|ui| {
+                    ui.set_width(inner_w);
                     ui.add(icons::svg_image(
                         Icon::WandSparkles,
                         13.0,
@@ -1228,6 +1231,7 @@ fn render_message_action_icons(
                 ui.add_space(6.0);
 
                 ui.horizontal_wrapped(|ui| {
+                    ui.set_max_width(inner_w);
                     ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                     for preset in quick_rewrites {
                         let selected = state
@@ -1372,10 +1376,13 @@ fn render_message_action_icons(
                         .corner_radius(6.0)
                         .inner_margin(8.0)
                         .show(ui, |ui| {
-                            ui.set_width(284.0);
+                            let sub_w = (inner_w - 16.0).max(200.0);
+                            ui.set_width(sub_w);
+                            ui.set_max_width(sub_w);
                             ui.add(
                                 TextEdit::singleline(&mut state.new_rw_label)
-                                    .desired_width(284.0)
+                                    .desired_width(sub_w)
+                                    .margin(egui::Margin::symmetric(8, 5))
                                     .hint_text(
                                         RichText::new("Chip name (shown up to 7 chars)")
                                             .color(theme::p().text_muted.gamma_multiply(0.42)),
@@ -1384,7 +1391,8 @@ fn render_message_action_icons(
                             ui.add_space(4.0);
                             ui.add(
                                 TextEdit::singleline(&mut state.new_rw_instruction)
-                                    .desired_width(284.0)
+                                    .desired_width(sub_w)
+                                    .margin(egui::Margin::symmetric(8, 5))
                                     .hint_text(
                                         RichText::new("Rewrite instruction when clicked...")
                                             .color(theme::p().text_muted.gamma_multiply(0.42)),
@@ -1392,6 +1400,7 @@ fn render_message_action_icons(
                             );
                             ui.add_space(5.0);
                             ui.horizontal(|ui| {
+                                ui.set_width(sub_w);
                                 if ui.small_button("Cancel").clicked() {
                                     state.adding_rewrite_preset = false;
                                 }
@@ -1422,27 +1431,43 @@ fn render_message_action_icons(
                         && !i.modifiers.ctrl
                         && !i.modifiers.alt
                 });
-                let edit_resp = ui.add(
-                    TextEdit::multiline(&mut state.rewrite_instruction)
-                        .return_key(Some(egui::KeyboardShortcut::new(
-                            egui::Modifiers::SHIFT,
-                            egui::Key::Enter,
-                        )))
-                        .desired_width(304.0)
-                        .desired_rows(2)
-                        .hint_text(
-                            RichText::new("How should this reply change? (Enter to apply)")
-                                .color(theme::p().text_muted.gamma_multiply(0.40)),
-                        ),
-                );
-                if wand_resp.clicked() {
-                    edit_resp.request_focus();
-                }
+                let mut edit_has_focus = false;
+                let mut edit_clicked_req = false;
+                Frame::new()
+                    .fill(theme::p().bg_input)
+                    .stroke(Stroke::new(1.0, theme::p().border))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        let edit_w = (inner_w - 16.0).max(180.0);
+                        ui.set_width(edit_w);
+                        ui.set_max_width(edit_w);
+                        let edit_resp = ui.add(
+                            TextEdit::multiline(&mut state.rewrite_instruction)
+                                .return_key(Some(egui::KeyboardShortcut::new(
+                                    egui::Modifiers::SHIFT,
+                                    egui::Key::Enter,
+                                )))
+                                .frame(Frame::NONE)
+                                .margin(egui::Margin::ZERO)
+                                .desired_width(edit_w)
+                                .desired_rows(2)
+                                .hint_text(
+                                    RichText::new("How should this reply change? (Enter to apply)")
+                                        .color(theme::p().text_muted.gamma_multiply(0.50)),
+                                ),
+                        );
+                        if wand_resp.clicked() {
+                            edit_resp.request_focus();
+                            edit_clicked_req = true;
+                        }
+                        edit_has_focus = edit_resp.has_focus() || edit_clicked_req;
+                    });
 
                 ui.add_space(6.0);
                 let can_rewrite = !state.rewrite_instruction.trim().is_empty()
                     || state.rewrite_preset.is_some();
-                if edit_resp.has_focus() && enter_submit && can_rewrite {
+                if edit_has_focus && enter_submit && can_rewrite {
                     while state.rewrite_instruction.ends_with('\n')
                         || state.rewrite_instruction.ends_with('\r')
                     {
@@ -1458,6 +1483,7 @@ fn render_message_action_icons(
                 }
 
                 ui.horizontal(|ui| {
+                    ui.set_width(inner_w);
                     if ui.small_button("Cancel").clicked() {
                         close_now = true;
                     }
@@ -1648,21 +1674,31 @@ fn render_message_surface_and_body(
                                 }
                             }
                         });
-                        if expanded {
-                            ui.separator();
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&think_text)
-                                        .font(theme::thought_font(if theme::is_orchord_theme() {
-                                            15.5
-                                        } else {
-                                            13.0
-                                        }))
-                                        .color(theme::p().text_primary.gamma_multiply(0.70)),
-                                )
-                                .wrap()
-                                .selectable(true),
-                            );
+                        let think_t = ui.ctx().animate_bool_with_time(
+                            ui.make_persistent_id(("think_reveal_anim", chat_id, msg_id)),
+                            expanded,
+                            0.16,
+                        );
+                        if think_t > 0.02 {
+                            ui.scope(|ui| {
+                                if think_t < 0.999 {
+                                    ui.multiply_opacity(think_t);
+                                }
+                                ui.separator();
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&think_text)
+                                            .font(theme::thought_font(if theme::is_orchord_theme() {
+                                                15.5
+                                            } else {
+                                                13.0
+                                            }))
+                                            .color(theme::p().text_primary.gamma_multiply(0.70)),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
+                                );
+                            });
                         }
                     });
                 ui.add_space(6.0);
@@ -1978,13 +2014,16 @@ fn render_chat_footer(
                             });
                         } else if !is_streaming
                             && server_status == ServerStatus::Ready
-                            && let Some(last_msg) = chat.messages.last()
-                            && last_msg.role == Role::Assistant
+                            && !chat.messages.is_empty()
+                            && chat.messages.iter().any(|m| m.role == Role::User)
                         {
-                            let last_id = last_msg.id;
+                            let last_msg = chat.messages.last();
+                            let last_is_assistant =
+                                last_msg.is_some_and(|m| m.role == Role::Assistant);
+                            let last_id = last_msg.map(|m| m.id).unwrap_or(0);
+                            let approx_row_w = if last_is_assistant { 298.0 } else { 196.0 };
+                            let lead = ((comp_w - approx_row_w) * 0.5).max(0.0);
                             ui.horizontal_wrapped(|ui| {
-                                let approx_row_w = 298.0;
-                                let lead = ((comp_w - approx_row_w) * 0.5).max(0.0);
                                 if lead > 0.0 {
                                     ui.add_space(lead);
                                 }
@@ -2001,41 +2040,50 @@ fn render_chat_footer(
                                     theme::p().accent_amber,
                                     4,
                                 )
-                                .clicked()
-                                {
-                                    action = ChatAction::RegenerateFrom(last_id);
-                                }
-                                if icons::icon_text_button(
-                                    ui,
-                                    Icon::Continue,
-                                    "Continue",
-                                    14.0,
-                                    12.0,
-                                    [90.0, 26.0],
-                                    theme::p().bg_input,
-                                    Stroke::new(1.0, theme::p().border),
-                                    theme::p().text_primary,
-                                    theme::p().accent_blue_pill_fg,
-                                    4,
+                                .on_hover_text(
+                                    "Regenerate AI response based on the most recent user message",
                                 )
                                 .clicked()
+                                {
+                                    action = if last_is_assistant {
+                                        ChatAction::RegenerateFrom(last_id)
+                                    } else {
+                                        ChatAction::RegenerateFromLatestUser
+                                    };
+                                }
+                                if last_is_assistant
+                                    && icons::icon_text_button(
+                                        ui,
+                                        Icon::Continue,
+                                        "Continue",
+                                        14.0,
+                                        12.0,
+                                        [90.0, 26.0],
+                                        theme::p().bg_input,
+                                        Stroke::new(1.0, theme::p().border),
+                                        theme::p().text_primary,
+                                        theme::p().accent_blue_pill_fg,
+                                        4,
+                                    )
+                                    .clicked()
                                 {
                                     action = ChatAction::ContinueLast;
                                 }
-                                if icons::icon_text_button(
-                                    ui,
-                                    Icon::Branch,
-                                    "Branch",
-                                    14.0,
-                                    12.0,
-                                    [84.0, 26.0],
-                                    theme::p().bg_input,
-                                    Stroke::new(1.0, theme::p().border),
-                                    theme::p().text_primary,
-                                    theme::p().text_secondary,
-                                    4,
-                                )
-                                .clicked()
+                                if last_id > 0
+                                    && icons::icon_text_button(
+                                        ui,
+                                        Icon::Branch,
+                                        "Branch",
+                                        14.0,
+                                        12.0,
+                                        [84.0, 26.0],
+                                        theme::p().bg_input,
+                                        Stroke::new(1.0, theme::p().border),
+                                        theme::p().text_primary,
+                                        theme::p().text_secondary,
+                                        4,
+                                    )
+                                    .clicked()
                                 {
                                     action = ChatAction::BranchFromMessage(last_id);
                                 }
@@ -2118,330 +2166,413 @@ fn render_chat_composer(
     state: &mut ChatUiState,
 ) -> ChatAction {
     let mut action = ChatAction::None;
+    const CTRL_H: f32 = 40.0;
+    const FRAME_PAD_X: i8 = 10;
+    const FRAME_PAD_Y: i8 = 8;
+
     let compact = comp_w < 460.0;
     let role_w = if compact { 52.0 } else { 84.0 };
-    let att_w = if compact { 30.0 } else { 38.0 };
-    let send_w = if compact { 64.0 } else { 86.0 };
+    let att_w = if compact { 30.0 } else { 40.0 };
+    let send_w = if compact { 64.0 } else { 88.0 };
     let gap = if compact { 5.0 } else { 6.0 };
     let input_outer_w = (comp_w - role_w - att_w - send_w - gap * 3.0).max(80.0);
 
-    ui.with_layout(Layout::left_to_right(Align::BOTTOM), |ui| {
-        ui.spacing_mut().item_spacing.x = gap;
+    let show_full_tok = input_outer_w >= 210.0;
+    let show_short_tok = !show_full_tok && input_outer_w >= 145.0;
+    let tok_reserve = if show_full_tok {
+        86.0
+    } else if show_short_tok {
+        40.0
+    } else {
+        0.0
+    };
+    let inner_w = (input_outer_w - (FRAME_PAD_X as f32) * 2.0).max(60.0);
+    let inner_gap = if tok_reserve > 0.0 { 6.0 } else { 0.0 };
+    let text_w = (inner_w - tok_reserve - inner_gap).max(48.0);
 
-        let role_lbl = match (state.input_role, compact) {
-            (Role::Assistant, true) => "ASST",
-            (Role::Assistant, false) => "ASSISTANT",
-            _ => "USER",
-        };
-        let role_bg = if state.input_role == Role::Assistant {
-            theme::p().accent_purple_bg
+    let hint = if server_status != ServerStatus::Ready && state.input_role == Role::User {
+        if text_w < 190.0 {
+            "Reload model"
         } else {
-            theme::p().bg_input
-        };
-        if ui
-            .add_sized(
-                [role_w, 38.0],
-                egui::Button::new(
-                    RichText::new(role_lbl)
-                        .size(if compact { 11.0 } else { 12.0 })
-                        .color(theme::p().text_primary),
-                )
-                .fill(role_bg)
-                .stroke(Stroke::new(1.0, theme::p().border))
-                .corner_radius(5.0),
-            )
-            .on_hover_text("Click to toggle between USER and ASSISTANT prefill roles")
-            .clicked()
-        {
-            state.input_role = match state.input_role {
-                Role::User => Role::Assistant,
-                _ => Role::User,
-            };
+            "Reload the model to continue"
         }
-
-        if icons::icon_button(
-            ui,
-            Icon::Attach,
-            16.0,
-            [att_w, 38.0],
-            theme::p().bg_input,
-            Stroke::new(1.0, theme::p().border),
-            theme::p().text_secondary,
-            5,
-        )
-        .on_hover_text("Attach image for Vision / VL models")
-        .clicked()
-            && let Some(paths) = rfd::FileDialog::new()
-                .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
-                .pick_files()
-        {
-            for p in paths {
-                if let Some(att) = attach_image_from_path(&p) {
-                    state.pending_attachments.push(att);
-                }
-            }
+    } else if state.input_role == Role::Assistant {
+        if text_w < 190.0 {
+            "Prefill"
+        } else {
+            "Prefill assistant response"
         }
+    } else if text_w < 170.0 {
+        "Message"
+    } else {
+        "Message model"
+    };
 
-        let composer_stroke = if theme::is_claude_theme() {
-            Stroke::new(1.1, theme::p().accent_purple_border)
-        } else if theme::is_orchord_theme() {
-            Stroke::new(1.0, theme::p().border_strong)
-        } else {
-            Stroke::new(1.0, theme::p().border)
-        };
-        let composer_corner = if theme::is_classic_theme() { 5.0 } else { 8.0 };
-        let composer_margin = if theme::is_classic_theme() {
-            egui::Margin::symmetric(8, 7)
-        } else {
-            egui::Margin::symmetric(10, 7)
-        };
-        Frame::new()
-            .fill(theme::p().bg_input)
-            .stroke(composer_stroke)
-            .corner_radius(composer_corner)
-            .inner_margin(composer_margin)
-            .show(ui, |ui| {
-                let inner_w = (input_outer_w - 20.0).max(60.0);
-                ui.set_min_size(vec2(inner_w, 24.0));
-                ui.set_max_width(inner_w);
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let show_full_tok = input_outer_w >= 210.0;
-                    let show_short_tok = !show_full_tok && input_outer_w >= 145.0;
-                    let tok_reserve = if show_full_tok {
-                        78.0
-                    } else if show_short_tok {
-                        36.0
-                    } else {
-                        0.0
-                    };
-                    let text_w = (inner_w - tok_reserve - 6.0).max(48.0);
-                    let hint = if server_status != ServerStatus::Ready
-                        && state.input_role == Role::User
-                    {
-                        if text_w < 190.0 {
-                            "Reload model"
-                        } else {
-                            "Reload the model to continue"
-                        }
-                    } else if state.input_role == Role::Assistant {
-                        if text_w < 190.0 {
-                            "Prefill"
-                        } else {
-                            "Prefill assistant response"
-                        }
-                    } else if text_w < 170.0 {
-                        "Message"
-                    } else {
-                        "Message model"
-                    };
-                    let composer_id = ui.make_persistent_id("chat_composer_input");
-                    let can_autofocus = !ui.ctx().memory(|m| m.focused().is_some())
-                        && state.editing_msg.is_none()
-                        && state.rewrite_target_msg_id.is_none();
-                    if can_autofocus {
-                        let typed_chars: String = ui.ctx().input(|i| {
-                            let mut buf = String::new();
-                            if !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command {
-                                for ev in &i.events {
-                                    if let egui::Event::Text(t) | egui::Event::Paste(t) = ev {
-                                        buf.push_str(t);
-                                    }
-                                }
-                            }
-                            buf
-                        });
-                        let bksp = ui.ctx().input(|i| i.key_pressed(egui::Key::Backspace));
-                        if !typed_chars.is_empty() || bksp {
-                            if !typed_chars.is_empty() {
-                                state.input_text.push_str(&typed_chars);
-                            }
-                            if bksp && !state.input_text.is_empty() {
-                                state.input_text.pop();
-                            }
-                            ui.ctx().memory_mut(|m| m.request_focus(composer_id));
-                            let end_char = state.input_text.chars().count();
-                            if let Some(mut tstate) = egui::TextEdit::load_state(ui.ctx(), composer_id)
-                            {
-                                tstate.cursor.set_char_range(Some(
-                                    egui::text::CCursorRange::one(egui::text::CCursor::new(
-                                        end_char,
-                                    )),
-                                ));
-                                tstate.store(ui.ctx(), composer_id);
-                            }
-                        }
-                    }
+    // Match the exact Body font TextEdit uses so height measurement is 1:1 (eliminates generation flicker).
+    let body_font = egui::TextStyle::Body.resolve(ui.style());
+    let row_h = ui.fonts_mut(|f| f.row_height(&body_font));
+    let galley = ui.fonts_mut(|f| {
+        let mut job = egui::text::LayoutJob::simple(
+            if state.input_text.is_empty() {
+                hint.to_string()
+            } else {
+                state.input_text.clone()
+            },
+            body_font.clone(),
+            theme::p().text_primary,
+            text_w,
+        );
+        job.wrap.break_anywhere = false;
+        f.layout_job(job)
+    });
+    let min_inner_h = CTRL_H - (FRAME_PAD_Y as f32) * 2.0;
+    let trailing_line = if state.input_text.ends_with('\n') {
+        row_h
+    } else {
+        0.0
+    };
+    let text_h = (galley.size().y + trailing_line).max(row_h);
+    let max_composer_h = (ui.ctx().content_rect().height() * 0.34).clamp(110.0, 260.0);
+    let target_inner_h = text_h.clamp(min_inner_h, max_composer_h);
+    let row_h_total = (target_inner_h + (FRAME_PAD_Y as f32) * 2.0).max(CTRL_H);
 
-                    let enter_send = ui.input(|i| {
-                        i.key_pressed(egui::Key::Enter)
-                            && !i.modifiers.shift
-                            && !i.modifiers.ctrl
-                            && !i.modifiers.alt
-                    });
-                    let mut enter_triggered = false;
-                    let max_composer_h =
-                        (ui.ctx().content_rect().height() * 0.34).clamp(110.0, 260.0);
-                    let shift_return = Some(egui::KeyboardShortcut::new(
-                        egui::Modifiers::SHIFT,
-                        egui::Key::Enter,
-                    ));
+    // Pre-allocate exact row height so all 4 controls align bottom-to-bottom cleanly even as the box grows upward.
+    ui.allocate_ui_with_layout(
+        vec2(comp_w, row_h_total),
+        Layout::left_to_right(Align::BOTTOM),
+        |ui| {
+            ui.set_min_height(row_h_total);
+            ui.spacing_mut().item_spacing.x = gap;
+            let saved_btn_pad = ui.spacing().button_padding;
+            ui.spacing_mut().button_padding = vec2(8.0, 6.0);
 
-                    // Measure natural wrapped height so the input box grows UPWARD line-by-line
-                    // cleanly and only introduces a scrollbar once content exceeds `max_composer_h`.
-                    let galley = ui.fonts_mut(|f| {
-                        let mut job = egui::text::LayoutJob::simple(
-                            if state.input_text.is_empty() {
-                                hint.to_string()
-                            } else {
-                                state.input_text.clone()
-                            },
-                            egui::FontId::proportional(13.5),
-                            theme::p().text_primary,
-                            text_w,
-                        );
-                        job.wrap.break_anywhere = false;
-                        f.layout_job(job)
-                    });
-                    let natural_h = (galley.size().y + 4.0).max(20.0);
-
-                    let mut edit_focused = false;
-                    if natural_h <= max_composer_h {
-                        let edit_resp = ui.add_sized(
-                            vec2(text_w, natural_h),
-                            TextEdit::multiline(&mut state.input_text)
-                                .id(composer_id)
-                                .return_key(shift_return)
-                                .hint_text(hint)
-                                .frame(Frame::NONE)
-                                .desired_width(text_w)
-                                .desired_rows(1),
-                        );
-                        edit_focused = edit_resp.has_focus();
-                    } else {
-                        ScrollArea::vertical()
-                            .id_salt("composer_input_scroll")
-                            .min_scrolled_height(max_composer_h)
-                            .max_height(max_composer_h)
-                            .max_width(text_w)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                let edit_resp = ui.add(
-                                    TextEdit::multiline(&mut state.input_text)
-                                        .id(composer_id)
-                                        .return_key(shift_return)
-                                        .hint_text(hint)
-                                        .frame(Frame::NONE)
-                                        .desired_width(text_w)
-                                        .desired_rows(1),
-                                );
-                                edit_focused = edit_resp.has_focus();
-                            });
-                    }
-                    if enter_send
-                        && !is_streaming
-                        && (edit_focused || (can_autofocus && !state.input_text.trim().is_empty()))
-                    {
-                        enter_triggered = true;
-                    }
-                    if enter_triggered {
-                        if state.input_text.trim().eq_ignore_ascii_case("/claude") {
-                            state.input_text.clear();
-                            action = ChatAction::ToggleClaudeEasterEgg;
-                        } else {
-                            action = ChatAction::SendOrAppend;
-                        }
-                    }
-
-                    if show_full_tok {
-                        let tok_str = if server_status != ServerStatus::Ready {
-                            "n/a tokens".to_string()
-                        } else if state.last_tokenized_input == state.input_text
-                            && let Some(exact) = state.accurate_input_tokens
-                        {
-                            format!("{exact} tokens")
-                        } else {
-                            format!("~{} tokens", estimate_tokens(&state.input_text))
-                        };
-                        ui.label(RichText::new(tok_str).size(11.0).color(theme::p().text_muted));
-                        ui.add(icons::svg_image(Icon::Info, 12.0, theme::p().text_muted));
-                    } else if show_short_tok {
-                        let tok_str = if server_status != ServerStatus::Ready {
-                            "n/a".to_string()
-                        } else if state.last_tokenized_input == state.input_text
-                            && let Some(exact) = state.accurate_input_tokens
-                        {
-                            format!("{exact}t")
-                        } else {
-                            format!("~{}t", estimate_tokens(&state.input_text))
-                        };
-                        ui.label(RichText::new(tok_str).size(10.5).color(theme::p().text_muted));
-                    }
-                });
-            });
-
-        let btn_corner = if theme::is_claude_theme() { 7 } else { 5 };
-        if is_streaming {
-            if icons::icon_text_button(
-                ui,
-                Icon::Stop,
-                "Stop",
-                15.0,
-                12.0,
-                [send_w, 38.0],
-                theme::p().accent_red,
-                Stroke::NONE,
-                theme::p().text_on_accent,
-                theme::p().text_on_accent,
-                btn_corner,
-            )
-            .clicked()
-            {
-                action = ChatAction::StopGeneration;
-            }
-        } else {
-            let ready = server_status == ServerStatus::Ready || state.input_role == Role::Assistant;
-            let lbl = match (state.input_role, compact) {
-                (Role::Assistant, true) => "Add",
-                (Role::Assistant, false) => "Append",
-                _ => "Send",
+            let role_lbl = match (state.input_role, compact) {
+                (Role::Assistant, true) => "ASST",
+                (Role::Assistant, false) => "ASSISTANT",
+                _ => "USER",
             };
-            let fill = if ready {
-                theme::p().accent_blue
+            let role_bg = if state.input_role == Role::Assistant {
+                theme::p().accent_purple_bg
             } else {
                 theme::p().bg_input
             };
-            let stroke = if ready {
-                Stroke::new(1.0, theme::p().accent_blue_hover)
+            ui.allocate_ui_with_layout(
+                vec2(role_w, CTRL_H),
+                Layout::centered_and_justified(egui::Direction::LeftToRight),
+                |ui| {
+                    let role_btn = egui::Button::new(
+                        RichText::new(role_lbl)
+                            .size(if compact { 11.0 } else { 12.0 })
+                            .color(theme::p().text_primary),
+                    )
+                    .fill(role_bg)
+                    .stroke(Stroke::new(1.0, theme::p().border))
+                    .corner_radius(5.0)
+                    .min_size(vec2(role_w, CTRL_H));
+                    if ui
+                        .add(role_btn)
+                        .on_hover_text("Click to toggle between USER and ASSISTANT prefill roles")
+                        .clicked()
+                    {
+                        state.input_role = match state.input_role {
+                            Role::User => Role::Assistant,
+                            _ => Role::User,
+                        };
+                    }
+                },
+            );
+
+            ui.allocate_ui_with_layout(
+                vec2(att_w, CTRL_H),
+                Layout::centered_and_justified(egui::Direction::LeftToRight),
+                |ui| {
+                    if icons::icon_button(
+                        ui,
+                        Icon::Attach,
+                        16.0,
+                        [att_w, CTRL_H],
+                        theme::p().bg_input,
+                        Stroke::new(1.0, theme::p().border),
+                        theme::p().text_secondary,
+                        5,
+                    )
+                    .on_hover_text("Attach image for Vision / VL models")
+                    .clicked()
+                        && let Some(paths) = rfd::FileDialog::new()
+                            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
+                            .pick_files()
+                    {
+                        for p in paths {
+                            if let Some(att) = attach_image_from_path(&p) {
+                                state.pending_attachments.push(att);
+                            }
+                        }
+                    }
+                },
+            );
+
+            let composer_stroke = if theme::is_claude_theme() {
+                Stroke::new(1.1, theme::p().accent_purple_border)
+            } else if theme::is_orchord_theme() {
+                Stroke::new(1.0, theme::p().border_strong)
             } else {
                 Stroke::new(1.0, theme::p().border)
             };
-            let send_fg = if ready {
-                theme::p().text_on_accent
-            } else {
-                theme::p().text_muted
-            };
-            ui.add_enabled_ui(ready, |ui| {
-                if icons::icon_text_button(
-                    ui,
-                    Icon::Send,
-                    lbl,
-                    14.0,
-                    12.0,
-                    [send_w, 38.0],
-                    fill,
-                    stroke,
-                    send_fg,
-                    send_fg,
-                    btn_corner,
-                )
-                .clicked()
-                {
-                    action = ChatAction::SendOrAppend;
-                }
-            });
-        }
-    });
+            let composer_corner = if theme::is_classic_theme() { 5.0 } else { 8.0 };
+            let composer_margin = egui::Margin::symmetric(FRAME_PAD_X, FRAME_PAD_Y);
+            Frame::new()
+                .fill(theme::p().bg_input)
+                .stroke(composer_stroke)
+                .corner_radius(composer_corner)
+                .inner_margin(composer_margin)
+                .show(ui, |ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(inner_w, target_inner_h),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = inner_gap;
+                            let composer_id = ui.make_persistent_id("chat_composer_input");
+                            let can_autofocus = !ui.ctx().memory(|m| m.focused().is_some())
+                                && state.editing_msg.is_none()
+                                && state.rewrite_target_msg_id.is_none();
+                            if can_autofocus {
+                                let typed_chars: String = ui.ctx().input(|i| {
+                                    let mut buf = String::new();
+                                    if !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command {
+                                        for ev in &i.events {
+                                            if let egui::Event::Text(t) | egui::Event::Paste(t) =
+                                                ev
+                                            {
+                                                buf.push_str(t);
+                                            }
+                                        }
+                                    }
+                                    buf
+                                });
+                                let bksp = ui.ctx().input(|i| i.key_pressed(egui::Key::Backspace));
+                                if !typed_chars.is_empty() || bksp {
+                                    if !typed_chars.is_empty() {
+                                        state.input_text.push_str(&typed_chars);
+                                    }
+                                    if bksp && !state.input_text.is_empty() {
+                                        state.input_text.pop();
+                                    }
+                                    ui.ctx().memory_mut(|m| m.request_focus(composer_id));
+                                    let end_char = state.input_text.chars().count();
+                                    if let Some(mut tstate) =
+                                        egui::TextEdit::load_state(ui.ctx(), composer_id)
+                                    {
+                                        tstate.cursor.set_char_range(Some(
+                                            egui::text::CCursorRange::one(
+                                                egui::text::CCursor::new(end_char),
+                                            ),
+                                        ));
+                                        tstate.store(ui.ctx(), composer_id);
+                                    }
+                                }
+                            }
+
+                            let enter_send = ui.input(|i| {
+                                i.key_pressed(egui::Key::Enter)
+                                    && !i.modifiers.shift
+                                    && !i.modifiers.ctrl
+                                    && !i.modifiers.alt
+                            });
+                            let shift_return = Some(egui::KeyboardShortcut::new(
+                                egui::Modifiers::SHIFT,
+                                egui::Key::Enter,
+                            ));
+
+                            let mut edit_focused = false;
+                            ui.allocate_ui_with_layout(
+                                vec2(text_w, target_inner_h),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ScrollArea::vertical()
+                                        .id_salt("composer_input_scroll")
+                                        .scroll_bar_visibility(if text_h > max_composer_h {
+                                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+                                        } else {
+                                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+                                        })
+                                        .min_scrolled_height(target_inner_h)
+                                        .max_height(target_inner_h)
+                                        .max_width(text_w)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            let top_pad =
+                                                ((target_inner_h - text_h) * 0.5).max(0.0);
+                                            if top_pad > 0.5 {
+                                                ui.add_space(top_pad);
+                                            }
+                                            let edit_resp = ui.add(
+                                                TextEdit::multiline(&mut state.input_text)
+                                                    .id(composer_id)
+                                                    .font(egui::TextStyle::Body)
+                                                    .return_key(shift_return)
+                                                    .hint_text(
+                                                        RichText::new(hint).color(
+                                                            theme::p()
+                                                                .text_muted
+                                                                .gamma_multiply(0.55),
+                                                        ),
+                                                    )
+                                                    .frame(Frame::NONE)
+                                                    .margin(egui::Margin::ZERO)
+                                                    .desired_width(text_w)
+                                                    .desired_rows(1),
+                                            );
+                                            edit_focused = edit_resp.has_focus();
+                                        });
+                                },
+                            );
+
+                            if enter_send
+                                && !is_streaming
+                                && (edit_focused
+                                    || (can_autofocus && !state.input_text.trim().is_empty()))
+                            {
+                                if state.input_text.trim().eq_ignore_ascii_case("/claude") {
+                                    state.input_text.clear();
+                                    action = ChatAction::ToggleClaudeEasterEgg;
+                                } else {
+                                    action = ChatAction::SendOrAppend;
+                                }
+                            }
+
+                            if show_full_tok {
+                                ui.allocate_ui_with_layout(
+                                    vec2(tok_reserve, target_inner_h),
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.add(icons::svg_image(
+                                            Icon::Info,
+                                            12.0,
+                                            theme::p().text_muted,
+                                        ))
+                                        .on_hover_text(
+                                            "Input draft token count (live quantized via /tokenize when server is ready)",
+                                        );
+                                        let tok_str = if server_status != ServerStatus::Ready {
+                                            "n/a tokens".to_string()
+                                        } else if state.last_tokenized_input == state.input_text
+                                            && let Some(exact) = state.accurate_input_tokens
+                                        {
+                                            format!("{exact} tokens")
+                                        } else {
+                                            format!("~{} tokens", estimate_tokens(&state.input_text))
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(tok_str)
+                                                    .size(11.0)
+                                                    .color(theme::p().text_muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                            } else if show_short_tok {
+                                ui.allocate_ui_with_layout(
+                                    vec2(tok_reserve, target_inner_h),
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        let tok_str = if server_status != ServerStatus::Ready {
+                                            "n/a".to_string()
+                                        } else if state.last_tokenized_input == state.input_text
+                                            && let Some(exact) = state.accurate_input_tokens
+                                        {
+                                            format!("{exact}t")
+                                        } else {
+                                            format!("~{}t", estimate_tokens(&state.input_text))
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(tok_str)
+                                                    .size(10.5)
+                                                    .color(theme::p().text_muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                            }
+                        },
+                    );
+                });
+
+            let btn_corner = if theme::is_claude_theme() { 7 } else { 5 };
+            ui.allocate_ui_with_layout(
+                vec2(send_w, CTRL_H),
+                Layout::centered_and_justified(egui::Direction::LeftToRight),
+                |ui| {
+                    if is_streaming {
+                        if icons::icon_text_button(
+                            ui,
+                            Icon::Stop,
+                            "Stop",
+                            15.0,
+                            12.0,
+                            [send_w, CTRL_H],
+                            theme::p().accent_red,
+                            Stroke::NONE,
+                            theme::p().text_on_accent,
+                            theme::p().text_on_accent,
+                            btn_corner,
+                        )
+                        .clicked()
+                        {
+                            action = ChatAction::StopGeneration;
+                        }
+                    } else {
+                        let ready =
+                            server_status == ServerStatus::Ready || state.input_role == Role::Assistant;
+                        let lbl = match (state.input_role, compact) {
+                            (Role::Assistant, true) => "Add",
+                            (Role::Assistant, false) => "Append",
+                            _ => "Send",
+                        };
+                        let fill = if ready {
+                            theme::p().accent_blue
+                        } else {
+                            theme::p().bg_input
+                        };
+                        let stroke = if ready {
+                            Stroke::new(1.0, theme::p().accent_blue_hover)
+                        } else {
+                            Stroke::new(1.0, theme::p().border)
+                        };
+                        let send_fg = if ready {
+                            theme::p().text_on_accent
+                        } else {
+                            theme::p().text_muted
+                        };
+                        ui.add_enabled_ui(ready, |ui| {
+                            if icons::icon_text_button(
+                                ui,
+                                Icon::Send,
+                                lbl,
+                                14.0,
+                                12.0,
+                                [send_w, CTRL_H],
+                                fill,
+                                stroke,
+                                send_fg,
+                                send_fg,
+                                btn_corner,
+                            )
+                            .clicked()
+                            {
+                                action = ChatAction::SendOrAppend;
+                            }
+                        });
+                    }
+                },
+            );
+            ui.spacing_mut().button_padding = saved_btn_pad;
+        },
+    );
 
     action
 }

@@ -44,7 +44,8 @@
 - **Atomic Persistence:** Every JSON settings, chat, summary, preset, and stats write stages to a temp file, flushes with `sync_all`, preserves a `.bak` of the last good file, and falls back to `.bak` on parse failure with a non-blocking toast notice.
 - **Backends on Demand:** Detects NVIDIA CUDA, Vulkan, or CPU on first run and downloads only `llama-server` with SHA-256 verification and automatic rollback if a backend isn't already installed.
 - **Hardware Telemetry:** Queries GPU load and VRAM in-process via NVML (`nvml-wrapper`), falling back to `nvidia-smi` or Windows `typeperf` when needed.
-- **Stats & Passive Memory (`NavTab::Stats`):** Lightweight local tracking for hours spent, frequent words, themes, favorite workflows, and models loaded.
+- **Stats & Passive Memory (`NavTab::Stats`):** Lightweight local tracking for hours spent, frequent non-speaker words, recurring & similar phrase clusters, themes, favorite workflows, and models loaded.
+- **Hover Guidance & Smooth Motion:** Directional increase/decrease tooltips across parameters, aligned composer & rewrite controls, always-available Regenerate from the latest user turn, single-slot Flash Attention memory tuning (`-np 1 -fit off`), and eased sidebar/drawer transitions.
 
 ---
 

@@ -286,10 +286,12 @@ impl StudioApp {
         let was_seeded = stats.seeded_from_archive;
         if !launch.story_demo {
             let had_split = stats.total_user_words > 0 || stats.total_assistant_words > 0;
+            let prev_extract_ver = stats.stats_extract_version;
             stats.seed_from_chats_once(&chats, summaries.len());
             stats.backfill_split_from_chats_if_needed(&chats);
-            let just_backfilled = !had_split
-                && (stats.total_user_words > 0 || stats.total_assistant_words > 0);
+            let just_backfilled = (!had_split
+                && (stats.total_user_words > 0 || stats.total_assistant_words > 0))
+                || stats.stats_extract_version > prev_extract_ver;
             if launch.screenshot_out.is_none() {
                 stats.session_count = stats.session_count.saturating_add(1);
                 if !was_seeded || just_backfilled {

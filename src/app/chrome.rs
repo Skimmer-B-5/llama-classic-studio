@@ -209,10 +209,25 @@ impl StudioApp {
                                     .color(theme::p().text_secondary),
                             );
                         } else if let Some((msg, when)) = &self.toast
-                            && when.elapsed().as_secs() < 6
+                            && when.elapsed().as_secs_f32() < 6.0
                         {
+                            let age = when.elapsed().as_secs_f32();
+                            let fade = if age < 0.16 {
+                                (age / 0.16).clamp(0.0, 1.0)
+                            } else if age > 5.5 {
+                                ((6.0 - age) / 0.5).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            if age < 0.16 || age > 5.5 {
+                                ui.ctx().request_repaint();
+                            }
                             ui.separator();
-                            ui.label(RichText::new(msg).size(11.0).color(theme::p().accent_green));
+                            ui.label(
+                                RichText::new(msg)
+                                    .size(11.0)
+                                    .color(theme::p().accent_green.gamma_multiply(fade)),
+                            );
                         }
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -288,7 +303,7 @@ impl StudioApp {
                         RichText::new(if theme::is_classic_theme() {
                             "0.2.28"
                         } else {
-                            "1.0.0"
+                            env!("CARGO_PKG_VERSION")
                         })
                         .font(theme::stats_font(10.5))
                         .color(theme::p().text_muted),
@@ -727,7 +742,7 @@ impl StudioApp {
         }
         let tab_opacity = if let Some(t0) = self.nav_transition_at {
             let dt = t0.elapsed().as_secs_f32();
-            let dur = 0.14;
+            let dur = 0.18;
             if dt >= dur {
                 self.nav_transition_at = None;
                 1.0
@@ -735,7 +750,7 @@ impl StudioApp {
                 let p = (dt / dur).clamp(0.0, 1.0);
                 let ease = 1.0 - (1.0 - p).powi(3);
                 ui.ctx().request_repaint();
-                0.76 + 0.24 * ease
+                0.70 + 0.30 * ease
             }
         } else {
             1.0
@@ -762,18 +777,19 @@ impl StudioApp {
                     let lin = ctx.animate_bool_with_time(
                         ui.make_persistent_id("anim_chats_sidebar"),
                         self.show_chats_sidebar,
-                        0.19,
+                        0.22,
                     );
                     1.0 - (1.0 - lin).powi(3)
                 };
-                if chats_t > 0.02 {
+                if chats_t > 0.008 {
                     let mut left_panel = egui::Panel::left("chats_list_panel").frame(
                         Frame::new()
                             .fill(theme::p().bg_history)
                             .stroke(Stroke::new(1.0, theme::p().border))
                             .inner_margin(8.0),
                     );
-                    if (chats_t - 1.0).abs() < 0.005 {
+                    let settled_left = (chats_t - 1.0).abs() < 0.005;
+                    if settled_left {
                         left_panel = left_panel
                             .default_size(chats_default)
                             .min_size(chats_min)
@@ -785,22 +801,40 @@ impl StudioApp {
                     }
                     left_panel.show(ui, |ui| {
                         ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
-                        if chats_t > 0.14 {
-                            let alpha = ((chats_t - 0.14) / 0.86).clamp(0.0, 1.0) * tab_opacity;
+                        if chats_t > 0.08 {
+                            let alpha = ((chats_t - 0.08) / 0.92).clamp(0.0, 1.0) * tab_opacity;
                             if alpha < 0.999 {
                                 ui.multiply_opacity(alpha);
                             }
-                            let active_id = self.prefs.active_chat_id.clone();
-                            let act = render_story_chats_sidebar(
-                                ui,
-                                &mut self.chats,
-                                &self.story_folders,
-                                &self.summaries,
-                                &active_id,
-                                &mut self.sidebar_story_ui,
-                            );
-                            let ctx = ui.ctx().clone();
-                            self.handle_chat_action(&ctx, act);
+                            let draw_inner = |ui: &mut egui::Ui, this: &mut StudioApp| {
+                                let active_id = this.prefs.active_chat_id.clone();
+                                let act = render_story_chats_sidebar(
+                                    ui,
+                                    &mut this.chats,
+                                    &this.story_folders,
+                                    &this.summaries,
+                                    &active_id,
+                                    &mut this.sidebar_story_ui,
+                                );
+                                let ctx = ui.ctx().clone();
+                                this.handle_chat_action(&ctx, act);
+                            };
+                            if settled_left {
+                                draw_inner(ui, self);
+                            } else {
+                                // Lock content width during slide animation to prevent text reflow/jitter.
+                                let full_inner_w = (chats_default - 16.0).max(140.0);
+                                let slide_shift = (1.0 - chats_t) * full_inner_w;
+                                let rect = egui::Rect::from_min_size(
+                                    egui::pos2(ui.max_rect().left() - slide_shift, ui.max_rect().top()),
+                                    egui::vec2(full_inner_w, ui.available_height().max(40.0)),
+                                );
+                                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                                    ui.set_width(full_inner_w);
+                                    ui.set_max_width(full_inner_w);
+                                    draw_inner(ui, self);
+                                });
+                            }
                         }
                     });
                 }
@@ -811,18 +845,19 @@ impl StudioApp {
                     let lin = ctx.animate_bool_with_time(
                         ui.make_persistent_id("anim_settings_sidebar"),
                         self.chat_ui.show_settings_panel,
-                        0.19,
+                        0.22,
                     );
                     1.0 - (1.0 - lin).powi(3)
                 };
-                if settings_t > 0.02 {
+                if settings_t > 0.008 {
                     let mut right_panel = egui::Panel::right("chat_settings_panel").frame(
                         Frame::new()
                             .fill(theme::p().bg_settings)
                             .stroke(Stroke::new(1.0, theme::p().border))
                             .inner_margin(10.0),
                     );
-                    if (settings_t - 1.0).abs() < 0.005 {
+                    let settled_right = (settings_t - 1.0).abs() < 0.005;
+                    if settled_right {
                         right_panel = right_panel
                             .default_size(settings_default)
                             .min_size(settings_min)
@@ -834,29 +869,46 @@ impl StudioApp {
                     }
                     right_panel.show(ui, |ui| {
                         ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
-                        if settings_t > 0.14 {
-                            let alpha = ((settings_t - 0.14) / 0.86).clamp(0.0, 1.0) * tab_opacity;
+                        if settings_t > 0.08 {
+                            let alpha = ((settings_t - 0.08) / 0.92).clamp(0.0, 1.0) * tab_opacity;
                             if alpha < 0.999 {
                                 ui.multiply_opacity(alpha);
                             }
-                            let idx = self.active_chat_index();
-                            let loaded_model = self
-                                .local_models
-                                .iter()
-                                .find(|m| m.path == loaded_path)
-                                .cloned();
-                            let presets = Arc::clone(&self.presets);
-                            let all_models = Arc::clone(&self.local_models);
-                            let act = render_settings_panel(
-                                ui,
-                                &mut self.chats[idx],
-                                &presets,
-                                loaded_model.as_ref(),
-                                &all_models,
-                                &mut self.chat_ui,
-                            );
-                            let ctx = ui.ctx().clone();
-                            self.handle_chat_action(&ctx, act);
+                            let draw_inner = |ui: &mut egui::Ui, this: &mut StudioApp| {
+                                let idx = this.active_chat_index();
+                                let loaded_model = this
+                                    .local_models
+                                    .iter()
+                                    .find(|m| m.path == loaded_path)
+                                    .cloned();
+                                let presets = Arc::clone(&this.presets);
+                                let all_models = Arc::clone(&this.local_models);
+                                let act = render_settings_panel(
+                                    ui,
+                                    &mut this.chats[idx],
+                                    &presets,
+                                    loaded_model.as_ref(),
+                                    &all_models,
+                                    &mut this.chat_ui,
+                                );
+                                let ctx = ui.ctx().clone();
+                                this.handle_chat_action(&ctx, act);
+                            };
+                            if settled_right {
+                                draw_inner(ui, self);
+                            } else {
+                                // Lock content width during right-sidebar glide so controls never squish mid-slide.
+                                let full_inner_w = (settings_default - 20.0).max(180.0);
+                                let rect = egui::Rect::from_min_size(
+                                    ui.max_rect().min,
+                                    egui::vec2(full_inner_w, ui.available_height().max(40.0)),
+                                );
+                                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                                    ui.set_width(full_inner_w);
+                                    ui.set_max_width(full_inner_w);
+                                    draw_inner(ui, self);
+                                });
+                            }
                         }
                     });
                 }
@@ -1056,6 +1108,7 @@ impl StudioApp {
                         if matches!(act, StatsAction::ResetStats) {
                             self.stats = UserStatsMemory::default();
                             self.stats.seeded_from_archive = true;
+                            self.stats.mark_current_extract_version();
                             self.stats.save();
                             self.stats_dirty = false;
                             self.set_toast("Reset activity stats & memory");
@@ -1066,19 +1119,33 @@ impl StudioApp {
     }
 
     pub(super) fn render_downloads_window(&mut self, ctx: &egui::Context) {
-        let mut open_dl = self.show_downloads_drawer;
+        let dl_t = if self.screenshot_out.is_some() {
+            if self.show_downloads_drawer { 1.0 } else { 0.0 }
+        } else {
+            let lin = ctx.animate_bool_with_time(
+                egui::Id::NULL.with("anim_downloads_drawer"),
+                self.show_downloads_drawer,
+                0.18,
+            );
+            1.0 - (1.0 - lin).powi(3)
+        };
         let mut trigger_rescan = false;
         let mut clear_finished = false;
         let mut pause_ids: Vec<u64> = Vec::new();
         let mut resume_ids: Vec<u64> = Vec::new();
         let mut stop_ids: Vec<u64> = Vec::new();
         let mut remove_ids: Vec<u64> = Vec::new();
-        if open_dl {
+        if dl_t > 0.03 {
+            let mut win_open = true;
+            let slide_y = -44.0 + (1.0 - dl_t) * 18.0;
             egui::Window::new("Model Downloads")
-                .open(&mut open_dl)
+                .open(&mut win_open)
                 .default_size([560.0, 300.0])
-                .anchor(egui::Align2::LEFT_BOTTOM, [56.0, -44.0])
+                .anchor(egui::Align2::LEFT_BOTTOM, [56.0, slide_y])
                 .show(ctx, |ui| {
+                    if dl_t < 0.999 {
+                        ui.multiply_opacity(dl_t);
+                    }
                     let guard = self.downloads.lock();
                     if guard.is_empty() {
                             ui.label(RichText::new("No downloads yet").color(theme::p().text_muted));
@@ -1324,8 +1391,10 @@ impl StudioApp {
                             }
                         });
                 });
+            if !win_open {
+                self.show_downloads_drawer = false;
+            }
         }
-        self.show_downloads_drawer = open_dl;
         for id in pause_ids {
             pause_model_download(&self.downloads, id);
         }

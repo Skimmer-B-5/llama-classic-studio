@@ -673,30 +673,40 @@ pub fn render_story_chats_sidebar(
                             },
                         );
 
-                        if !folder.collapsed {
-                            ui.add_space(4.0);
-                            if folder_members.is_empty() {
-                                ui.label(
-                                    RichText::new("Empty folder — click folder icon on any chat to move here")
-                                        .size(10.5)
-                                        .color(theme::p().text_muted),
-                                );
-                            }
-                            for member in folder_members {
-                                let child_act = render_sidebar_chat_row(
-                                    ui,
-                                    member,
-                                    folders,
-                                    active_chat_id,
-                                    summaries.get(member.latest_summary_id.as_deref().unwrap_or("")),
-                                    &title_by_id,
-                                    sidebar_ui,
-                                    true,
-                                );
-                                if !matches!(child_act, ChatAction::None) {
-                                    action = child_act;
+                        let folder_t = ui.ctx().animate_bool_with_time(
+                            ui.make_persistent_id(("story_folder_anim", &folder.id)),
+                            !folder.collapsed,
+                            0.16,
+                        );
+                        if folder_t > 0.02 {
+                            ui.scope(|ui| {
+                                if folder_t < 0.999 {
+                                    ui.multiply_opacity(folder_t);
                                 }
-                            }
+                                ui.add_space(4.0);
+                                if folder_members.is_empty() {
+                                    ui.label(
+                                        RichText::new("Empty folder — click folder icon on any chat to move here")
+                                            .size(10.5)
+                                            .color(theme::p().text_muted),
+                                    );
+                                }
+                                for member in folder_members {
+                                    let child_act = render_sidebar_chat_row(
+                                        ui,
+                                        member,
+                                        folders,
+                                        active_chat_id,
+                                        summaries.get(member.latest_summary_id.as_deref().unwrap_or("")),
+                                        &title_by_id,
+                                        sidebar_ui,
+                                        true,
+                                    );
+                                    if !matches!(child_act, ChatAction::None) {
+                                        action = child_act;
+                                    }
+                                }
+                            });
                         }
                     });
                     ui.add_space(5.0);

@@ -369,21 +369,29 @@ fn render_tab_body(
                 );
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Host").size(12.0).color(theme::p().text_secondary));
+                    ui.label(RichText::new("Host").size(12.0).color(theme::p().text_secondary))
+                        .on_hover_text("Bind address for local llama-server (127.0.0.1 = local machine only; 0.0.0.0 = expose on LAN).");
                     if ui
                         .add(egui::TextEdit::singleline(&mut prefs.server_host).desired_width(140.0))
+                        .on_hover_text("Server listen IP/hostname. Keep 127.0.0.1 for private local use.")
                         .changed()
                     {
                         action = SettingsAction::SavePrefs;
                     }
-                    ui.label(RichText::new("Port").size(12.0).color(theme::p().text_secondary));
+                    ui.label(RichText::new("Port").size(12.0).color(theme::p().text_secondary))
+                        .on_hover_text("TCP port for local llama-server HTTP API.");
                     if ui
                         .add(egui::DragValue::new(&mut prefs.server_port).range(1024..=65535))
+                        .on_hover_text("Server listen port (1024-65535). Change if 1234 conflicts with another local tool.")
                         .changed()
                     {
                         action = SettingsAction::SavePrefs;
                     }
-                    if ui.checkbox(&mut prefs.server_cors, "Enable CORS (*)").changed() {
+                    if ui
+                        .checkbox(&mut prefs.server_cors, "Enable CORS (*)")
+                        .on_hover_text("Enable: allows external web apps/extensions on localhost to call this server; Disable: blocks browser cross-origin access.")
+                        .changed()
+                    {
                         action = SettingsAction::SavePrefs;
                     }
                 });
@@ -588,13 +596,15 @@ fn render_tab_body(
                                 RichText::new("Chat Font Size")
                                     .size(12.5)
                                     .color(theme::p().text_primary),
-                            );
+                            )
+                            .on_hover_text("Base reading size for user & AI messages. Increase: larger, easier-to-read text; Decrease: fits more conversation on screen.");
                             if ui
                                 .add(
                                     egui::Slider::new(&mut prefs.chat_font_size, 13.0..=24.0)
                                         .step_by(0.5)
                                         .show_value(false),
                                 )
+                                .on_hover_text("Increase: larger prose font size (up to 24 px); Decrease: tighter, higher information density (down to 13 px).")
                                 .changed()
                             {
                                 typo_changed = true;
@@ -610,7 +620,8 @@ fn render_tab_body(
                                 RichText::new("Line Spacing")
                                     .size(12.5)
                                     .color(theme::p().text_primary),
-                            );
+                            )
+                            .on_hover_text("Vertical line-height multiplier. Increase: more generous breathing room between lines; Decrease: tighter compact paragraphs.");
                             if ui
                                 .add(
                                     egui::Slider::new(
@@ -620,6 +631,7 @@ fn render_tab_body(
                                     .step_by(0.05)
                                     .show_value(false),
                                 )
+                                .on_hover_text("Increase: adds vertical line spacing up to 2.10x; Decrease: tightens line spacing down to 1.25x.")
                                 .changed()
                             {
                                 typo_changed = true;
@@ -1020,7 +1032,7 @@ fn render_tab_body(
                         }
                     }
                     ui.label(
-                        RichText::new("Orchord v1.0.0")
+                        RichText::new(concat!("Orchord v", env!("CARGO_PKG_VERSION")))
                             .font(theme::display_font(19.0))
                             .color(theme::p().heading_fg),
                     );
