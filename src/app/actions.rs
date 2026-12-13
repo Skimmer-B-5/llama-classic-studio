@@ -1349,37 +1349,165 @@ impl StudioApp {
                     return;
                 }
                 if let Some(pos) = self.chats[idx].messages.iter().position(|m| m.id == msg_id) {
-                    self.chats[idx].messages.truncate(pos + 1);
-                    let snapshot = {
-                        let mut c = self.chats[idx].clone();
-                        c.messages.truncate(pos);
-                        c
-                    };
-                    let now = chrono::Utc::now().timestamp_millis();
-                    self.chats[idx].messages[pos].versions.push(MessageVersion {
-                        content: String::new(),
-                        reasoning: None,
-                        attachments: Vec::new(),
-                        tokens_per_sec: None,
-                        ttft_secs: None,
-                        gen_secs: None,
-                        stop_reason: None,
-                        created_at: now,
-                    });
-                    let last_ver = self.chats[idx].messages[pos].versions.len() - 1;
-                    self.chats[idx].messages[pos].selected_version = last_ver;
-                    save_chat(&self.chats[idx]);
+                    if self.chats[idx].messages[pos].role == Role::User {
+                        self.chats[idx].messages.truncate(pos + 1);
+                        let snapshot = self.chats[idx].clone();
+                        let asst_id =
+                            self.chats[idx].messages.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+                        let now = chrono::Utc::now().timestamp_millis();
+                        self.chats[idx].messages.push(ChatMessage {
+                            id: asst_id,
+                            role: Role::Assistant,
+                            versions: vec![MessageVersion {
+                                content: String::new(),
+                                reasoning: None,
+                                attachments: Vec::new(),
+                                tokens_per_sec: None,
+                                ttft_secs: None,
+                                gen_secs: None,
+                                stop_reason: None,
+                                created_at: now,
+                            }],
+                            selected_version: 0,
+                        });
+                        save_chat(&self.chats[idx]);
+                        self.chat_ui.scroll_to_bottom = true;
+                        let abort = stream_chat_completion(
+                            &self.rt,
+                            self.prefs.server_host.clone(),
+                            self.prefs.server_port,
+                            snapshot,
+                            asst_id,
+                            false,
+                            self.stream_tx.clone(),
+                        );
+                        self.active_abort = Some(abort);
+                    } else {
+                        self.chats[idx].messages.truncate(pos + 1);
+                        let snapshot = {
+                            let mut c = self.chats[idx].clone();
+                            c.messages.truncate(pos);
+                            c
+                        };
+                        let now = chrono::Utc::now().timestamp_millis();
+                        self.chats[idx].messages[pos].versions.push(MessageVersion {
+                            content: String::new(),
+                            reasoning: None,
+                            attachments: Vec::new(),
+                            tokens_per_sec: None,
+                            ttft_secs: None,
+                            gen_secs: None,
+                            stop_reason: None,
+                            created_at: now,
+                        });
+                        let last_ver = self.chats[idx].messages[pos].versions.len() - 1;
+                        self.chats[idx].messages[pos].selected_version = last_ver;
+                        save_chat(&self.chats[idx]);
+                        self.chat_ui.scroll_to_bottom = true;
 
-                    let abort = stream_chat_completion(
-                        &self.rt,
-                        self.prefs.server_host.clone(),
-                        self.prefs.server_port,
-                        snapshot,
-                        msg_id,
-                        false,
-                        self.stream_tx.clone(),
-                    );
-                    self.active_abort = Some(abort);
+                        let abort = stream_chat_completion(
+                            &self.rt,
+                            self.prefs.server_host.clone(),
+                            self.prefs.server_port,
+                            snapshot,
+                            msg_id,
+                            false,
+                            self.stream_tx.clone(),
+                        );
+                        self.active_abort = Some(abort);
+                    }
+                }
+            }
+            ChatAction::RegenerateFromLatestUser => {
+                let idx = self.active_chat_index();
+                if let Err(err) = crate::server::validate_structured_output(
+                    self.chats[idx].inference_params.structured_output_mode,
+                    &self.chats[idx].inference_params.structured_output_spec,
+                ) {
+                    self.set_toast(err);
+                    return;
+                }
+                if let Some(last_user_pos) = self.chats[idx]
+                    .messages
+                    .iter()
+                    .rposition(|m| m.role == Role::User)
+                {
+                    let next_pos = last_user_pos + 1;
+                    if let Some(existing_asst) = self.chats[idx]
+                        .messages
+                        .get(next_pos)
+                        .filter(|m| m.role == Role::Assistant)
+                    {
+                        let target_id = existing_asst.id;
+                        self.chats[idx].messages.truncate(next_pos + 1);
+                        let snapshot = {
+                            let mut c = self.chats[idx].clone();
+                            c.messages.truncate(next_pos);
+                            c
+                        };
+                        let now = chrono::Utc::now().timestamp_millis();
+                        self.chats[idx].messages[next_pos]
+                            .versions
+                            .push(MessageVersion {
+                                content: String::new(),
+                                reasoning: None,
+                                attachments: Vec::new(),
+                                tokens_per_sec: None,
+                                ttft_secs: None,
+                                gen_secs: None,
+                                stop_reason: None,
+                                created_at: now,
+                            });
+                        let last_ver = self.chats[idx].messages[next_pos].versions.len() - 1;
+                        self.chats[idx].messages[next_pos].selected_version = last_ver;
+                        save_chat(&self.chats[idx]);
+                        self.chat_ui.scroll_to_bottom = true;
+
+                        let abort = stream_chat_completion(
+                            &self.rt,
+                            self.prefs.server_host.clone(),
+                            self.prefs.server_port,
+                            snapshot,
+                            target_id,
+                            false,
+                            self.stream_tx.clone(),
+                        );
+                        self.active_abort = Some(abort);
+                    } else {
+                        self.chats[idx].messages.truncate(next_pos);
+                        let snapshot = self.chats[idx].clone();
+                        let asst_id =
+                            self.chats[idx].messages.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+                        let now = chrono::Utc::now().timestamp_millis();
+                        self.chats[idx].messages.push(ChatMessage {
+                            id: asst_id,
+                            role: Role::Assistant,
+                            versions: vec![MessageVersion {
+                                content: String::new(),
+                                reasoning: None,
+                                attachments: Vec::new(),
+                                tokens_per_sec: None,
+                                ttft_secs: None,
+                                gen_secs: None,
+                                stop_reason: None,
+                                created_at: now,
+                            }],
+                            selected_version: 0,
+                        });
+                        save_chat(&self.chats[idx]);
+                        self.chat_ui.scroll_to_bottom = true;
+
+                        let abort = stream_chat_completion(
+                            &self.rt,
+                            self.prefs.server_host.clone(),
+                            self.prefs.server_port,
+                            snapshot,
+                            asst_id,
+                            false,
+                            self.stream_tx.clone(),
+                        );
+                        self.active_abort = Some(abort);
+                    }
                 }
             }
             ChatAction::RewriteMessageFromPrompt {

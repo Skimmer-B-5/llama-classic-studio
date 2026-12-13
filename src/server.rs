@@ -75,20 +75,27 @@ impl Default for ServerHandle {
 
 fn parse_loading_stage(line: &str) -> Option<String> {
     let lower = line.to_ascii_lowercase();
-    if lower.contains("main: model loaded") || lower.contains("server is listening") {
-        return Some("Model loaded, warming up...".to_string());
+    if lower.contains("model loaded")
+        || lower.contains("server is listening")
+        || lower.contains("listening on http")
+    {
+        return Some("Model loaded, finalizing...".to_string());
     }
     if lower.contains("load_tensors:") && lower.contains("offload") {
         let trimmed = line.split("load_tensors:").nth(1).unwrap_or(line).trim();
         return Some(trimmed.to_string());
     }
-    if lower.contains("assigned to device") {
-        if let Some(pos) = lower.find("layer") {
-            let sub = line[pos..].trim();
-            return Some(format!("Loading {sub}"));
-        }
+    if lower.contains("assigned to device")
+        && let Some(pos) = lower.find("layer")
+    {
+        let sub = line[pos..].trim();
+        return Some(format!("Loading {sub}"));
     }
-    if lower.contains("llama_context:") || lower.contains("kv_cache") || lower.contains("allocating") {
+    if lower.contains("sched_reserve:") {
+        return Some("Reserving compute buffers...".to_string());
+    }
+    if lower.contains("llama_context:") || lower.contains("kv_cache") || lower.contains("allocating")
+    {
         return Some("Allocating KV cache & context...".to_string());
     }
     if lower.contains("llama_model_load") || lower.contains("llm_load_print_meta") {
@@ -190,6 +197,12 @@ pub fn build_server_args(
         load.n_ubatch.max(32).to_string(),
         "-t".to_string(),
         inf.n_threads.max(1).to_string(),
+        // Single active conversation slot avoids llama-server's default 4x KV-cache allocation
+        // and prevents multi-slot VRAM oversubscription that forces Flash Attention to disable.
+        "-np".to_string(),
+        "1".to_string(),
+        "-fit".to_string(),
+        "off".to_string(),
         "--flash-attn".to_string(),
         load.flash_attn.as_cli().to_string(),
         "--cache-type-k".to_string(),
@@ -1133,6 +1146,8 @@ mod tests {
         let inf = InferenceParams::default();
         let args = build_server_args(&model, &load, &inf, "127.0.0.1", 1234, true);
 
+        assert!(args.windows(2).any(|w| w == ["-np", "1"]));
+        assert!(args.windows(2).any(|w| w == ["-fit", "off"]));
         assert!(args.windows(2).any(|w| w == ["--flash-attn", "on"]));
         assert!(args.windows(2).any(|w| w == ["--cache-type-k", "q8_0"]));
         assert!(args.windows(2).any(|w| w == ["--cache-type-v", "q4_0"]));

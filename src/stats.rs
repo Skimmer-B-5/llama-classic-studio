@@ -3,12 +3,23 @@ use crate::types::{ChatSession, Role};
 use chrono::Timelike;
 use egui::{vec2, Align, Frame, Layout, RichText, ScrollArea, Stroke, Ui};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
 const MAX_TRACKED_WORDS: usize = 400;
 const PRUNE_THRESHOLD_WORDS: usize = 650;
+const MAX_TRACKED_PHRASES: usize = 220;
+const PRUNE_THRESHOLD_PHRASES: usize = 360;
+const STATS_EXTRACT_VERSION: u8 = 2;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PhraseCluster {
+    pub display: String,
+    pub total: u64,
+    pub variants: BTreeMap<String, u64>,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -42,6 +53,10 @@ pub struct UserStatsMemory {
     pub word_counts: HashMap<String, u64>,
     pub user_word_counts: HashMap<String, u64>,
     pub ai_word_counts: HashMap<String, u64>,
+    pub user_phrase_buckets: HashMap<String, PhraseCluster>,
+    pub ai_phrase_buckets: HashMap<String, PhraseCluster>,
+    pub detected_speaker_names: HashSet<String>,
+    pub stats_extract_version: u8,
     pub theme_counts: BTreeMap<String, u64>,
     pub activity_counts: BTreeMap<String, u64>,
     pub model_usage: BTreeMap<String, ModelUsageEntry>,
@@ -73,6 +88,11 @@ impl Default for UserStatsMemory {
             word_counts: HashMap::new(),
             user_word_counts: HashMap::new(),
             ai_word_counts: HashMap::new(),
+            user_phrase_buckets: HashMap::new(),
+            ai_phrase_buckets: HashMap::new(),
+            detected_speaker_names: HashSet::new(),
+            // Keep 0 in Default so serde(default) detects legacy v0/v1 JSON files and upgrades cleanly.
+            stats_extract_version: 0,
             theme_counts: BTreeMap::new(),
             activity_counts: BTreeMap::new(),
             model_usage: BTreeMap::new(),
@@ -201,10 +221,44 @@ fn is_stopword(w: &str) -> bool {
             | "aren"
             | "can't"
             | "won't"
+            | "don't"
+            | "doesn't"
+            | "didn't"
+            | "isn't"
+            | "wasn't"
+            | "weren't"
+            | "aren't"
+            | "couldn't"
+            | "wouldn't"
+            | "shouldn't"
+            | "haven't"
+            | "hasn't"
+            | "hadn't"
+            | "she's"
+            | "he's"
+            | "we're"
+            | "they're"
+            | "you've"
+            | "i've"
+            | "we've"
+            | "they've"
+            | "i'll"
+            | "you'll"
+            | "she'll"
+            | "he'll"
+            | "i'd"
+            | "you'd"
+            | "she'd"
+            | "he'd"
+            | "there's"
+            | "here's"
+            | "what's"
+            | "who's"
             | "i'm"
             | "you're"
             | "it's"
             | "that's"
+            | "now"
     )
 }
 
@@ -288,38 +342,280 @@ fn classify_theme_keywords(lower: &str) -> Vec<&'static str> {
     hits
 }
 
+fn strip_speaker_prefix_line<'a>(
+    line: &'a str,
+    detected_speakers: &mut HashSet<String>,
+) -> &'a str {
+    let trimmed = line.trim_start();
+    // Examine a short prefix at the start of the line for roleplay/dialogue labels like `Ram:` or `Geetanjali:`
+    let bytes = trimmed.as_bytes();
+    let max_scan = bytes.len().min(36);
+    let mut colon_pos = None;
+    for (idx, &b) in bytes[..max_scan].iter().enumerate() {
+        if b == b':' {
+            // Skip URL schemes (`http://`) and numeric timestamps (`12:30`)
+            let next_b = bytes.get(idx + 1).copied();
+            let prev_b = idx.checked_sub(1).and_then(|p| bytes.get(p)).copied();
+            if next_b == Some(b'/')
+                || (prev_b.is_some_and(|c| c.is_ascii_digit())
+                    && next_b.is_some_and(|c| c.is_ascii_digit()))
+            {
+                break;
+            }
+            colon_pos = Some(idx);
+            break;
+        }
+        if matches!(b, b'.' | b'!' | b'?' | b';' | b',' | b'\n') {
+            break;
+        }
+    }
+
+    let Some(cpos) = colon_pos else {
+        return line;
+    };
+    let raw_label = trimmed[..cpos]
+        .trim_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '*' | '_' | '[' | ']' | '"' | '\'' | '`' | '-' | '>')
+        });
+    if raw_label.is_empty() || raw_label.len() > 28 {
+        return line;
+    }
+
+    let words: Vec<&str> = raw_label
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphabetic() && c != '\''))
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() || words.len() > 2 {
+        return line;
+    }
+    if !words
+        .iter()
+        .all(|w| w.chars().all(|c| c.is_ascii_alphabetic() || c == '\''))
+    {
+        return line;
+    }
+
+    // Ignore structural document headers while recording character/speaker names for filtering.
+    let first_lower = words[0].to_ascii_lowercase();
+    let is_structural_label = matches!(
+        first_lower.as_str(),
+        "note" | "notes" | "warning" | "tip" | "summary" | "scene" | "setting" | "chapter" | "step" | "error"
+    );
+    if !is_structural_label {
+        for w in &words {
+            let lw = w.trim_matches('\'').to_ascii_lowercase();
+            if lw.len() >= 2 && !is_stopword(&lw) {
+                detected_speakers.insert(lw);
+            }
+        }
+    }
+    trimmed[cpos + 1..].trim_start()
+}
+
+fn clean_text_and_collect_speakers(
+    text: &str,
+    detected_speakers: &mut HashSet<String>,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (idx, line) in text.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(strip_speaker_prefix_line(line, detected_speakers));
+    }
+    out
+}
+
+fn is_phrase_glue(w: &str) -> bool {
+    matches!(
+        w,
+        "the" | "and" | "or" | "of" | "in" | "on" | "at" | "to" | "by" | "for" | "with" | "from"
+            | "into" | "onto" | "a" | "an" | "her" | "his" | "my" | "your" | "our" | "their"
+    )
+}
+
+fn simple_stem(word: &str) -> String {
+    let w = word.trim_matches('\'').to_ascii_lowercase();
+    if w.len() <= 3 {
+        return w;
+    }
+    let mut s = if let Some(stem) = w.strip_suffix("ies")
+        && stem.len() >= 2
+    {
+        format!("{stem}y")
+    } else if let Some(stem) = w.strip_suffix("ied")
+        && stem.len() >= 2
+    {
+        format!("{stem}y")
+    } else if let Some(stem) = w.strip_suffix("ing")
+        && stem.len() >= 3
+    {
+        let b = stem.as_bytes();
+        if b.len() >= 2 && b[b.len() - 1] == b[b.len() - 2] {
+            stem[..stem.len() - 1].to_string()
+        } else {
+            stem.to_string()
+        }
+    } else if let Some(stem) = w.strip_suffix("ed")
+        && stem.len() >= 3
+    {
+        let b = stem.as_bytes();
+        if b.len() >= 2 && b[b.len() - 1] == b[b.len() - 2] {
+            stem[..stem.len() - 1].to_string()
+        } else {
+            stem.to_string()
+        }
+    } else if let Some(stem) = w.strip_suffix("es")
+        && stem.len() >= 3
+    {
+        stem.to_string()
+    } else if w.ends_with('s') && !w.ends_with("ss") && w.len() > 3 {
+        w[..w.len() - 1].to_string()
+    } else {
+        w
+    };
+    if s.ends_with("ly") && s.len() > 4 {
+        s.truncate(s.len() - 2);
+    }
+    s
+}
+
+fn push_phrase_hit(
+    buckets: &mut HashMap<String, PhraseCluster>,
+    surface: String,
+    canon: String,
+) {
+    let entry = buckets.entry(canon).or_insert_with(|| PhraseCluster {
+        display: surface.clone(),
+        total: 0,
+        variants: BTreeMap::new(),
+    });
+    entry.total += 1;
+    *entry.variants.entry(surface).or_insert(0) += 1;
+    if entry.variants.len() > 6 {
+        let mut pairs: Vec<(String, u64)> =
+            entry.variants.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        pairs.sort_by_key(|a| std::cmp::Reverse(a.1));
+        pairs.truncate(4);
+        entry.variants = pairs.into_iter().collect();
+    }
+    if let Some((best, _)) = entry
+        .variants
+        .iter()
+        .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.len().cmp(&a.0.len())))
+    {
+        entry.display = best.clone();
+    }
+}
+
 fn count_raw_words_and_extract(
     text: &str,
     map: &mut HashMap<String, u64>,
+    phrase_buckets: Option<&mut HashMap<String, PhraseCluster>>,
+    detected_speakers: &mut HashSet<String>,
 ) -> u64 {
+    let cleaned = clean_text_and_collect_speakers(text, detected_speakers);
     let mut word_total = 0u64;
+    let mut clause_tokens: Vec<String> = Vec::new();
+    let mut phrases_out = phrase_buckets;
+
+    let flush_clause = |tokens: &mut Vec<String>,
+                        buckets_opt: &mut Option<&mut HashMap<String, PhraseCluster>>,
+                        speakers: &HashSet<String>| {
+        if tokens.len() < 2 {
+            tokens.clear();
+            return;
+        }
+        let Some(buckets) = buckets_opt.as_deref_mut() else {
+            tokens.clear();
+            return;
+        };
+        let is_content = |w: &str| w.len() >= 3 && !is_stopword(w) && !speakers.contains(w);
+        for i in 0..tokens.len() {
+            if i + 1 < tokens.len() {
+                let (w0, w1) = (&tokens[i], &tokens[i + 1]);
+                if is_content(w0) && is_content(w1) && w0 != w1 {
+                    let surface = format!("{w0} {w1}");
+                    let canon = format!("{} {}", simple_stem(w0), simple_stem(w1));
+                    push_phrase_hit(buckets, surface, canon);
+                }
+            }
+            if i + 2 < tokens.len() {
+                let (w0, w1, w2) = (&tokens[i], &tokens[i + 1], &tokens[i + 2]);
+                let mid_ok = is_content(w1) || (is_phrase_glue(w1) && !speakers.contains(w1));
+                if is_content(w0) && mid_ok && is_content(w2) && w0 != w2 {
+                    let surface = format!("{w0} {w1} {w2}");
+                    let mid_canon = if is_phrase_glue(w1) {
+                        w1.clone()
+                    } else {
+                        simple_stem(w1)
+                    };
+                    let canon = format!("{} {} {}", simple_stem(w0), mid_canon, simple_stem(w2));
+                    push_phrase_hit(buckets, surface, canon);
+                }
+            }
+        }
+        tokens.clear();
+    };
+
     let mut word_buf = String::new();
-    for ch in text.chars() {
+    for ch in cleaned.chars() {
         if ch.is_ascii_alphabetic() || ch == '\'' {
             word_buf.push(ch.to_ascii_lowercase());
-        } else if !word_buf.is_empty() {
-            let clean = word_buf.trim_matches('\'');
-            word_total += 1;
-            if clean.len() >= 3 && !is_stopword(clean) {
-                *map.entry(clean.to_string()).or_insert(0) += 1;
+        } else {
+            if !word_buf.is_empty() {
+                let clean = word_buf.trim_matches('\'').to_string();
+                if !clean.is_empty() {
+                    word_total += 1;
+                    if clean.len() >= 3
+                        && !is_stopword(&clean)
+                        && !detected_speakers.contains(&clean)
+                    {
+                        *map.entry(clean.clone()).or_insert(0) += 1;
+                    }
+                    clause_tokens.push(clean);
+                }
+                word_buf.clear();
             }
-            word_buf.clear();
+            if matches!(
+                ch,
+                '\n' | '.' | '!' | '?' | ';' | ':' | ',' | '(' | ')' | '"' | '“' | '”' | '[' | ']' | '—' | '/' | '|'
+            ) {
+                flush_clause(&mut clause_tokens, &mut phrases_out, detected_speakers);
+            }
         }
     }
     if !word_buf.is_empty() {
-        let clean = word_buf.trim_matches('\'');
-        word_total += 1;
-        if clean.len() >= 3 && !is_stopword(clean) {
-            *map.entry(clean.to_string()).or_insert(0) += 1;
+        let clean = word_buf.trim_matches('\'').to_string();
+        if !clean.is_empty() {
+            word_total += 1;
+            if clean.len() >= 3
+                && !is_stopword(&clean)
+                && !detected_speakers.contains(&clean)
+            {
+                *map.entry(clean.clone()).or_insert(0) += 1;
+            }
+            clause_tokens.push(clean);
         }
     }
+    flush_clause(&mut clause_tokens, &mut phrases_out, detected_speakers);
     word_total
+}
+
+fn prune_phrase_map(map: &mut HashMap<String, PhraseCluster>) {
+    if map.len() > PRUNE_THRESHOLD_PHRASES {
+        let mut pairs: Vec<(String, PhraseCluster)> = map.drain().collect();
+        pairs.sort_by_key(|a| std::cmp::Reverse(a.1.total));
+        pairs.truncate(MAX_TRACKED_PHRASES);
+        *map = pairs.into_iter().collect();
+    }
 }
 
 fn prune_word_map(map: &mut HashMap<String, u64>) {
     if map.len() > PRUNE_THRESHOLD_WORDS {
         let mut pairs: Vec<(String, u64)> = map.drain().collect();
-        pairs.sort_by(|a, b| b.1.cmp(&a.1));
+        pairs.sort_by_key(|a| std::cmp::Reverse(a.1));
         pairs.truncate(MAX_TRACKED_WORDS);
         *map = pairs.into_iter().collect();
     }
@@ -335,11 +631,54 @@ impl UserStatsMemory {
         }
     }
 
+    pub fn prune_detected_speakers(&mut self) {
+        for sp in &self.detected_speaker_names {
+            self.word_counts.remove(sp);
+            self.user_word_counts.remove(sp);
+            self.ai_word_counts.remove(sp);
+        }
+        let sp_ref = &self.detected_speaker_names;
+        self.user_phrase_buckets.retain(|_, v| {
+            !v.display
+                .split_whitespace()
+                .any(|w| sp_ref.contains(w))
+        });
+        self.ai_phrase_buckets.retain(|_, v| {
+            !v.display
+                .split_whitespace()
+                .any(|w| sp_ref.contains(w))
+        });
+    }
+
     pub fn backfill_split_from_chats_if_needed(&mut self, chats: &[ChatSession]) {
         self.ensure_buckets();
-        if (self.total_user_words > 0 || self.total_assistant_words > 0) || chats.is_empty() {
+        let needs_upgrade = self.stats_extract_version < STATS_EXTRACT_VERSION;
+        let needs_split = self.total_user_words == 0 && self.total_assistant_words == 0;
+        if (!needs_split && !needs_upgrade) || chats.is_empty() {
+            self.prune_detected_speakers();
             return;
         }
+
+        // Rebuild text-derived counters cleanly (preserving session hours, model loads, TPS, summaries, downloads)
+        self.user_word_counts.clear();
+        self.ai_word_counts.clear();
+        self.word_counts.clear();
+        self.user_phrase_buckets.clear();
+        self.ai_phrase_buckets.clear();
+        self.detected_speaker_names.clear();
+        self.total_user_words = 0;
+        self.total_assistant_words = 0;
+        self.total_user_chars = 0;
+        self.total_assistant_chars = 0;
+        self.longest_user_msg_words = 0;
+        self.longest_ai_msg_words = 0;
+        self.user_questions_asked = 0;
+        if needs_split {
+            self.tps_sum = 0.0;
+            self.tps_samples = 0;
+            self.fastest_ai_tps = 0.0;
+        }
+
         for chat in chats {
             for msg in &chat.messages {
                 let Some(ver) = msg.current() else {
@@ -347,7 +686,12 @@ impl UserStatsMemory {
                 };
                 match msg.role {
                     Role::User => {
-                        let wc = count_raw_words_and_extract(&ver.content, &mut self.user_word_counts);
+                        let wc = count_raw_words_and_extract(
+                            &ver.content,
+                            &mut self.user_word_counts,
+                            Some(&mut self.user_phrase_buckets),
+                            &mut self.detected_speaker_names,
+                        );
                         self.total_user_words += wc;
                         self.total_user_chars += ver.content.chars().count() as u64;
                         self.longest_user_msg_words = self.longest_user_msg_words.max(wc);
@@ -356,11 +700,16 @@ impl UserStatsMemory {
                         }
                     }
                     Role::Assistant => {
-                        let wc = count_raw_words_and_extract(&ver.content, &mut self.ai_word_counts);
+                        let wc = count_raw_words_and_extract(
+                            &ver.content,
+                            &mut self.ai_word_counts,
+                            Some(&mut self.ai_phrase_buckets),
+                            &mut self.detected_speaker_names,
+                        );
                         self.total_assistant_words += wc;
                         self.total_assistant_chars += ver.content.chars().count() as u64;
                         self.longest_ai_msg_words = self.longest_ai_msg_words.max(wc);
-                        if let Some(tps) = ver.tokens_per_sec {
+                        if needs_split && let Some(tps) = ver.tokens_per_sec {
                             self.observe_generation_speed(Some(tps));
                         }
                     }
@@ -368,11 +717,19 @@ impl UserStatsMemory {
                 }
             }
         }
+        self.prune_detected_speakers();
         prune_word_map(&mut self.user_word_counts);
         prune_word_map(&mut self.ai_word_counts);
+        prune_phrase_map(&mut self.user_phrase_buckets);
+        prune_phrase_map(&mut self.ai_phrase_buckets);
+        self.stats_extract_version = STATS_EXTRACT_VERSION;
         if !self.user_word_counts.is_empty() {
             self.word_counts = self.user_word_counts.clone();
         }
+    }
+
+    pub fn mark_current_extract_version(&mut self) {
+        self.stats_extract_version = STATS_EXTRACT_VERSION;
     }
 
     pub fn load_from(base: &Path) -> Self {
@@ -478,13 +835,20 @@ impl UserStatsMemory {
                 self.total_user_messages += 1;
                 self.total_user_chars += char_len;
                 self.hour_buckets[h_idx] += 1;
-                let wc = count_raw_words_and_extract(text, &mut self.user_word_counts);
+                let wc = count_raw_words_and_extract(
+                    text,
+                    &mut self.user_word_counts,
+                    Some(&mut self.user_phrase_buckets),
+                    &mut self.detected_speaker_names,
+                );
                 self.total_user_words += wc;
                 self.longest_user_msg_words = self.longest_user_msg_words.max(wc);
                 if text.contains('?') {
                     self.user_questions_asked += 1;
                 }
+                self.prune_detected_speakers();
                 prune_word_map(&mut self.user_word_counts);
+                prune_phrase_map(&mut self.user_phrase_buckets);
                 self.word_counts = self.user_word_counts.clone();
 
                 let combined_lower = format!("{} {}", chat_title, text).to_ascii_lowercase();
@@ -511,13 +875,21 @@ impl UserStatsMemory {
                 self.total_assistant_messages += 1;
                 self.total_assistant_chars += char_len;
                 self.total_tokens_generated += est_tok;
-                let wc = count_raw_words_and_extract(text, &mut self.ai_word_counts);
+                let wc = count_raw_words_and_extract(
+                    text,
+                    &mut self.ai_word_counts,
+                    Some(&mut self.ai_phrase_buckets),
+                    &mut self.detected_speaker_names,
+                );
                 self.total_assistant_words += wc;
                 self.longest_ai_msg_words = self.longest_ai_msg_words.max(wc);
+                self.prune_detected_speakers();
                 prune_word_map(&mut self.ai_word_counts);
+                prune_phrase_map(&mut self.ai_phrase_buckets);
             }
             Role::System => {}
         }
+        self.stats_extract_version = STATS_EXTRACT_VERSION;
 
         self.last_updated_at = chrono::Utc::now().timestamp_millis();
     }
@@ -576,7 +948,11 @@ impl UserStatsMemory {
         } else {
             &self.word_counts
         };
-        let mut items: Vec<(&str, u64)> = src.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        let mut items: Vec<(&str, u64)> = src
+            .iter()
+            .filter(|(k, _)| !self.detected_speaker_names.contains(k.as_str()))
+            .map(|(k, v)| (k.as_str(), *v))
+            .collect();
         items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
         items.truncate(limit);
         items
@@ -586,11 +962,73 @@ impl UserStatsMemory {
         let mut items: Vec<(&str, u64)> = self
             .ai_word_counts
             .iter()
+            .filter(|(k, _)| !self.detected_speaker_names.contains(k.as_str()))
             .map(|(k, v)| (k.as_str(), *v))
             .collect();
         items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
         items.truncate(limit);
         items
+    }
+
+    fn collect_top_phrases(
+        buckets: &HashMap<String, PhraseCluster>,
+        limit: usize,
+    ) -> Vec<(String, u64, Vec<String>)> {
+        let mut items: Vec<&PhraseCluster> = buckets.values().collect();
+        items.sort_by(|a, b| {
+            b.total
+                .cmp(&a.total)
+                .then_with(|| b.variants.len().cmp(&a.variants.len()))
+                .then_with(|| b.display.len().cmp(&a.display.len()))
+        });
+        let mut chosen: Vec<(String, u64, Vec<String>)> = Vec::new();
+        for c in items {
+            let shadowed = chosen.iter().any(|(parent, pcnt, _)| {
+                *pcnt == c.total && parent.split_whitespace().count() > 2 && parent.contains(&c.display)
+            });
+            if shadowed {
+                continue;
+            }
+            let mut vars: Vec<(&String, &u64)> = c
+                .variants
+                .iter()
+                .filter(|(v, _)| *v != &c.display)
+                .collect();
+            vars.sort_by_key(|a| std::cmp::Reverse(*a.1));
+            let similar: Vec<String> = vars.into_iter().take(2).map(|(k, _)| k.clone()).collect();
+            chosen.push((c.display.clone(), c.total, similar));
+            if chosen.len() >= limit {
+                break;
+            }
+        }
+        chosen
+    }
+
+    pub fn top_user_phrases(&self, limit: usize) -> Vec<(String, u64, Vec<String>)> {
+        Self::collect_top_phrases(&self.user_phrase_buckets, limit)
+    }
+
+    pub fn top_ai_phrases(&self, limit: usize) -> Vec<(String, u64, Vec<String>)> {
+        Self::collect_top_phrases(&self.ai_phrase_buckets, limit)
+    }
+
+    pub fn top_combined_phrases(&self, limit: usize) -> Vec<(String, u64, Vec<String>)> {
+        let mut merged: HashMap<String, PhraseCluster> = self.user_phrase_buckets.clone();
+        for (canon, c) in &self.ai_phrase_buckets {
+            let entry = merged.entry(canon.clone()).or_default();
+            entry.total = entry.total.saturating_add(c.total);
+            for (v, &cnt) in &c.variants {
+                *entry.variants.entry(v.clone()).or_insert(0) += cnt;
+            }
+            if let Some((best, _)) = entry
+                .variants
+                .iter()
+                .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.len().cmp(&a.0.len())))
+            {
+                entry.display = best.clone();
+            }
+        }
+        Self::collect_top_phrases(&merged, limit)
     }
 
     #[allow(dead_code)]
@@ -915,6 +1353,11 @@ pub fn render_stats_page(
                 } else {
                     stats.top_user_words(4)
                 };
+                let top_phrases = if is_ai {
+                    stats.top_ai_phrases(4)
+                } else {
+                    stats.top_user_phrases(4)
+                };
                 let bar_color = if is_ai {
                     theme::p().accent_blue_pill_fg
                 } else {
@@ -1012,20 +1455,92 @@ pub fn render_stats_page(
                                     ui.add_space(2.0);
                                 }
 
-                                ui.add_space(8.0);
+                                ui.add_space(6.0);
                                 ui.separator();
-                                ui.add_space(8.0);
+                                ui.add_space(6.0);
                                 ui.label(
                                     RichText::new(if is_ai {
-                                        "Most Frequent AI Words"
+                                        "AI Phrases & Similar Expressions"
                                     } else {
-                                        "Your Most Frequent Words"
+                                        "Your Common Phrases & Similar Variants"
                                     })
                                     .size(13.0)
                                     .strong()
                                     .color(theme::p().text_primary),
                                 );
+                                ui.add_space(4.0);
+                                if top_phrases.is_empty() {
+                                    ui.label(
+                                        RichText::new("No recurring phrases detected yet")
+                                            .size(12.0)
+                                            .color(theme::p().text_muted),
+                                    );
+                                } else {
+                                    let max_p = top_phrases[0].1.max(1) as f32;
+                                    for (phrase, cnt, similar) in top_phrases {
+                                        ui.horizontal(|ui| {
+                                            ui.set_width(inner);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!("\"{phrase}\""))
+                                                        .size(12.0)
+                                                        .color(theme::p().text_primary),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                ui.label(
+                                                    RichText::new(format!("{cnt}x"))
+                                                        .font(theme::stats_font(12.0))
+                                                        .color(theme::p().text_muted),
+                                                );
+                                            });
+                                        });
+                                        if !similar.is_empty() {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "similar: {}",
+                                                        similar.join(", ")
+                                                    ))
+                                                    .size(10.5)
+                                                    .color(theme::p().text_muted),
+                                                )
+                                                .truncate(),
+                                            );
+                                        }
+                                        let pct = (cnt as f32 / max_p).clamp(0.05, 1.0);
+                                        let (bar_rect, _) = ui.allocate_exact_size(
+                                            vec2(inner, 4.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(bar_rect, 2.0, theme::p().bg_input);
+                                        ui.painter().rect_filled(
+                                            egui::Rect::from_min_size(
+                                                bar_rect.min,
+                                                vec2(bar_rect.width() * pct, bar_rect.height()),
+                                            ),
+                                            2.0,
+                                            bar_color,
+                                        );
+                                        ui.add_space(3.0);
+                                    }
+                                }
+
                                 ui.add_space(6.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(if is_ai {
+                                        "Most Frequent AI Words (excluding speaker labels)"
+                                    } else {
+                                        "Your Most Frequent Words (excluding speaker labels)"
+                                    })
+                                    .size(13.0)
+                                    .strong()
+                                    .color(theme::p().text_primary),
+                                );
+                                ui.add_space(4.0);
                                 if top_words.is_empty() {
                                     ui.label(
                                         RichText::new("No messages recorded yet")
@@ -1064,7 +1579,7 @@ pub fn render_stats_page(
                                             2.0,
                                             bar_color,
                                         );
-                                        ui.add_space(4.0);
+                                        ui.add_space(3.0);
                                     }
                                 }
                             },
@@ -1135,16 +1650,30 @@ pub fn render_stats_page(
                 }
             };
             let signature_user = stats
-                .top_user_words(1)
+                .top_user_phrases(1)
                 .into_iter()
                 .next()
-                .map(|(w, c)| format!("\"{w}\" ({c}x)"))
+                .map(|(p, c, _)| format!("\"{p}\" ({c}x)"))
+                .or_else(|| {
+                    stats
+                        .top_user_words(1)
+                        .into_iter()
+                        .next()
+                        .map(|(w, c)| format!("\"{w}\" ({c}x)"))
+                })
                 .unwrap_or_else(|| "—".to_string());
             let signature_ai = stats
-                .top_ai_words(1)
+                .top_ai_phrases(1)
                 .into_iter()
                 .next()
-                .map(|(w, c)| format!("\"{w}\" ({c}x)"))
+                .map(|(p, c, _)| format!("\"{p}\" ({c}x)"))
+                .or_else(|| {
+                    stats
+                        .top_ai_words(1)
+                        .into_iter()
+                        .next()
+                        .map(|(w, c)| format!("\"{w}\" ({c}x)"))
+                })
                 .unwrap_or_else(|| "—".to_string());
 
             Frame::new()
@@ -1182,7 +1711,7 @@ pub fn render_stats_page(
                             early_or_owl.1,
                         ),
                         (
-                            "Signature Catchwords",
+                            "Signature Phrases",
                             format!("You {signature_user}"),
                             format!("AI {signature_ai}"),
                         ),
@@ -1313,6 +1842,52 @@ pub fn render_stats_page(
                                             },
                                         );
                                         ui.add_space(4.0);
+                                    }
+                                }
+
+                                ui.add_space(8.0);
+                                ui.separator();
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("Top Shared Phrases Across Conversations")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(theme::p().text_primary),
+                                );
+                                ui.add_space(6.0);
+                                let combined_phrases = stats.top_combined_phrases(5);
+                                if combined_phrases.is_empty() {
+                                    ui.label(
+                                        RichText::new("No recurring phrases clustered yet")
+                                            .size(12.0)
+                                            .color(theme::p().text_muted),
+                                    );
+                                } else {
+                                    for (phrase, cnt, similar) in combined_phrases {
+                                        let sim_str = if similar.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!("  ·  similar: {}", similar.join(", "))
+                                        };
+                                        ui.horizontal(|ui| {
+                                            ui.set_width(inner);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!("\"{phrase}\"{sim_str}"))
+                                                        .size(12.0)
+                                                        .color(theme::p().text_primary),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                ui.label(
+                                                    RichText::new(format!("{cnt}x"))
+                                                        .font(theme::stats_font(11.5))
+                                                        .color(theme::p().text_muted),
+                                                );
+                                            });
+                                        });
+                                        ui.add_space(2.0);
                                     }
                                 }
 
@@ -1458,5 +2033,80 @@ mod tests {
         assert_eq!(archive_stats.total_summaries_created, 2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stats_filter_speaker_prefixes_and_cluster_similar_phrases() {
+        let mut stats = UserStatsMemory::default();
+        stats.observe_message_at(
+            "Ram: I opened the heavy oak door cautiously.\nRam: She whispered softly near the hearth.",
+            Role::User,
+            "Evening",
+            false,
+            20,
+        );
+        stats.observe_message_at(
+            "Geetanjali: She whispers softly beside the heavy oak door tonight.\nRam: Listening closely in silence.",
+            Role::Assistant,
+            "Evening",
+            false,
+            20,
+        );
+
+        let user_words: Vec<&str> = stats.top_user_words(10).into_iter().map(|(w, _)| w).collect();
+        let ai_words: Vec<&str> = stats.top_ai_words(10).into_iter().map(|(w, _)| w).collect();
+        assert!(!user_words.contains(&"ram"), "speaker 'ram' leaked into user words: {user_words:?}");
+        assert!(!ai_words.contains(&"ram"), "speaker 'ram' leaked into ai words: {ai_words:?}");
+        assert!(
+            !ai_words.contains(&"geetanjali"),
+            "speaker 'geetanjali' leaked into ai words: {ai_words:?}"
+        );
+
+        let combined = stats.top_combined_phrases(10);
+        let heavy_hit = combined
+            .iter()
+            .find(|(p, _, _)| p.contains("heavy oak door"))
+            .map(|(_, c, _)| *c);
+        assert_eq!(heavy_hit, Some(2), "expected 'heavy oak door' combined phrase count 2, got {combined:?}");
+
+        let whisper_cluster = combined
+            .iter()
+            .find(|(p, _, sim)| {
+                p.contains("softly") && (p.contains("whisper") || sim.iter().any(|s| s.contains("whisper")))
+            });
+        assert!(
+            whisper_cluster.is_some(),
+            "expected 'whispered softly' & 'whispers softly' clustered, got {combined:?}"
+        );
+        assert_eq!(whisper_cluster.unwrap().1, 2);
+
+        // Verify legacy v0 stats cleanly rebuild phrases & purge speaker names while preserving active hours
+        let mut legacy = UserStatsMemory::default();
+        legacy.stats_extract_version = 0;
+        legacy.seeded_from_archive = true;
+        legacy.total_active_secs = 7200;
+        legacy.total_user_words = 100;
+        legacy.user_word_counts.insert("ram".into(), 99);
+        let mut chat = ChatSession::default();
+        chat.messages.push(ChatMessage {
+            id: 1,
+            role: Role::User,
+            versions: vec![MessageVersion {
+                content: "Ram: stepped onto the wooden dock.\nGeetanjali: stepped onto the wooden dock.".into(),
+                reasoning: None,
+                attachments: Vec::new(),
+                tokens_per_sec: None,
+                ttft_secs: None,
+                gen_secs: None,
+                stop_reason: None,
+                created_at: 1733400000000,
+            }],
+            selected_version: 0,
+        });
+        legacy.backfill_split_from_chats_if_needed(&[chat]);
+        assert_eq!(legacy.total_active_secs, 7200);
+        assert!(!legacy.user_word_counts.contains_key("ram"));
+        assert!(!legacy.user_word_counts.contains_key("geetanjali"));
+        assert!(legacy.top_user_phrases(5).iter().any(|(p, _, _)| p.contains("wooden dock")));
     }
 }

@@ -1,41 +1,13 @@
 use super::*;
-fn param_row_u32(ui: &mut Ui, label: &str, key: &str, val: &mut u32) -> bool {
+fn param_row_u32(ui: &mut Ui, label: &str, key: &str, val: &mut u32, tip: &str) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(12.0).color(theme::p().text_secondary));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.add_sized([64.0, 24.0], egui::DragValue::new(val).speed(1)).changed() {
-                changed = true;
-            }
-            theme::param_key_pill(ui, key);
-        });
-    });
-    ui.add_space(2.0);
-    changed
-}
-
-fn param_row_i32(ui: &mut Ui, label: &str, key: &str, val: &mut i32) -> bool {
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(12.0).color(theme::p().text_secondary));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.add_sized([64.0, 24.0], egui::DragValue::new(val).speed(1)).changed() {
-                changed = true;
-            }
-            theme::param_key_pill(ui, key);
-        });
-    });
-    ui.add_space(2.0);
-    changed
-}
-
-fn param_row_f32(ui: &mut Ui, label: &str, key: &str, val: &mut f32, speed: f64) -> bool {
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(12.0).color(theme::p().text_secondary));
+    let row = ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.0).color(theme::p().text_secondary))
+            .on_hover_text(tip);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
-                .add_sized([64.0, 24.0], egui::DragValue::new(val).speed(speed).max_decimals(3))
+                .add_sized([64.0, 24.0], egui::DragValue::new(val).speed(1))
+                .on_hover_text(tip)
                 .changed()
             {
                 changed = true;
@@ -43,6 +15,49 @@ fn param_row_f32(ui: &mut Ui, label: &str, key: &str, val: &mut f32, speed: f64)
             theme::param_key_pill(ui, key);
         });
     });
+    row.response.on_hover_text(tip);
+    ui.add_space(2.0);
+    changed
+}
+
+fn param_row_i32(ui: &mut Ui, label: &str, key: &str, val: &mut i32, tip: &str) -> bool {
+    let mut changed = false;
+    let row = ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.0).color(theme::p().text_secondary))
+            .on_hover_text(tip);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add_sized([64.0, 24.0], egui::DragValue::new(val).speed(1))
+                .on_hover_text(tip)
+                .changed()
+            {
+                changed = true;
+            }
+            theme::param_key_pill(ui, key);
+        });
+    });
+    row.response.on_hover_text(tip);
+    ui.add_space(2.0);
+    changed
+}
+
+fn param_row_f32(ui: &mut Ui, label: &str, key: &str, val: &mut f32, speed: f64, tip: &str) -> bool {
+    let mut changed = false;
+    let row = ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.0).color(theme::p().text_secondary))
+            .on_hover_text(tip);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add_sized([64.0, 24.0], egui::DragValue::new(val).speed(speed).max_decimals(3))
+                .on_hover_text(tip)
+                .changed()
+            {
+                changed = true;
+            }
+            theme::param_key_pill(ui, key);
+        });
+    });
+    row.response.on_hover_text(tip);
     ui.add_space(2.0);
     changed
 }
@@ -54,11 +69,13 @@ fn param_checkbox_f32(
     key: &str,
     val: &mut f32,
     speed: f64,
+    tip: &str,
 ) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
+    let row = ui.horizontal(|ui| {
         if ui
             .checkbox(enabled, RichText::new(label).size(12.0).color(theme::p().text_secondary))
+            .on_hover_text(tip)
             .changed()
         {
             changed = true;
@@ -66,6 +83,7 @@ fn param_checkbox_f32(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
                 .add_enabled(*enabled, egui::DragValue::new(val).speed(speed).max_decimals(3))
+                .on_hover_text(tip)
                 .changed()
             {
                 changed = true;
@@ -73,6 +91,7 @@ fn param_checkbox_f32(
             theme::param_key_pill(ui, key);
         });
     });
+    row.response.on_hover_text(tip);
     changed
 }
 
@@ -138,7 +157,7 @@ fn settings_inner_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
         });
 }
 
-fn collapsible_row(ui: &mut Ui, open: &mut bool, label: &str) {
+fn collapsible_row(ui: &mut Ui, open: &mut bool, label: &str) -> f32 {
     ui.add_space(2.0);
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), 38.0),
@@ -165,6 +184,20 @@ fn collapsible_row(ui: &mut Ui, open: &mut bool, label: &str) {
         Stroke::new(1.0, theme::p().border),
     );
     ui.add_space(2.0);
+    ui.ctx()
+        .animate_bool_with_time(ui.make_persistent_id(("settings_sec_anim", label)), *open, 0.16)
+}
+
+fn animated_collapsible_card(ui: &mut Ui, anim_t: f32, add_contents: impl FnOnce(&mut Ui)) {
+    if anim_t <= 0.01 {
+        return;
+    }
+    ui.scope(|ui| {
+        if anim_t < 0.999 {
+            ui.multiply_opacity(anim_t);
+        }
+        settings_inner_card(ui, add_contents);
+    });
 }
 
 pub fn render_settings_panel(
@@ -209,7 +242,9 @@ pub fn render_settings_panel(
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Preset").size(12.0).color(theme::p().accent_blue_pill_fg));
                     ui.add(icons::svg_image(Icon::Info, 12.0, theme::p().text_muted));
-                });
+                })
+                .response
+                .on_hover_text("Saved sampler + template bundle for this chat. Switching applies a preset's sampling, GPU, and prompt rules without restarting the app.");
                 ui.add_space(8.0);
                 let mut picked_preset = None;
                 let base_visuals = ui.visuals().clone();
@@ -282,7 +317,8 @@ pub fn render_settings_panel(
             ui.add_space(14.0);
 
             // System Prompt section (#111821 textarea + #343C49 border)
-            ui.label(RichText::new("System Prompt").size(13.0).color(theme::p().accent_blue_pill_fg));
+            ui.label(RichText::new("System Prompt").size(13.0).color(theme::p().accent_blue_pill_fg))
+                .on_hover_text("Persistent instruction prepended to every turn. Sets persona, style, or hard rules before conversation turns begin.");
             ui.add_space(6.0);
             let sys_h = (ui.available_height() - 250.0).clamp(110.0, 340.0);
             Frame::new()
@@ -339,15 +375,45 @@ pub fn render_settings_panel(
             );
 
             if state.open_tools {
-                collapsible_row(ui, &mut state.open_params, "Parameters & Sampling");
-                if state.open_params {
-                    settings_inner_card(ui, |ui| {
-                            dirty |= param_row_u32(ui, "Context Length", "n_ctx", &mut chat.load_params.n_ctx);
-                            dirty |= param_row_f32(ui, "Temperature", "temp", &mut chat.inference_params.temp, 0.01);
-                            dirty |= param_row_i32(ui, "Tokens to generate", "n_predict", &mut chat.inference_params.n_predict);
-                            dirty |= param_row_u32(ui, "CPU Threads", "n_threads", &mut chat.inference_params.n_threads);
+                let params_t = collapsible_row(ui, &mut state.open_params, "Parameters & Sampling");
+                animated_collapsible_card(ui, params_t, |ui| {
+                            dirty |= param_row_u32(
+                                ui,
+                                "Context Length",
+                                "n_ctx",
+                                &mut chat.load_params.n_ctx,
+                                "Maximum conversation token window held in memory. Increase: keeps more past messages & lowers truncation, but uses more VRAM/RAM; Decrease: saves memory and speeds prompt eval (requires model reload).",
+                            );
+                            dirty |= param_row_f32(
+                                ui,
+                                "Temperature",
+                                "temp",
+                                &mut chat.inference_params.temp,
+                                0.01,
+                                "Sampling randomness. Increase: more creative, varied, and surprising replies; Decrease: more focused, literal, deterministic wording (0 = greedy).",
+                            );
+                            dirty |= param_row_i32(
+                                ui,
+                                "Tokens to generate",
+                                "n_predict",
+                                &mut chat.inference_params.n_predict,
+                                "Maximum reply length per turn (-1 = unlimited). Increase: permits longer answers; Decrease: cuts responses off earlier.",
+                            );
+                            dirty |= param_row_u32(
+                                ui,
+                                "CPU Threads",
+                                "n_threads",
+                                &mut chat.inference_params.n_threads,
+                                "CPU threads used for non-offloaded layers. Increase: faster CPU inference up to physical cores; Decrease: leaves more CPU headroom for OS & UI responsiveness.",
+                            );
                             ui.add_space(6.0);
-                            dirty |= param_row_i32(ui, "Top K Sampling", "top_k", &mut chat.inference_params.top_k);
+                            dirty |= param_row_i32(
+                                ui,
+                                "Top K Sampling",
+                                "top_k",
+                                &mut chat.inference_params.top_k,
+                                "Restricts sampling to the K highest-scoring next tokens (0 = disabled). Increase: richer word variety; Decrease: safer, narrower vocabulary choices.",
+                            );
                             dirty |= param_checkbox_f32(
                                 ui,
                                 &mut chat.inference_params.repeat_penalty_enabled,
@@ -355,6 +421,7 @@ pub fn render_settings_panel(
                                 "repeat_penalty",
                                 &mut chat.inference_params.repeat_penalty,
                                 0.01,
+                                "Discourages reusing recent tokens (1.0 = neutral). Increase: breaks repetitive phrasing loops; Decrease: preserves natural dialogue & stylistic repetition.",
                             );
                             dirty |= param_checkbox_f32(
                                 ui,
@@ -363,6 +430,7 @@ pub fn render_settings_panel(
                                 "min_p",
                                 &mut chat.inference_params.min_p,
                                 0.01,
+                                "Filters unlikely tail tokens below a fraction of the top token's probability. Increase: cuts weird/incoherent words stricter; Decrease: allows rarer creative words.",
                             );
                             dirty |= param_checkbox_f32(
                                 ui,
@@ -371,15 +439,31 @@ pub fn render_settings_panel(
                                 "top_p",
                                 &mut chat.inference_params.top_p,
                                 0.01,
+                                "Nucleus cumulative probability cutoff. Increase (toward 1.0): looser, more expressive generation; Decrease: keeps output tightly predictable.",
                             );
-                            dirty |= param_row_f32(ui, "Presence Penalty", "presence_penalty", &mut chat.inference_params.presence_penalty, 0.02);
-                            dirty |= param_row_f32(ui, "DRY Multiplier", "dry_multiplier", &mut chat.inference_params.dry_multiplier, 0.05);
+                            dirty |= param_row_f32(
+                                ui,
+                                "Presence Penalty",
+                                "presence_penalty",
+                                &mut chat.inference_params.presence_penalty,
+                                0.02,
+                                "Flat penalty for any token already in the conversation. Increase: nudges model toward new words and fresh topics; Decrease (toward 0): stays on established phrasing.",
+                            );
+                            dirty |= param_row_f32(
+                                ui,
+                                "DRY Multiplier",
+                                "dry_multiplier",
+                                &mut chat.inference_params.dry_multiplier,
+                                0.05,
+                                "Sequence-level anti-repetition penalty (0 = disabled). Increase: stops repeated multi-word phrases and clichés; Decrease: relaxes sentence-structure freedom.",
+                            );
                             ui.horizontal(|ui| {
                                 if ui
                                     .checkbox(
                                         &mut chat.inference_params.thinking_enabled,
                                         "Enable Thinking / Reasoning",
                                     )
+                                    .on_hover_text("Controls `<think>` reasoning traces on thinking models. Enable: model plans step-by-step before replying; Disable: faster direct responses.")
                                     .changed()
                                 {
                                     dirty = true;
@@ -388,11 +472,18 @@ pub fn render_settings_panel(
                                     theme::param_key_pill(ui, "thinking");
                                 });
                             });
-                            dirty |= param_row_i32(ui, "Reasoning Budget", "reasoning_budget", &mut chat.inference_params.reasoning_budget);
+                            dirty |= param_row_i32(
+                                ui,
+                                "Reasoning Budget",
+                                "reasoning_budget",
+                                &mut chat.inference_params.reasoning_budget,
+                                "Token budget allowed inside thinking blocks (-1 = unrestricted, 0 = instant skip). Increase: deeper internal reasoning; Decrease: faster, shorter thought steps.",
+                            );
 
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("Structured Output").size(12.0).color(theme::p().text_secondary));
+                                ui.label(RichText::new("Structured Output").size(12.0).color(theme::p().text_secondary))
+                                    .on_hover_text("Constrains generation to valid JSON Schema or custom GBNF grammar. Off: unrestricted natural prose & markdown.");
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let mode_lbl = match chat.inference_params.structured_output_mode {
                                         StructuredOutputMode::None => "Off",
@@ -424,7 +515,9 @@ pub fn render_settings_panel(
                                                     "GBNF Grammar",
                                                 )
                                                 .changed();
-                                        });
+                                        })
+                                        .response
+                                        .on_hover_text("Constrains output tokens to a JSON Schema or GBNF grammar. Set Off for open prose.");
                                 });
                             });
                             if chat.inference_params.structured_output_mode != StructuredOutputMode::None {
@@ -451,21 +544,27 @@ pub fn render_settings_panel(
                                 }
                             }
                         });
-                }
 
-                collapsible_row(ui, &mut state.open_gpu_settings, "GPU & Speed Settings");
-                if state.open_gpu_settings {
-                    settings_inner_card(ui, |ui| {
+                let gpu_t = collapsible_row(ui, &mut state.open_gpu_settings, "GPU & Speed Settings");
+                animated_collapsible_card(ui, gpu_t, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("GPU Acceleration").size(12.0).color(theme::p().accent_blue_pill_fg));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if theme::outline_button(ui, "4GB Fast Profile").clicked() {
+                                    if theme::outline_button(ui, "4GB Fast Profile")
+                                        .on_hover_text("Applies Flash Attention On, Q8_0 KV cache, 512/256 batching, prefix reuse, and fast load optimized for 4GB VRAM GPUs.")
+                                        .clicked()
+                                    {
                                         action = ChatAction::ApplyFourGbFastProfile;
                                     }
                                 });
                             });
+                            let ngl_tip = "Transformer layers offloaded to GPU VRAM. Increase: faster token speed until VRAM fills up; Decrease: frees VRAM and moves extra layers to CPU RAM (reload to apply).";
                             ui.horizontal(|ui| {
-                                if ui.checkbox(&mut chat.load_params.gpu_offload_enabled, "GPU Offload").changed() {
+                                if ui
+                                    .checkbox(&mut chat.load_params.gpu_offload_enabled, "GPU Offload")
+                                    .on_hover_text(ngl_tip)
+                                    .changed()
+                                {
                                     dirty = true;
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -474,6 +573,7 @@ pub fn render_settings_panel(
                                             chat.load_params.gpu_offload_enabled,
                                             egui::DragValue::new(&mut chat.load_params.n_gpu_layers).range(0..=999),
                                         )
+                                        .on_hover_text(ngl_tip)
                                         .changed()
                                     {
                                         dirty = true;
@@ -489,7 +589,8 @@ pub fn render_settings_panel(
                             let slider_resp = ui.add_enabled(
                                 chat.load_params.gpu_offload_enabled,
                                 Slider::new(&mut chat.load_params.n_gpu_layers, 0..=max_layers).show_value(false),
-                            );
+                            )
+                            .on_hover_text(ngl_tip);
                             if slider_resp.changed() {
                                 dirty = true;
                             }
@@ -517,7 +618,8 @@ pub fn render_settings_panel(
                             });
 
                             ui.add_space(6.0);
-                            ui.label(RichText::new("GPU Backend Type").size(11.5).color(theme::p().text_muted));
+                            ui.label(RichText::new("GPU Backend Type").size(11.5).color(theme::p().text_muted))
+                                .on_hover_text("Selects execution engine: CUDA (NVIDIA), Vulkan (broad GPU), CPU only, or custom llama-server binary (reload to apply).");
                             egui::ComboBox::from_id_salt("gpu_backend_combo")
                                 .width(ui.available_width())
                                 .selected_text(chat.load_params.backend_kind.label())
@@ -535,7 +637,9 @@ pub fn render_settings_panel(
                                             dirty = true;
                                         }
                                     }
-                                });
+                                })
+                                .response
+                                .on_hover_text("Execution backend for llama-server: CUDA (NVIDIA), Vulkan, CPU only, or Custom executable.");
                             if chat.load_params.backend_kind == BackendKind::Custom {
                                 ui.horizontal(|ui| {
                                     ui.add(
@@ -553,7 +657,11 @@ pub fn render_settings_panel(
 
                             ui.add_space(8.0);
                             ui.horizontal(|ui| {
-                                if ui.checkbox(&mut chat.load_params.use_mlock, "Keep entire model in RAM").changed() {
+                                if ui
+                                    .checkbox(&mut chat.load_params.use_mlock, "Keep entire model in RAM")
+                                    .on_hover_text("Locks model pages in physical RAM (--mlock). Enable: avoids OS disk swap stutters when RAM is plentiful; Disable: safer on 8GB systems so Windows doesn't stall.")
+                                    .changed()
+                                {
                                     dirty = true;
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -561,7 +669,11 @@ pub fn render_settings_panel(
                                 });
                             });
                             ui.horizontal(|ui| {
-                                if ui.checkbox(&mut chat.load_params.use_mmap, "Memory-map model").changed() {
+                                if ui
+                                    .checkbox(&mut chat.load_params.use_mmap, "Memory-map model")
+                                    .on_hover_text("Maps the GGUF file directly into virtual memory. Enable: near-instant initial load & lower RAM footprint; Disable (--no-mmap): reads everything into RAM upfront.")
+                                    .changed()
+                                {
                                     dirty = true;
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -569,18 +681,36 @@ pub fn render_settings_panel(
                                 });
                             });
                             ui.horizontal(|ui| {
-                                if ui.checkbox(&mut chat.load_params.no_warmup, "Fast load (skip warmup)").changed() {
+                                if ui
+                                    .checkbox(&mut chat.load_params.no_warmup, "Fast load (skip warmup)")
+                                    .on_hover_text("Skips dummy inference warmup pass on server startup. Enable: loads noticeably faster; Disable: pre-warms GPU kernels before first turn.")
+                                    .changed()
+                                {
                                     dirty = true;
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     theme::param_key_pill(ui, "no_warmup");
                                 });
                             });
-                            dirty |= param_row_u32(ui, "Prompt eval batch size", "n_batch", &mut chat.load_params.n_batch);
-                            dirty |= param_row_u32(ui, "Physical micro-batch", "n_ubatch", &mut chat.load_params.n_ubatch);
+                            dirty |= param_row_u32(
+                                ui,
+                                "Prompt eval batch size",
+                                "n_batch",
+                                &mut chat.load_params.n_batch,
+                                "Tokens processed per prompt batch. Increase: faster ingestion of long history using more compute memory; Decrease: lighter peak memory.",
+                            );
+                            dirty |= param_row_u32(
+                                ui,
+                                "Physical micro-batch",
+                                "n_ubatch",
+                                &mut chat.load_params.n_ubatch,
+                                "Physical GPU chunk size per step. Increase: higher prompt throughput when VRAM allows; Decrease: lower peak VRAM compute spike.",
+                            );
 
+                            let fa_tip = "Fuses attention kernels to cut KV VRAM & boost speed. On/Auto: much smaller KV footprint & faster attention; Off: disables fused kernel (uses more VRAM).";
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("Flash Attention").size(12.0).color(theme::p().text_secondary));
+                                ui.label(RichText::new("Flash Attention").size(12.0).color(theme::p().text_secondary))
+                                    .on_hover_text(fa_tip);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     egui::ComboBox::from_id_salt("flash_attn_combo")
                                         .width(72.0)
@@ -594,13 +724,17 @@ pub fn render_settings_panel(
                                                     dirty = true;
                                                 }
                                             }
-                                        });
+                                        })
+                                        .response
+                                        .on_hover_text(fa_tip);
                                     theme::param_key_pill(ui, "flash_attn");
                                 });
                             });
 
+                            let kv_k_tip = "Storage precision of Key KV cache. F16/F32: highest precision & largest VRAM use; Q8_0: halves Key VRAM with minimal quality impact; Q4_0: smallest VRAM for larger n_ctx.";
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("KV Cache K").size(12.0).color(theme::p().text_secondary));
+                                ui.label(RichText::new("KV Cache K").size(12.0).color(theme::p().text_secondary))
+                                    .on_hover_text(kv_k_tip);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     egui::ComboBox::from_id_salt("kv_k_combo")
                                         .width(82.0)
@@ -614,12 +748,16 @@ pub fn render_settings_panel(
                                                     dirty = true;
                                                 }
                                             }
-                                        });
+                                        })
+                                        .response
+                                        .on_hover_text(kv_k_tip);
                                     theme::param_key_pill(ui, "cache_type_k");
                                 });
                             });
+                            let kv_v_tip = "Storage precision of Value KV cache. F16/F32: max fidelity & VRAM; Q8_0: ~50% smaller VRAM (requires Flash Attention); Q4_0: max context savings.";
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("KV Cache V").size(12.0).color(theme::p().text_secondary));
+                                ui.label(RichText::new("KV Cache V").size(12.0).color(theme::p().text_secondary))
+                                    .on_hover_text(kv_v_tip);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     egui::ComboBox::from_id_salt("kv_v_combo")
                                         .width(82.0)
@@ -633,13 +771,27 @@ pub fn render_settings_panel(
                                                     dirty = true;
                                                 }
                                             }
-                                        });
+                                        })
+                                        .response
+                                        .on_hover_text(kv_v_tip);
                                     theme::param_key_pill(ui, "cache_type_v");
                                 });
                             });
 
-                            dirty |= param_row_u32(ui, "CPU MoE Layers", "n_cpu_moe", &mut chat.load_params.n_cpu_moe);
-                            dirty |= param_row_u32(ui, "Prefix Cache Reuse", "cache_reuse", &mut chat.load_params.cache_reuse);
+                            dirty |= param_row_u32(
+                                ui,
+                                "CPU MoE Layers",
+                                "n_cpu_moe",
+                                &mut chat.load_params.n_cpu_moe,
+                                "Mixture-of-Experts routed experts kept on CPU (0 = auto). Increase: saves VRAM on large MoE models; Decrease: speeds generation if experts fit on GPU.",
+                            );
+                            dirty |= param_row_u32(
+                                ui,
+                                "Prefix Cache Reuse",
+                                "cache_reuse",
+                                &mut chat.load_params.cache_reuse,
+                                "Min shared prefix tokens needed to reuse KV cache across turns (0 = off). Nonzero small values speed up multi-turn chats; Increasing raises threshold before reusing cache.",
+                            );
 
                             ui.add_space(4.0);
                             ui.label(RichText::new("Vision Projector (VL --mmproj)").size(11.5).color(theme::p().accent_blue_pill_fg));
@@ -696,11 +848,31 @@ pub fn render_settings_panel(
                                 }
                             });
                             if !chat.load_params.draft_model_path.is_empty() {
-                                dirty |= param_row_u32(ui, "Draft Max Tokens", "draft_max", &mut chat.load_params.draft_max);
+                                dirty |= param_row_u32(
+                                    ui,
+                                    "Draft Max Tokens",
+                                    "draft_max",
+                                    &mut chat.load_params.draft_max,
+                                    "Speculative tokens drafted per step. Increase: higher speedup if draft agrees closely; Decrease: reduces wasted speculation on mismatches.",
+                                );
                             }
 
-                            dirty |= param_row_f32(ui, "RoPE Freq Scale", "rope_freq_scale", &mut chat.load_params.rope_freq_scale, 0.01);
-                            dirty |= param_row_f32(ui, "RoPE Freq Base", "rope_freq_base", &mut chat.load_params.rope_freq_base, 100.0);
+                            dirty |= param_row_f32(
+                                ui,
+                                "RoPE Freq Scale",
+                                "rope_freq_scale",
+                                &mut chat.load_params.rope_freq_scale,
+                                0.01,
+                                "Linear RoPE position scaling factor (0 = use GGUF default). Decrease below 1.0 (e.g. 0.5) to stretch context; leave 0 unless extending model context.",
+                            );
+                            dirty |= param_row_f32(
+                                ui,
+                                "RoPE Freq Base",
+                                "rope_freq_base",
+                                &mut chat.load_params.rope_freq_base,
+                                100.0,
+                                "RoPE theta frequency base (0 = GGUF default). Increase for YaRN/NTK context extension; keep 0 to follow model metadata.",
+                            );
 
                             if loaded_model.is_some() {
                                 ui.add_space(6.0);
@@ -709,16 +881,15 @@ pub fn render_settings_panel(
                                 }
                             }
                         });
-                }
 
-                collapsible_row(ui, &mut state.open_prompt_format, "Prompt Format");
-                if state.open_prompt_format {
-                    settings_inner_card(ui, |ui| {
+                let fmt_t = collapsible_row(ui, &mut state.open_prompt_format, "Prompt Format");
+                animated_collapsible_card(ui, fmt_t, |ui| {
                             if ui
                                 .checkbox(
                                     &mut chat.load_params.jinja_auto,
                                     "Auto use GGUF Jinja template (--jinja)",
                                 )
+                                .on_hover_text("Enable: automatically formats messages using the model's built-in GGUF Jinja template; Disable: uses raw manual prefixes/suffixes below.")
                                 .changed()
                             {
                                 dirty = true;
@@ -759,11 +930,9 @@ pub fn render_settings_panel(
                                 dirty = true;
                             }
                         });
-                }
 
-                collapsible_row(ui, &mut state.open_export_settings, "Export Chat Settings");
-                if state.open_export_settings {
-                    settings_inner_card(ui, |ui| {
+                let exp_t = collapsible_row(ui, &mut state.open_export_settings, "Export Chat Settings");
+                animated_collapsible_card(ui, exp_t, |ui| {
                             ui.label(
                                 RichText::new(format!("Config for '{}'", chat.title))
                                     .size(11.5)
@@ -789,11 +958,9 @@ pub fn render_settings_panel(
                                 action = ChatAction::ExportPresetJson;
                             }
                         });
-                }
 
-                collapsible_row(ui, &mut state.open_model_inspector, "Model Inspector");
-                if state.open_model_inspector {
-                    settings_inner_card(ui, |ui| {
+                let insp_t = collapsible_row(ui, &mut state.open_model_inspector, "Model Inspector");
+                animated_collapsible_card(ui, insp_t, |ui| {
                             let mut map: HashMap<&str, serde_json::Value> = HashMap::new();
                             if let Some(m) = loaded_model {
                                 map.insert("name", serde_json::json!(m.gguf.name));
@@ -845,11 +1012,9 @@ pub fn render_settings_panel(
                                 }
                             });
                         });
-                }
 
-                collapsible_row(ui, &mut state.open_overflow_policy, "Context Overflow Policy");
-                if state.open_overflow_policy {
-                    settings_inner_card(ui, |ui| {
+                let ovf_t = collapsible_row(ui, &mut state.open_overflow_policy, "Context Overflow Policy");
+                animated_collapsible_card(ui, ovf_t, |ui| {
                             ui.label(
                                 RichText::new("Behavior for when the generated tokens length exceeds the context window size.")
                                     .size(11.5)
@@ -857,6 +1022,7 @@ pub fn render_settings_panel(
                             );
                             dirty |= ui
                                 .radio_value(&mut chat.overflow_policy, ContextOverflowPolicy::StopAtLimit, "Stop at limit")
+                                .on_hover_text("Halts with a notice when conversation reaches n_ctx.")
                                 .changed();
                             dirty |= ui
                                 .radio_value(
@@ -864,6 +1030,7 @@ pub fn render_settings_panel(
                                     ContextOverflowPolicy::KeepSystemAndFirstTruncateMiddle,
                                     "Keep the system prompt and the first user message, truncate middle",
                                 )
+                                .on_hover_text("Anchors opening setup and drops oldest middle turns once n_ctx is exceeded.")
                                 .changed();
                             dirty |= ui
                                 .radio_value(
@@ -871,26 +1038,29 @@ pub fn render_settings_panel(
                                     ContextOverflowPolicy::RollingWindow,
                                     "Maintain a rolling window and truncate past messages (default)",
                                 )
+                                .on_hover_text("Automatically trims earliest turns so only the most recent window fits in n_ctx.")
                                 .changed();
                         });
-                }
 
-                collapsible_row(ui, &mut state.open_localization, "Localization");
-                if state.open_localization {
-                    settings_inner_card(ui, |ui| {
+                let loc_t = collapsible_row(ui, &mut state.open_localization, "Localization");
+                animated_collapsible_card(ui, loc_t, |ui| {
                             ui.label(
                                 RichText::new("Set the text direction for the chat interface.")
                                     .size(11.5)
                                     .color(theme::p().accent_blue_pill_fg),
                             );
-                            dirty |= ui.radio_value(&mut chat.rtl, false, "Left-to-Right").changed();
-                            dirty |= ui.radio_value(&mut chat.rtl, true, "Right-to-Left").changed();
+                            dirty |= ui
+                                .radio_value(&mut chat.rtl, false, "Left-to-Right")
+                                .on_hover_text("Standard left-aligned message text flow.")
+                                .changed();
+                            dirty |= ui
+                                .radio_value(&mut chat.rtl, true, "Right-to-Left")
+                                .on_hover_text("Right-aligned message layout for RTL scripts.")
+                                .changed();
                         });
-                }
 
-                collapsible_row(ui, &mut state.open_notes, "Conversation Notes");
-                if state.open_notes {
-                    settings_inner_card(ui, |ui| {
+                let notes_t = collapsible_row(ui, &mut state.open_notes, "Conversation Notes");
+                animated_collapsible_card(ui, notes_t, |ui| {
                             if ui
                                 .add(
                                     TextEdit::multiline(&mut chat.notes)
@@ -903,7 +1073,6 @@ pub fn render_settings_panel(
                                 dirty = true;
                             }
                         });
-                }
             }
         });
 
