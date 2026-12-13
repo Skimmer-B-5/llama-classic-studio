@@ -2221,7 +2221,25 @@ Active Chat Title: {}\n\n{}",
             "role": "system",
             "content": system_prompt,
         })];
+        let mut norm_hist: Vec<(bool, String)> = Vec::with_capacity(self.overlord_history.len());
         for (is_user, content) in &self.overlord_history {
+            if let Some((last_u, last_c)) = norm_hist.last_mut()
+                && *last_u == *is_user
+            {
+                if !content.is_empty() {
+                    if !last_c.is_empty() {
+                        last_c.push_str("\n\n");
+                    }
+                    last_c.push_str(content);
+                }
+            } else {
+                norm_hist.push((*is_user, content.clone()));
+            }
+        }
+        if norm_hist.first().is_some_and(|(is_u, _)| !*is_u) {
+            norm_hist.insert(0, (true, "Observe the chat.".to_string()));
+        }
+        for (is_user, content) in &norm_hist {
             messages.push(serde_json::json!({
                 "role": if *is_user { "user" } else { "assistant" },
                 "content": content,

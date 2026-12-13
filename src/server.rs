@@ -671,6 +671,9 @@ pub fn build_chat_api_payload(
     if normalized.first().is_some_and(|(r, _, _)| *r == Role::Assistant) {
         normalized.insert(0, (Role::User, "Continue.".to_string(), Vec::new()));
     }
+    if normalized.is_empty() {
+        normalized.push((Role::User, "Hello.".to_string(), Vec::new()));
+    }
 
     for (role, content, attachments) in &normalized {
         let role_str = match role {
