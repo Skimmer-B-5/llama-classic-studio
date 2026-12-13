@@ -648,7 +648,31 @@ pub fn build_chat_api_payload(
         }));
     }
 
+    let mut normalized: Vec<(Role, String, Vec<ChatAttachment>)> = Vec::with_capacity(messages.len());
     for (role, content, attachments) in messages {
+        let norm_role = match role {
+            Role::System => Role::User,
+            other => *other,
+        };
+        if let Some((last_role, last_content, last_atts)) = normalized.last_mut()
+            && *last_role == norm_role
+        {
+            if !content.is_empty() {
+                if !last_content.is_empty() {
+                    last_content.push_str("\n\n");
+                }
+                last_content.push_str(content);
+            }
+            last_atts.extend(attachments.iter().cloned());
+        } else {
+            normalized.push((norm_role, content.clone(), attachments.clone()));
+        }
+    }
+    if normalized.first().is_some_and(|(r, _, _)| *r == Role::Assistant) {
+        normalized.insert(0, (Role::User, "Continue.".to_string(), Vec::new()));
+    }
+
+    for (role, content, attachments) in &normalized {
         let role_str = match role {
             Role::User => "user",
             Role::Assistant => "assistant",
@@ -1242,5 +1266,27 @@ mod tests {
         assert!(raw.contains("Maintain third-person past tense."));
         assert!(raw.contains("Waiting beside the dock."));
         assert!(raw.contains("I step onto the gangplank."));
+    }
+
+    #[test]
+    fn api_payload_merges_consecutive_roles_for_strict_jinja_alternation() {
+        let chat = ChatSession::default();
+        let turns = vec![
+            (Role::Assistant, "Opening narration.".to_string(), Vec::new()),
+            (Role::User, "First user line.".to_string(), Vec::new()),
+            (Role::User, "Second user line.".to_string(), Vec::new()),
+            (Role::Assistant, "Reply A.".to_string(), Vec::new()),
+            (Role::Assistant, "Reply B.".to_string(), Vec::new()),
+        ];
+        let payload = build_chat_api_payload(&chat, &turns, false);
+        let msgs = payload["messages"].as_array().expect("messages array");
+        // system + user("Continue.") + assistant("Opening narration.") + user(merged) + assistant(merged)
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[3]["role"], "user");
+        assert_eq!(msgs[3]["content"], "First user line.\n\nSecond user line.");
+        assert_eq!(msgs[4]["role"], "assistant");
+        assert_eq!(msgs[4]["content"], "Reply A.\n\nReply B.");
     }
 }
