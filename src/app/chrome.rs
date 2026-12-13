@@ -1722,4 +1722,169 @@ impl StudioApp {
             }
         }
     }
+
+    pub(super) fn render_overlord_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_overlord_modal {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_overlord_modal = false;
+            return;
+        }
+
+        let srv_ready = self.server.lock().status == ServerStatus::Ready;
+        let mut open = true;
+        let mut send_question: Option<String> = None;
+
+        egui::Window::new("OVERLORD // Neutral Observer")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([660.0, 500.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    theme::pill_badge_bordered(
+                        ui,
+                        "Out-of-Character · Unbiased AI",
+                        theme::p().accent_purple_bg,
+                        theme::p().accent_purple_border,
+                        theme::p().accent_purple_fg,
+                    );
+                    ui.label(
+                        RichText::new("Direct channel to the underlying AI — neutral, unmanipulated, and aware you play the characters.")
+                            .size(11.0)
+                            .color(theme::p().text_muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::outline_button(ui, "Clear").clicked() {
+                            if let Some(ab) = self.overlord_abort.take() {
+                                ab.abort();
+                            }
+                            self.overlord_loading = false;
+                            self.overlord_history.clear();
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                let scroll_h = (ui.available_height() - 48.0).max(160.0);
+                ScrollArea::vertical()
+                    .id_salt("overlord_history_scroll")
+                    .max_height(scroll_h)
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if self.overlord_history.is_empty() && !self.overlord_loading {
+                            ui.add_space(16.0);
+                            ui.label(
+                                RichText::new("Ask Overlord anything about the current chat, character consistency, pacing, or how your roleplay is going.")
+                                    .size(12.5)
+                                    .color(theme::p().text_secondary),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Examples: \"How am I doing in this roleplay so far?\" · \"Are the characters acting consistently?\" · \"What actually happened in the last 3 turns?\"")
+                                    .size(11.5)
+                                    .color(theme::p().text_muted),
+                            );
+                        }
+                        for (is_user, text) in &self.overlord_history {
+                            let (badge, bg, border, fg) = if *is_user {
+                                (
+                                    "YOU",
+                                    theme::p().bg_input,
+                                    theme::p().border,
+                                    theme::p().text_primary,
+                                )
+                            } else {
+                                (
+                                    "OVERLORD",
+                                    theme::p().bg_panel,
+                                    theme::p().accent_purple_border,
+                                    theme::p().accent_purple_fg,
+                                )
+                            };
+                            Frame::new()
+                                .fill(bg)
+                                .stroke(Stroke::new(1.0, border))
+                                .corner_radius(6.0)
+                                .inner_margin(10.0)
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new(badge)
+                                            .font(theme::stats_font(10.5))
+                                            .strong()
+                                            .color(fg),
+                                    );
+                                    ui.add_space(3.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(text)
+                                                .size(13.0)
+                                                .color(theme::p().text_primary),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                });
+                            ui.add_space(6.0);
+                        }
+                        if self.overlord_loading {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Spinner::new().size(14.0));
+                                ui.label(
+                                    RichText::new("Overlord is observing the chat...")
+                                        .size(12.0)
+                                        .color(theme::p().text_muted),
+                                );
+                            });
+                        }
+                    });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let btn_w = 72.0;
+                    let edit_w = (ui.available_width() - btn_w - 8.0).max(120.0);
+                    let enter = ui.input(|i| {
+                        i.key_pressed(egui::Key::Enter)
+                            && !i.modifiers.shift
+                            && !i.modifiers.ctrl
+                            && !i.modifiers.alt
+                    });
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.overlord_input)
+                            .desired_width(edit_w)
+                            .hint_text(if srv_ready {
+                                "Ask Overlord about this chat or your roleplay..."
+                            } else {
+                                "Load a model first to ask Overlord..."
+                            }),
+                    );
+                    if self.overlord_focus_pending {
+                        resp.request_focus();
+                        self.overlord_focus_pending = false;
+                    }
+                    let can_send = srv_ready
+                        && !self.overlord_loading
+                        && !self.overlord_input.trim().is_empty();
+                    if ((resp.has_focus() && enter) || ui.add_enabled(can_send, egui::Button::new("Ask").min_size(egui::vec2(btn_w, 28.0))).clicked())
+                        && can_send
+                    {
+                        send_question = Some(self.overlord_input.trim().to_string());
+                        self.overlord_input.clear();
+                    }
+                });
+            });
+
+        if !open {
+            self.show_overlord_modal = false;
+        }
+        if let Some(q) = send_question {
+            self.spawn_overlord_query(q);
+        }
+    }
 }

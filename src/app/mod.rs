@@ -105,6 +105,9 @@ enum AsyncMsg {
         used: Option<usize>,
         total: Option<usize>,
     },
+    OverlordDone {
+        reply: Result<String, String>,
+    },
     Toast(String),
 }
 
@@ -179,6 +182,12 @@ pub struct StudioApp {
     fts_query: String,
     fts_results: Vec<crate::fts::SearchHit>,
     fts_focus_pending: bool,
+    show_overlord_modal: bool,
+    overlord_input: String,
+    overlord_history: Vec<(bool, String)>,
+    overlord_loading: bool,
+    overlord_focus_pending: bool,
+    overlord_abort: Option<tokio::task::AbortHandle>,
 }
 
 #[derive(Debug, Default)]
@@ -397,6 +406,12 @@ impl StudioApp {
             fts_query: String::new(),
             fts_results: Vec::new(),
             fts_focus_pending: false,
+            show_overlord_modal: false,
+            overlord_input: String::new(),
+            overlord_history: Vec::new(),
+            overlord_loading: false,
+            overlord_focus_pending: false,
+            overlord_abort: None,
         };
 
         // Restore persisted search query, sort, filters, and cached lists immediately.
@@ -941,6 +956,7 @@ impl eframe::App for StudioApp {
         self.handle_summary_modal_action(sum_act);
         self.drive_token_and_kv_telemetry(srv_status);
         self.render_fts_search_modal(&ctx);
+        self.render_overlord_modal(&ctx);
 
         if let Some(ref bench_path) = self.bench_out.clone() {
             let ms = bench_t0.elapsed().as_secs_f32() * 1000.0;

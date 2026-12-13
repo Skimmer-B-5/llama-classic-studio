@@ -114,6 +114,7 @@ pub enum ChatAction {
     AddQuickRewritePreset(CustomRewritePreset),
     RemoveQuickRewritePreset(String),
     ToggleClaudeEasterEgg,
+    OpenOverlordEasterEgg,
     DeleteMessage(u64),
     ReloadModelByPath(String),
     ReloadWithCurrentModel,
@@ -2435,6 +2436,9 @@ fn render_chat_composer(
                                 if state.input_text.trim().eq_ignore_ascii_case("/claude") {
                                     state.input_text.clear();
                                     action = ChatAction::ToggleClaudeEasterEgg;
+                                } else if state.input_text.trim().eq_ignore_ascii_case("/overlord") {
+                                    state.input_text.clear();
+                                    action = ChatAction::OpenOverlordEasterEgg;
                                 } else {
                                     action = ChatAction::SendOrAppend;
                                 }
