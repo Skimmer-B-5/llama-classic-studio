@@ -877,6 +877,27 @@ impl StudioApp {
                         self.chat_ui.kv_cache_total_tokens = total;
                     }
                 }
+                AsyncMsg::OverlordDone { reply } => {
+                    self.overlord_loading = false;
+                    self.overlord_abort = None;
+                    match reply {
+                        Ok(txt) => {
+                            let clean = txt.trim().to_string();
+                            self.overlord_history.push((
+                                false,
+                                if clean.is_empty() {
+                                    "(No response returned.)".to_string()
+                                } else {
+                                    clean
+                                },
+                            ));
+                        }
+                        Err(err) => {
+                            self.overlord_history
+                                .push((false, format!("[Overlord Error: {err}]")));
+                        }
+                    }
+                }
             }
         }
 
@@ -1594,6 +1615,11 @@ impl StudioApp {
                 theme::apply_theme(ctx, next);
                 self.set_toast(format!("Easter Egg: switched to {}", next.label()));
             }
+            ChatAction::OpenOverlordEasterEgg => {
+                self.show_overlord_modal = true;
+                self.overlord_focus_pending = true;
+                self.set_toast("Overlord observer channel opened");
+            }
             ChatAction::DeleteMessage(msg_id) => {
                 let idx = self.active_chat_index();
                 self.chats[idx].messages.retain(|m| m.id != msg_id);
@@ -2140,4 +2166,105 @@ impl StudioApp {
         }
     }
 
+    pub(super) fn spawn_overlord_query(&mut self, question: String) {
+        if let Some(prev) = self.overlord_abort.take() {
+            prev.abort();
+        }
+        self.overlord_history.push((true, question));
+        self.overlord_loading = true;
+
+        let idx = self.active_chat_index();
+        let chat = &self.chats[idx];
+        let mut transcript = String::new();
+        if !chat.system_prompt.trim().is_empty() {
+            transcript.push_str("[Chat System Prompt]\n");
+            transcript.push_str(chat.system_prompt.trim());
+            transcript.push_str("\n\n");
+        }
+        if !chat.continuation_context.trim().is_empty() {
+            transcript.push_str("[Story Continuation Background]\n");
+            transcript.push_str(chat.continuation_context.trim());
+            transcript.push_str("\n\n");
+        }
+        transcript.push_str("[Conversation Transcript]\n");
+        for m in &chat.messages {
+            if let Some(v) = m.current() {
+                let role_lbl = match m.role {
+                    Role::User => "USER",
+                    Role::Assistant => "ASSISTANT",
+                    Role::System => "SYSTEM",
+                };
+                transcript.push_str(&format!("{role_lbl}: {}\n\n", v.content.trim()));
+            }
+        }
+        // Keep transcript within a safe character budget for single-turn meta-observation.
+        const MAX_TRANSCRIPT_CHARS: usize = 20_000;
+        if transcript.chars().count() > MAX_TRANSCRIPT_CHARS {
+            let skip = transcript.chars().count() - MAX_TRANSCRIPT_CHARS;
+            let tail: String = transcript.chars().skip(skip).collect();
+            transcript = format!("[...earlier transcript truncated...]\n{tail}");
+        }
+
+        let system_prompt = format!(
+            "You are OVERLORD — a detached, neutral, unmanipulated meta-observer (like The Watcher). \
+You are the actual underlying AI speaking out-of-character directly to the human user.\n\
+Core rules:\n\
+1. You know the user is the human player/writer controlling the USER turns and playing the characters.\n\
+2. Do NOT roleplay as any character. Speak with your own independent, analytical, unbiased voice.\n\
+3. Give completely honest feedback: if the user's roleplay, pacing, or writing is strong, say so and explain why; if it is weak, repetitive, rushed, or inconsistent, say so plainly without flattery or sugarcoating.\n\
+4. Answer questions accurately using the conversation transcript below.\n\n\
+Active Chat Title: {}\n\n{}",
+            chat.title, transcript
+        );
+
+        let mut messages = vec![serde_json::json!({
+            "role": "system",
+            "content": system_prompt,
+        })];
+        for (is_user, content) in &self.overlord_history {
+            messages.push(serde_json::json!({
+                "role": if *is_user { "user" } else { "assistant" },
+                "content": content,
+            }));
+        }
+
+        let host = self.prefs.server_host.clone();
+        let port = self.prefs.server_port;
+        let tx = self.async_tx.clone();
+        let join = self.rt.spawn(async move {
+            let url = format!("http://{host}:{port}/v1/chat/completions");
+            let body = serde_json::json!({
+                "messages": messages,
+                "stream": false,
+                "temperature": 0.45,
+                "max_tokens": 900,
+                "reasoning_budget": 0,
+                "chat_template_kwargs": { "enable_thinking": false },
+            });
+            let client = reqwest::Client::new();
+            let reply = match client
+                .post(&url)
+                .timeout(std::time::Duration::from_secs(120))
+                .json(&body)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
+                    Ok(val) => Ok(val["choices"][0]["message"]["content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string()),
+                    Err(e) => Err(format!("Failed to parse Overlord response: {e}")),
+                },
+                Ok(resp) => {
+                    let st = resp.status();
+                    let txt = resp.text().await.unwrap_or_default();
+                    Err(format!("llama-server returned {st}: {txt}"))
+                }
+                Err(e) => Err(format!("Request failed: {e}")),
+            };
+            let _ = tx.send(AsyncMsg::OverlordDone { reply });
+        });
+        self.overlord_abort = Some(join.abort_handle());
+    }
 }
