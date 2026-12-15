@@ -11,26 +11,29 @@ use crate::her::arena::{
     train_text_ranking_with_replay, ArenaAsyncEvent, ArenaRound,
 };
 use crate::her::autotrain::{
-    format_duration_hms, parse_feed_items, spawn_autotrain_session, AutoTrainConfig,
-    AutoTrainEvent, AutoTrainProgress, FinishedIdentityResult,
+    format_duration_hms, parse_feed_items, poll_background_world_touch, run_sleep_digest_pass,
+    spawn_autotrain_session, AutoTrainConfig, AutoTrainEvent, AutoTrainProgress,
+    FinishedIdentityResult,
 };
-use crate::her::drives::{tick_gauges, DriveGauge, StarterPreset};
+use crate::her::drives::{tick_gauges, DriveGauge, StarterPreset, UserFrictionTracker};
 use crate::her::forge::{
     ask_model_and_forge_persona, ensure_margaret_thatcher_seeded_once,
     seed_margaret_thatcher_test_persona, ForgeRequest, ForgedPersonaOutcome,
 };
 use crate::her::memory::{
-    familiarity_tier_label, now_unix_secs, AdditionalMemoryRow, AddressMemoryRow, HerMindStore,
-    MainMemoryRow, OpinionRow, PersonaRow,
+    familiarity_tier_label, now_unix_secs, AdditionalMemoryRow, AddressMemoryRow,
+    FailureCaseRow, FeedSubscriptionRow, HerLogRow, HerMindStore, HypothesisRow, MainMemoryRow,
+    MemorySkillRow, OpinionRow, PersonaRow, ProceduralSkillRow, UserBeliefRow,
 };
 use crate::her::nn::SplitMix64;
-use crate::her::policy::{build_state_vec, composite_policy_reward, MacroDrive, PolicyForward};
+use crate::her::policy::{build_state_vec, composite_policy_reward, EffortTier, MacroDrive, PolicyForward};
 use crate::her::reward_net::STATE_DIM;
 use crate::her::runner::{
-    rolling_agreement_ratio, run_one_step_async, spawn_autonomous_runner, split_message_for_pacing,
-    stream_her_chat_turn, AutonomousLogEntry, ChatTurnContextMeta, GlassBoxSnapshot,
-    HerActivityState, RunnerEvent, SharedActivityState,
+    build_llm_client, classify_exit_tone, rolling_agreement_ratio, run_one_step_async,
+    spawn_autonomous_runner, split_message_for_pacing, stream_her_chat_turn, AutonomousLogEntry,
+    ChatTurnContextMeta, GlassBoxSnapshot, HerActivityState, RunnerEvent, SharedActivityState,
 };
+use crate::her::synth;
 use crate::her::tools::{
     self, CustomScriptTool, HerToolsConfig, McpServerConfig, McpToolInfo, McpTransportKind,
 };
@@ -53,6 +56,7 @@ pub enum HerSubView {
     TrainInstincts,
     SoulAndDrives,
     FourModuleMemory,
+    ForensicLogs,
 }
 
 impl HerSubView {
@@ -62,6 +66,17 @@ impl HerSubView {
             Self::TrainInstincts => "Auto-Train (8h)",
             Self::SoulAndDrives => "Identity & Interests",
             Self::FourModuleMemory => "Memory Caches",
+            Self::ForensicLogs => "Logs",
+        }
+    }
+
+    pub fn hover_hint(self) -> &'static str {
+        match self {
+            Self::LiveAndChat => "Direct conversation with background autonomy and collapsible Glass-Box reasoning.",
+            Self::TrainInstincts => "Hands-free study, self-ranking instinct calibration, and custom persona forge.",
+            Self::SoulAndDrives => "Persona switcher, locked core rules, interest gauges, and .charnet Soul export.",
+            Self::FourModuleMemory => "Browse Core Rules, Notes/Vault, Web Cache, Opinions, Hypotheses, Skills & Synth Tools, Feeds & Shelf, and User Model.",
+            Self::ForensicLogs => "Filterable SQLite forensic audit logs across Verify, Synth, Rollback, Cross-Exam, Feed, Shelf, Scraper, Memory, Filter, Drive, and Error.",
         }
     }
 }
@@ -72,6 +87,10 @@ pub enum MemoryTabKind {
     AdditionalVault,
     Addresses,
     Opinions,
+    Hypotheses,
+    SkillsAndSynth,
+    FeedsAndShelf,
+    UserModel,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +110,9 @@ pub enum ToolsUiEvent {
         server_id: String,
         ok: bool,
         tools: Vec<McpToolInfo>,
+        message: String,
+    },
+    SkillActionOutcome {
         message: String,
     },
 }
@@ -127,6 +149,14 @@ pub struct HerUiState {
     pub additional_memories: Vec<AdditionalMemoryRow>,
     pub addresses: Vec<AddressMemoryRow>,
     pub opinions: Vec<OpinionRow>,
+    pub hypotheses: Vec<HypothesisRow>,
+    pub user_beliefs: Vec<UserBeliefRow>,
+    pub procedural_skills: Vec<ProceduralSkillRow>,
+    pub memory_skills: Vec<MemorySkillRow>,
+    pub unresolved_failures: Vec<FailureCaseRow>,
+    pub feed_subs: Vec<FeedSubscriptionRow>,
+    pub forensic_logs: Vec<HerLogRow>,
+    pub log_filter: String,
     pub total_rankings_count: usize,
     pub policy_forward: Option<PolicyForward>,
 
@@ -225,6 +255,17 @@ pub struct HerUiState {
     pub paced_beats_queue: Vec<PacedBeat>,
     pub live_activity_label: String,
 
+    // Cognitive Architecture Pass 1-3 UI controls
+    pub friction_tracker: UserFrictionTracker,
+    pub new_hypothesis_claim: String,
+    pub new_feed_url: String,
+    pub new_feed_kind: String,
+    pub new_feed_topic: String,
+    pub new_belief_key: String,
+    pub new_belief_value: String,
+    pub new_belief_kind: String,
+    pub synth_task_input: String,
+
     pub status_banner: Option<String>,
     pub last_gauge_tick_ui: std::time::Instant,
 }
@@ -251,6 +292,14 @@ impl HerUiState {
             additional_memories: Vec::new(),
             addresses: Vec::new(),
             opinions: Vec::new(),
+            hypotheses: Vec::new(),
+            user_beliefs: Vec::new(),
+            procedural_skills: Vec::new(),
+            memory_skills: Vec::new(),
+            unresolved_failures: Vec::new(),
+            feed_subs: Vec::new(),
+            forensic_logs: Vec::new(),
+            log_filter: "All".to_string(),
             total_rankings_count: 0,
             policy_forward: None,
             stream_collapsed: false,
@@ -332,6 +381,15 @@ impl HerUiState {
             natural_pacing_enabled: true,
             paced_beats_queue: Vec::new(),
             live_activity_label: "idle".to_string(),
+            friction_tracker: UserFrictionTracker::default(),
+            new_hypothesis_claim: String::new(),
+            new_feed_url: String::new(),
+            new_feed_kind: "rss".to_string(),
+            new_feed_topic: String::new(),
+            new_belief_key: String::new(),
+            new_belief_value: String::new(),
+            new_belief_kind: "interest".to_string(),
+            synth_task_input: String::new(),
             status_banner: None,
             last_gauge_tick_ui: std::time::Instant::now(),
         };
@@ -411,6 +469,13 @@ impl HerUiState {
             self.additional_memories.clear();
             self.addresses.clear();
             self.opinions.clear();
+            self.hypotheses.clear();
+            self.user_beliefs.clear();
+            self.procedural_skills.clear();
+            self.memory_skills.clear();
+            self.unresolved_failures.clear();
+            self.feed_subs.clear();
+            self.forensic_logs.clear();
             self.total_rankings_count = 0;
             self.policy_forward = None;
             return;
@@ -436,6 +501,13 @@ impl HerUiState {
         self.additional_memories = store.list_additional_memories(pid, None, 200).unwrap_or_default();
         self.addresses = store.list_addresses(pid, 200).unwrap_or_default();
         self.opinions = store.list_opinions(pid, 120).unwrap_or_default();
+        self.hypotheses = store.list_hypotheses(pid, 80).unwrap_or_default();
+        self.user_beliefs = store.list_user_beliefs(pid, false, 120).unwrap_or_default();
+        self.procedural_skills = store.list_procedural_skills(pid).unwrap_or_default();
+        self.memory_skills = store.list_memory_skills(pid, false).unwrap_or_default();
+        self.unresolved_failures = store.list_unresolved_failures(pid, 40).unwrap_or_default();
+        self.feed_subs = store.list_feed_subscriptions(pid).unwrap_or_default();
+        self.forensic_logs = store.list_logs(pid, Some(&self.log_filter), 200).unwrap_or_default();
         self.total_rankings_count = store.count_rankings(pid);
         if let Some(vid) = self.selected_vault_id {
             if let Some(art) = self.additional_memories.iter().find(|a| a.id == vid) {
@@ -724,6 +796,11 @@ impl HerUiState {
                     self.tools_status_log = message;
                     ctx.request_repaint();
                 }
+                ToolsUiEvent::SkillActionOutcome { message } => {
+                    self.status_banner = Some(message);
+                    need_refresh = true;
+                    ctx.request_repaint();
+                }
             }
         }
 
@@ -804,6 +881,14 @@ fn friendly_drive_name(d: MacroDrive) -> &'static str {
     }
 }
 
+fn pill_hover(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32, hint: &str) {
+    ui.horizontal(|ui| {
+        theme::pill_badge(ui, text, bg, fg);
+    })
+    .response
+    .on_hover_text(hint);
+}
+
 pub fn render_her_view(
     ui: &mut egui::Ui,
     state: &mut HerUiState,
@@ -812,6 +897,7 @@ pub fn render_her_view(
     port: u16,
     srv_status: ServerStatus,
     loaded_model_name: &str,
+    active_n_ctx: u32,
 ) {
     let ctx = ui.ctx().clone();
     state.poll_background(&ctx);
@@ -907,7 +993,16 @@ pub fn render_her_view(
 
             match state.subview {
                 HerSubView::LiveAndChat => {
-                    render_live_and_chat(ui, state, rt, host, port, srv_status, loaded_model_name);
+                    render_live_and_chat(
+                        ui,
+                        state,
+                        rt,
+                        host,
+                        port,
+                        srv_status,
+                        loaded_model_name,
+                        active_n_ctx,
+                    );
                 }
                 HerSubView::TrainInstincts => {
                     render_autotrain_and_coach(ui, state, rt, host, port, srv_status);
@@ -916,7 +1011,10 @@ pub fn render_her_view(
                     render_soul_and_drives(ui, state);
                 }
                 HerSubView::FourModuleMemory => {
-                    render_four_module_memory(ui, state);
+                    render_four_module_memory(ui, state, rt, host, port, srv_status);
+                }
+                HerSubView::ForensicLogs => {
+                    render_forensic_logs_tab(ui, state);
                 }
             }
         });
@@ -986,9 +1084,14 @@ fn render_header(
                     HerSubView::TrainInstincts,
                     HerSubView::SoulAndDrives,
                     HerSubView::FourModuleMemory,
+                    HerSubView::ForensicLogs,
                 ] {
-                    if theme::segmented_button(ui, tab.label(), state.subview == tab).clicked() {
+                    if theme::segmented_button(ui, tab.label(), state.subview == tab)
+                        .on_hover_text(tab.hover_hint())
+                        .clicked()
+                    {
                         state.subview = tab;
+                        state.refresh_selected();
                     }
                 }
 
@@ -1018,9 +1121,15 @@ fn render_header(
 
                     if let Some(pr) = state.active_persona() {
                         let tier = familiarity_tier_label(pr.familiarity_score);
-                        theme::pill_badge(
+                        let effort = state
+                            .glass_box
+                            .as_ref()
+                            .map(|gb| gb.effort_tier.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(EffortTier::Deliberate.label());
+                        pill_hover(
                             ui,
-                            &format!("{} | {tier}", state.live_activity_label),
+                            &format!("{} | {tier} | {effort}", state.live_activity_label),
                             if state.live_activity_label == "idle" {
                                 p.tag_bg
                             } else {
@@ -1031,6 +1140,7 @@ fn render_header(
                             } else {
                                 p.accent_amber_fg
                             },
+                            "Current autonomous state | Relationship familiarity tier | Active Effort Thermostat route (Snap / Deliberate / Investigate).",
                         );
                     }
 
@@ -1123,6 +1233,7 @@ fn render_live_and_chat(
     port: u16,
     srv_status: ServerStatus,
     loaded_model_name: &str,
+    active_n_ctx: u32,
 ) {
     let p = theme::p();
     let Some(pid) = state.selected_persona_id else {
@@ -1132,7 +1243,9 @@ fn render_live_and_chat(
     ui.horizontal_wrapped(|ui| {
         if !state.loop_running {
             ui.add_enabled_ui(srv_status == ServerStatus::Ready && !state.autotrain_running, |ui| {
-                if theme::primary_blue_button(ui, "Start Background Mind").clicked()
+                if theme::primary_blue_button(ui, "Start Background Mind")
+                    .on_hover_text("Runs paced idle curiosity, feed polling, and project shelf checks on CPU.")
+                    .clicked()
                     && let Some(ref store) = state.store
                 {
                     state.stop_flag.store(false, Ordering::Release);
@@ -1152,13 +1265,18 @@ fn render_live_and_chat(
                     ));
                 }
             });
-        } else if theme::outline_button_sized(ui, "Pause Background Mind", [172.0, 30.0]).clicked()
+        } else if theme::outline_button_sized(ui, "Pause Background Mind", [172.0, 30.0])
+            .on_hover_text("Pauses the autonomous background loop immediately.")
+            .clicked()
         {
             state.stop_idle_runner_only();
         }
 
         ui.add_enabled_ui(srv_status == ServerStatus::Ready && !state.autotrain_running, |ui| {
-            if theme::outline_button_sized(ui, "Do One Step", [104.0, 30.0]).clicked() {
+            if theme::outline_button_sized(ui, "Do One Step", [104.0, 30.0])
+                .on_hover_text("Triggers one immediate autonomous thought, browse, or write cycle.")
+                .clicked()
+            {
                 if state.loop_running {
                     state.step_now_flag.store(true, Ordering::Release);
                 } else if let Some(ref store) = state.store {
@@ -1175,14 +1293,16 @@ fn render_live_and_chat(
             }
         });
 
-        if theme::outline_button_sized(ui, "Clean Web Cache", [132.0, 30.0]).clicked()
+        if theme::outline_button_sized(ui, "Clean Web Cache", [132.0, 30.0])
+            .on_hover_text("Deduplicates reading links, compresses old conflict notes into scar residues, and decays stale 7-day user beliefs.")
+            .clicked()
             && let Some(ref store) = state.store
         {
             match store.consolidate_addresses(pid) {
                 Ok(rep) => {
                     state.status_banner = Some(format!(
-                        "Cleaned Web Cache: merged {} duplicates, removed {} stale links",
-                        rep.merged_addresses, rep.pruned_orphans
+                        "Cleaned Cache: merged {} links, pruned {} orphans, decayed {} user beliefs",
+                        rep.merged_addresses, rep.pruned_orphans, rep.decayed_beliefs
                     ));
                     state.refresh_selected();
                 }
@@ -1199,6 +1319,7 @@ fn render_live_and_chat(
             },
             [144.0, 30.0],
         )
+        .on_hover_text("Toggles the side pane displaying active urges and Glass-Box diagnostics.")
         .clicked()
         {
             state.stream_collapsed = !state.stream_collapsed;
@@ -1232,12 +1353,14 @@ fn render_live_and_chat(
             if state.show_glass_box { "Hide Glass-Box" } else { "Glass-Box" },
             [116.0, 28.0],
         )
+        .on_hover_text("Opens the real-time cognitive inspector showing Effort Tier, Think-Tool-Verify hops, Hostile Audit verdicts, unseen notes, and User Model.")
         .clicked()
         {
             state.show_glass_box = !state.show_glass_box;
         }
         if ui
             .checkbox(&mut state.tools_config.live_web_in_chat, "Live Web & Tools in Chat")
+            .on_hover_text("Enables live web search, custom scripts, and configured MCP tools on lookup queries during direct chat.")
             .changed()
         {
             let _ = tools::save_tools_config(&state.tools_config);
@@ -1257,10 +1380,30 @@ fn render_live_and_chat(
     ui.add_space(10.0);
 
     if state.stream_collapsed {
-        render_chat_column(ui, state, rt, pid, host, port, srv_status, loaded_model_name);
+        render_chat_column(
+            ui,
+            state,
+            rt,
+            pid,
+            host,
+            port,
+            srv_status,
+            loaded_model_name,
+            active_n_ctx,
+        );
     } else {
         ui.columns(2, |cols| {
-            render_chat_column(&mut cols[0], state, rt, pid, host, port, srv_status, loaded_model_name);
+            render_chat_column(
+                &mut cols[0],
+                state,
+                rt,
+                pid,
+                host,
+                port,
+                srv_status,
+                loaded_model_name,
+                active_n_ctx,
+            );
 
             theme::section_frame().show(&mut cols[1], |ui| {
                 if state.show_glass_box {
@@ -1365,6 +1508,7 @@ fn render_chat_column(
     port: u16,
     srv_status: ServerStatus,
     loaded_model_name: &str,
+    active_n_ctx: u32,
 ) {
     let p = theme::p();
     theme::section_frame().show(ui, |ui| {
@@ -1520,85 +1664,103 @@ fn render_chat_column(
         if let Some((idx, delta)) = online_feedback
             && let (Some(store), Some(mut persona)) =
                 (&state.store, state.active_persona().cloned())
-            && let Some(msg) = state.chat_messages.get_mut(idx)
-            && msg.state_vec.len() == STATE_DIM
         {
-            let mut sv = [0.0_f32; STATE_DIM];
-            sv.copy_from_slice(&msg.state_vec);
-            let mut rng = SplitMix64::new(now_unix_secs() as u64 ^ (pid as u64));
-            let ai_anchor = String::from(
-                "As an AI language model, here are several balanced objective points to consider.",
-            );
-            let src_tag = if msg.is_unsolicited {
-                if delta > 0.0 { "human_init_glad" } else { "human_init_meh" }
-            } else if delta > 0.0 {
-                "human_chat_good"
+            let prev_user_ctx: String = if idx > 0 {
+                state
+                    .chat_messages
+                    .get(idx - 1)
+                    .map(|m| m.text.clone())
+                    .unwrap_or_default()
             } else {
-                "human_chat_off"
+                String::new()
             };
-            if delta > 0.0 {
-                let _ = train_text_ranking_with_replay(
-                    store,
-                    pid,
-                    &sv,
-                    &msg.text,
-                    &[ai_anchor],
-                    MacroDrive::ContactUser as usize,
-                    src_tag,
-                    &mut rng,
+            if let Some(msg) = state.chat_messages.get_mut(idx)
+                && msg.state_vec.len() == STATE_DIM
+            {
+                let mut sv = [0.0_f32; STATE_DIM];
+                sv.copy_from_slice(&msg.state_vec);
+                let mut rng = SplitMix64::new(now_unix_secs() as u64 ^ (pid as u64));
+                let ai_anchor = String::from(
+                    "As an AI language model, here are several balanced objective points to consider.",
                 );
-            } else {
-                let target_anchor = state
-                    .main_memories
-                    .first()
-                    .map(|m| m.content.clone())
-                    .unwrap_or_else(|| format!("Speak purely in first person strictly as {}.", persona.name));
-                let _ = train_text_ranking_with_replay(
-                    store,
-                    pid,
-                    &sv,
-                    &target_anchor,
-                    &[msg.text.clone()],
-                    MacroDrive::ContactUser as usize,
-                    src_tag,
-                    &mut rng,
-                );
-                if !msg.is_unsolicited {
-                    state.pending_repair_note = Some(
-                        "Previous reply felt off-tone/cliché — stay grounded in lived voice and avoid generic helper phrasing.".to_string(),
-                    );
-                }
-            }
-            if msg.is_unsolicited {
-                // Explicit ContactUser RL policy update on Glad / Meh
-                let r_bt = if !msg.reply_proj.is_empty() {
-                    persona.charnet.reward_net.score(&sv, &msg.reply_proj)
+                let src_tag = if msg.is_unsolicited {
+                    if delta > 0.0 { "human_init_glad" } else { "human_init_meh" }
+                } else if delta > 0.0 {
+                    "human_chat_good"
                 } else {
-                    0.0
+                    "human_chat_off"
                 };
-                let comp = composite_policy_reward(r_bt, 0.5, 0.0, Some(delta));
-                persona.charnet.policy.update_a2c(
-                    &sv,
-                    MacroDrive::ContactUser as usize,
-                    comp,
-                    None,
-                    4e-3,
-                );
-                let _ = store.save_persona_state(pid, None, &persona.gauges, &persona.charnet);
-            }
-            msg.ranked_delta = Some(delta);
-            state.status_banner = Some(if msg.is_unsolicited {
                 if delta > 0.0 {
-                    "Glad (+): reinforced unsolicited initiation drive & filter".to_string()
+                    let _ = train_text_ranking_with_replay(
+                        store,
+                        pid,
+                        &sv,
+                        &msg.text,
+                        &[ai_anchor],
+                        MacroDrive::ContactUser as usize,
+                        src_tag,
+                        &mut rng,
+                    );
                 } else {
-                    "Meh (-): quieted unsolicited initiation frequency & filter".to_string()
+                    let target_anchor = state
+                        .main_memories
+                        .first()
+                        .map(|m| m.content.clone())
+                        .unwrap_or_else(|| format!("Speak purely in first person strictly as {}.", persona.name));
+                    let _ = train_text_ranking_with_replay(
+                        store,
+                        pid,
+                        &sv,
+                        &target_anchor,
+                        &[msg.text.clone()],
+                        MacroDrive::ContactUser as usize,
+                        src_tag,
+                        &mut rng,
+                    );
+                    let fk = if msg.is_unsolicited { "meh" } else { "off" };
+                    let _ = store.record_failure_case(pid, &prev_user_ctx, &msg.text, fk);
+                    if !msg.is_unsolicited {
+                        state.pending_repair_note = Some(
+                            "Previous reply felt off-tone/cliché — stay grounded in lived voice and avoid generic helper phrasing.".to_string(),
+                        );
+                    }
                 }
-            } else if delta > 0.0 {
-                "Trained Filter (+): reinforced authentic voice".to_string()
-            } else {
-                "Trained Filter (-): stored 1-turn repair cue & penalized off-character tone".to_string()
-            });
-            state.refresh_selected();
+                if msg.is_unsolicited {
+                    let r_bt = if !msg.reply_proj.is_empty() {
+                        persona.charnet.reward_net.score(&sv, &msg.reply_proj)
+                    } else {
+                        0.0
+                    };
+                    let comp = composite_policy_reward(r_bt, 0.5, 0.0, Some(delta));
+                    persona.charnet.policy.update_a2c(
+                        &sv,
+                        MacroDrive::ContactUser as usize,
+                        comp,
+                        None,
+                        4e-3,
+                    );
+                    let _ = store.save_persona_state(pid, None, &persona.gauges, &persona.charnet);
+                }
+                msg.ranked_delta = Some(delta);
+                let rollback_alert = store
+                    .record_feedback_and_check_rollback(pid, delta > 0.0)
+                    .ok()
+                    .flatten();
+                state.status_banner = Some(if let Some(alert) = rollback_alert {
+                    alert
+                } else if msg.is_unsolicited {
+                    if delta > 0.0 {
+                        "Glad (+): reinforced unsolicited initiation drive & filter".to_string()
+                    } else {
+                        "Meh (-): quieted initiation frequency & recorded failure case".to_string()
+                    }
+                } else if delta > 0.0 {
+                    "Trained Filter (+): reinforced authentic voice".to_string()
+                } else {
+                    "Trained Filter (-): stored repair cue & failure case for SleepDigest".to_string()
+                });
+                state.refresh_selected();
+            }
         }
 
         ui.add_space(8.0);
@@ -1661,6 +1823,22 @@ fn render_chat_column(
             });
             if let Some(ref store) = state.store {
                 state.paced_beats_queue.clear();
+                let u_emb = store.embed(&user_text);
+                let u_words = user_text.split_whitespace().count();
+                let prev_reply = state
+                    .chat_messages
+                    .iter()
+                    .rev()
+                    .find(|m| !m.is_user && !m.text.is_empty())
+                    .map(|m| m.text.as_str())
+                    .unwrap_or("");
+                let is_tense = classify_exit_tone(&user_text, prev_reply) == "tense";
+                let friction_signals = state.friction_tracker.observe_turn(
+                    now_unix_secs(),
+                    u_words,
+                    &u_emb,
+                    is_tense,
+                );
                 let interrupted = {
                     let act = state.shared_activity.lock();
                     if act.is_busy() {
@@ -1671,10 +1849,12 @@ fn render_chat_column(
                 };
                 let ctx_meta = ChatTurnContextMeta {
                     loaded_model_name: loaded_model_name.to_string(),
+                    active_n_ctx: active_n_ctx.max(2048),
                     persona_filter_enabled: state.persona_filter_enabled,
                     pending_repair_note: state.pending_repair_note.clone(),
                     rolling_agreement_ratio: rolling_agreement_ratio(&state.agreement_samples),
                     interrupted_activity: interrupted,
+                    friction_signals,
                 };
                 state.chat_streaming = true;
                 let h = rt.spawn(stream_her_chat_turn(
@@ -2734,32 +2914,45 @@ fn render_prob_bar(ui: &mut egui::Ui, label: &str, v01: f32, fill: Color32) {
 // 4. ISOLATED MEMORY CACHES
 // ------------------------------------------------------------------
 
-fn render_four_module_memory(ui: &mut egui::Ui, state: &mut HerUiState) {
+fn render_four_module_memory(
+    ui: &mut egui::Ui,
+    state: &mut HerUiState,
+    rt: &tokio::runtime::Runtime,
+    host: &str,
+    port: u16,
+    srv_status: ServerStatus,
+) {
     let p = theme::p();
+    let Some(pid) = state.selected_persona_id else {
+        return;
+    };
     ui.horizontal_wrapped(|ui| {
         if theme::segmented_button(
             ui,
             &format!("Core Rules - Locked ({})", state.main_memories.len()),
             state.memory_tab == MemoryTabKind::MainLocked,
         )
+        .on_hover_text("Immutable core worldview, voice, workflow rules, blind spots, and tool habits frozen at Zone 1.")
         .clicked()
         {
             state.memory_tab = MemoryTabKind::MainLocked;
         }
         if theme::segmented_button(
             ui,
-            &format!("Notes & Writings Cache ({})", state.additional_memories.len()),
+            &format!("Notes & Writings ({})", state.additional_memories.len()),
             state.memory_tab == MemoryTabKind::AdditionalVault,
         )
+        .on_hover_text("Fluid notes, open questions, artifacts, callbacks, scar residues, and 15 voice exemplars.")
         .clicked()
         {
             state.memory_tab = MemoryTabKind::AdditionalVault;
         }
         if theme::segmented_button(
             ui,
-            &format!("Web Reading Cache ({})", state.addresses.len()),
+            &format!("Web Cache ({})", state.addresses.len()),
             state.memory_tab == MemoryTabKind::Addresses,
         )
+        .on_hover_text("Pointer-only web index storing URIs, distilled impressions, and coverage tags.")
         .clicked()
         {
             state.memory_tab = MemoryTabKind::Addresses;
@@ -2769,13 +2962,56 @@ fn render_four_module_memory(ui: &mut egui::Ui, state: &mut HerUiState) {
             &format!("Opinions ({})", state.opinions.len()),
             state.memory_tab == MemoryTabKind::Opinions,
         )
+        .on_hover_text("Tracked convictions with reasoning provenance and manual conviction adjustment.")
         .clicked()
         {
             state.memory_tab = MemoryTabKind::Opinions;
         }
+        if theme::segmented_button(
+            ui,
+            &format!("Hypotheses ({})", state.hypotheses.len()),
+            state.memory_tab == MemoryTabKind::Hypotheses,
+        )
+        .on_hover_text("Falsifiable active, confirmed, and refuted theses tested with counter-evidence.")
+        .clicked()
+        {
+            state.memory_tab = MemoryTabKind::Hypotheses;
+        }
+        if theme::segmented_button(
+            ui,
+            &format!("Skills & Synth ({}/{})", state.memory_skills.iter().filter(|s| s.active).count(), state.procedural_skills.len()),
+            state.memory_tab == MemoryTabKind::SkillsAndSynth,
+        )
+        .on_hover_text("Inspect versioned memory digestion skills (with rollback) and sandboxed Python procedural tools.")
+        .clicked()
+        {
+            state.memory_tab = MemoryTabKind::SkillsAndSynth;
+        }
+        if theme::segmented_button(
+            ui,
+            &format!("Feeds & Shelf ({})", state.feed_subs.iter().filter(|f| f.active).count()),
+            state.memory_tab == MemoryTabKind::FeedsAndShelf,
+        )
+        .on_hover_text("Self-managed RSS/arXiv/Reddit feed subscriptions (max 5) and optional Read-Only Project Shelf.")
+        .clicked()
+        {
+            state.memory_tab = MemoryTabKind::FeedsAndShelf;
+        }
+        if theme::segmented_button(
+            ui,
+            &format!("User Model ({})", state.user_beliefs.iter().filter(|b| b.valid_until.is_none()).count()),
+            state.memory_tab == MemoryTabKind::UserModel,
+        )
+        .on_hover_text("Transparent Theory of Mind ledger showing what Her currently infers about your goals, skepticism, and interests.")
+        .clicked()
+        {
+            state.memory_tab = MemoryTabKind::UserModel;
+        }
         if let (Some(store), Some(persona)) = (&state.store, state.active_persona().cloned()) {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::outline_button_sized(ui, "Open desk.md", [118.0, 28.0]).clicked()
+                if theme::outline_button_sized(ui, "Open desk.md", [118.0, 28.0])
+                    .on_hover_text("Opens Her's bidirectional shared desk.md scratchpad file externally.")
+                    .clicked()
                     && let Ok(desk_path) = store.ensure_desk_file(persona.id, &persona.name)
                 {
                     let _ = open_file_externally(&desk_path);
@@ -2950,6 +3186,532 @@ fn render_four_module_memory(ui: &mut egui::Ui, state: &mut HerUiState) {
                 state.refresh_selected();
             }
         }
+        MemoryTabKind::Hypotheses => {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.new_hypothesis_claim)
+                        .hint_text("Enter a testable, falsifiable claim for Her to test with counter-evidence...")
+                        .desired_width(f32::INFINITY),
+                )
+                .on_hover_text("Propose a falsifiable claim; idle study cycles actively search for refuting counter-evidence.");
+                if theme::primary_blue_button(ui, "+ Add Hypothesis")
+                    .on_hover_text("Adds an active hypothesis (50% starting confidence) tested chronologically from oldest to newest.")
+                    .clicked()
+                    && !state.new_hypothesis_claim.trim().is_empty()
+                    && let Some(ref store) = state.store
+                {
+                    let _ = store.upsert_hypothesis(pid, &state.new_hypothesis_claim, "Manual", 0.55);
+                    state.new_hypothesis_claim.clear();
+                    state.refresh_selected();
+                }
+            });
+            ui.add_space(6.0);
+            let mut ev_action: Option<(i64, bool)> = None;
+            ScrollArea::vertical().id_salt("her_mem_hypotheses").show(ui, |ui| {
+                if state.hypotheses.is_empty() {
+                    ui.label(RichText::new("No hypotheses yet. Add a testable thesis above.").color(p.text_muted));
+                    return;
+                }
+                for h in &state.hypotheses {
+                    theme::card_frame().show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let (bg, fg) = match h.status.as_str() {
+                                "confirmed" => (p.accent_green_bg, p.accent_green),
+                                "refuted" => (p.accent_red_bg, p.accent_red),
+                                _ => (p.accent_blue_pill_bg, p.accent_blue_pill_fg),
+                            };
+                            pill_hover(
+                                ui,
+                                &h.status.to_uppercase(),
+                                bg,
+                                fg,
+                                "Status flips to REFUTED if confidence drops below 25% or CONFIRMED >= 88% with 2+ supporting refs.",
+                            );
+                            pill_hover(
+                                ui,
+                                &format!("Conf {:.0}%", h.confidence * 100.0),
+                                p.tag_bg,
+                                p.heading_fg,
+                                "Current epistemic confidence adjusted by supporting vs falsifying evidence.",
+                            );
+                            pill_hover(
+                                ui,
+                                &format!("+{} / -{} refs", h.supporting_refs.len(), h.falsifying_refs.len()),
+                                p.tag_bg,
+                                p.text_secondary,
+                                "Count of supporting vs falsifying references logged.",
+                            );
+                            if !h.drive_name.is_empty() {
+                                theme::pill_badge(ui, &h.drive_name, p.tag_bg, p.text_muted);
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if theme::outline_button_sized(ui, "Counter -", [78.0, 22.0])
+                                    .on_hover_text("Records manual counter-evidence (-0.18 confidence); marks Refuted below 25%.")
+                                    .clicked()
+                                {
+                                    ev_action = Some((h.id, false));
+                                }
+                                if theme::outline_button_sized(ui, "Support +", [78.0, 22.0])
+                                    .on_hover_text("Records manual supporting evidence (+0.15 confidence).")
+                                    .clicked()
+                                {
+                                    ev_action = Some((h.id, true));
+                                }
+                            });
+                        });
+                        ui.label(RichText::new(&h.claim).color(p.text_primary));
+                        render_prob_bar(ui, "Confidence", h.confidence, p.accent_blue_pill_fg);
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+            if let Some((hid, sup)) = ev_action
+                && let Some(ref store) = state.store
+            {
+                let _ = store.record_hypothesis_evidence(
+                    hid,
+                    sup,
+                    "manual://ui",
+                    if sup { 0.15 } else { 0.18 },
+                    if sup { "Confirmed manually" } else { "Challenged manually" },
+                );
+                state.refresh_selected();
+            }
+        }
+        MemoryTabKind::SkillsAndSynth => {
+            ui.columns(2, |cols| {
+                // LEFT: Evolving Memory Skills + Failure Queue + SleepDigest
+                theme::section_frame().show(&mut cols[0], |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Memory Skills & Rollback Lock")
+                                .font(theme::display_font(13.5))
+                                .color(p.heading_fg),
+                        )
+                        .on_hover_text("Self-evolving memory digestion procedures protected by automatic 10-turn quality rollback.");
+                        pill_hover(
+                            ui,
+                            &format!("Unresolved Failures: {}", state.unresolved_failures.len()),
+                            if state.unresolved_failures.len() >= 3 { p.accent_amber_bg } else { p.tag_bg },
+                            if state.unresolved_failures.len() >= 3 { p.accent_amber_fg } else { p.text_secondary },
+                            "Off, Meh, and Audit Bluff turns queue here; >=3 trigger Designer skill mutation during SleepDigest.",
+                        );
+                        ui.add_enabled_ui(srv_status == ServerStatus::Ready, |ui| {
+                            if theme::outline_button_sized(ui, "Run SleepDigest", [122.0, 24.0])
+                                .on_hover_text("Runs consolidation, weekly belief decay, skill evolution, and silent cross-persona cross-examination now.")
+                                .clicked()
+                                && let Some(store) = state.store.clone()
+                            {
+                                let h_s = host.to_string();
+                                let tx = state.tools_tx.clone();
+                                rt.spawn(async move {
+                                    let llm_c = build_llm_client(60);
+                                    let msg = match run_sleep_digest_pass(&llm_c, &store, pid, &h_s, port).await {
+                                        Ok((r, notes)) => format!(
+                                            "SleepDigest finished (decayed {} beliefs). {}",
+                                            r.decayed_beliefs,
+                                            notes.join(" | ")
+                                        ),
+                                        Err(e) => format!("SleepDigest error: {e}"),
+                                    };
+                                    let _ = tx.send(ToolsUiEvent::SkillActionOutcome { message: msg });
+                                });
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    let mut rollback_skill: Option<String> = None;
+                    ScrollArea::vertical().id_salt("her_mem_skills_list").show(ui, |ui| {
+                        for sk in state.memory_skills.iter().filter(|s| s.active) {
+                            theme::card_frame().show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(&sk.skill_name).font(theme::display_font(12.5)).color(p.heading_fg));
+                                    pill_hover(
+                                        ui,
+                                        &format!("v{}", sk.version),
+                                        p.accent_blue_pill_bg,
+                                        p.accent_blue_pill_fg,
+                                        "Version incremented automatically when Designer tightens the skill from failure cases.",
+                                    );
+                                    theme::pill_badge(ui, &format!("uses {}", sk.uses), p.tag_bg, p.text_muted);
+                                    if sk.version > 1 {
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if theme::outline_button_sized(ui, "Rollback", [74.0, 22.0])
+                                                .on_hover_text("Reverts this skill immediately back to v(n-1).")
+                                                .clicked()
+                                            {
+                                                rollback_skill = Some(sk.skill_name.clone());
+                                            }
+                                        });
+                                    }
+                                });
+                                ui.label(RichText::new(&sk.prompt_template).font(theme::stats_font(11.0)).color(p.text_secondary));
+                            });
+                            ui.add_space(4.0);
+                        }
+                    });
+                    if let Some(sname) = rollback_skill
+                        && let Some(ref store) = state.store
+                    {
+                        let _ = store.rollback_memory_skill(pid, &sname);
+                        state.refresh_selected();
+                    }
+                });
+
+                // RIGHT: Sandboxed Python Procedural Micro-Tools
+                theme::section_frame().show(&mut cols[1], |ui| {
+                    ui.label(
+                        RichText::new("Sandboxed Python Micro-Tools")
+                            .font(theme::display_font(13.5))
+                            .color(p.heading_fg),
+                    )
+                    .on_hover_text("Scripts pass strict AST allowlisting, execute solely inside ./scratch with an 8s timeout, and persist only after exit code 0.");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.synth_task_input)
+                                .hint_text("Task for new sandboxed Python tool (e.g. compute compound inflation variance)...")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_enabled_ui(srv_status == ServerStatus::Ready && !state.synth_task_input.trim().is_empty(), |ui| {
+                            if theme::primary_blue_button(ui, "Synth & Test")
+                                .on_hover_text("Generates Python code via LLM, validates AST safety, and runs up to 3 repair tries inside scratch/.")
+                                .clicked()
+                                && let Some(store) = state.store.clone()
+                            {
+                                let task = state.synth_task_input.clone();
+                                state.synth_task_input.clear();
+                                let h_s = host.to_string();
+                                let tx = state.tools_tx.clone();
+                                rt.spawn(async move {
+                                    let llm_c = build_llm_client(60);
+                                    let msg = match synth::synthesize_and_run_microtool(&llm_c, &store, pid, &h_s, port, &task).await {
+                                        Ok(res) => format!(
+                                            "Saved '{}' ({}ms, {} attempt(s)): {}",
+                                            res.skill.as_ref().map(|s| s.name.as_str()).unwrap_or("tool"),
+                                            res.duration_ms,
+                                            res.attempts_used,
+                                            res.stdout.chars().take(160).collect::<String>()
+                                        ),
+                                        Err(e) => format!("Synth error: {e}"),
+                                    };
+                                    let _ = tx.send(ToolsUiEvent::SkillActionOutcome { message: msg });
+                                });
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    let mut toggle_id: Option<(i64, String)> = None;
+                    let mut del_id: Option<i64> = None;
+                    let mut run_name: Option<String> = None;
+                    ScrollArea::vertical().id_salt("her_proc_skills_list").show(ui, |ui| {
+                        if state.procedural_skills.is_empty() {
+                            ui.label(RichText::new("No synthesized tools yet. Ask an Investigate question or synthesize above.").color(p.text_muted));
+                            return;
+                        }
+                        for ps in &state.procedural_skills {
+                            theme::card_frame().show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(&ps.name).font(theme::display_font(12.5)).color(p.heading_fg));
+                                    pill_hover(
+                                        ui,
+                                        &ps.status,
+                                        if ps.status == "active" { p.accent_green_bg } else { p.accent_amber_bg },
+                                        if ps.status == "active" { p.accent_green } else { p.accent_amber_fg },
+                                        "Tool lifecycle status: active, disabled, or auto rolled_back.",
+                                    );
+                                    pill_hover(
+                                        ui,
+                                        &format!("ok:{} fail:{}", ps.success_count, ps.fail_count),
+                                        p.tag_bg,
+                                        p.text_secondary,
+                                        "Observed sandbox execution counts.",
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if theme::outline_button_sized(ui, "Delete", [58.0, 22.0])
+                                            .on_hover_text("Deletes this script from SQLite and synth/.")
+                                            .clicked()
+                                        {
+                                            del_id = Some(ps.id);
+                                        }
+                                        let next_st = if ps.status == "active" { "disabled" } else { "active" };
+                                        let lbl = if ps.status == "active" { "Disable" } else { "Enable" };
+                                        if theme::outline_button_sized(ui, lbl, [60.0, 22.0])
+                                            .on_hover_text("Toggles whether Her may invoke this saved skill.")
+                                            .clicked()
+                                        {
+                                            toggle_id = Some((ps.id, next_st.to_string()));
+                                        }
+                                        if ps.status == "active"
+                                            && theme::outline_button_sized(ui, "Run", [46.0, 22.0])
+                                                .on_hover_text("Re-validates AST and runs inside scratch/ with 8s timeout.")
+                                                .clicked()
+                                        {
+                                            run_name = Some(ps.name.clone());
+                                        }
+                                    });
+                                });
+                                ui.label(RichText::new(&ps.description).font(theme::stats_font(11.0)).color(p.text_secondary));
+                            });
+                            ui.add_space(4.0);
+                        }
+                    });
+                    if let Some((sid, st)) = toggle_id
+                        && let Some(ref store) = state.store
+                    {
+                        let _ = store.set_procedural_skill_status(sid, &st);
+                        state.refresh_selected();
+                    }
+                    if let Some(sid) = del_id
+                        && let Some(ref store) = state.store
+                    {
+                        let _ = store.delete_procedural_skill(sid);
+                        state.refresh_selected();
+                    }
+                    if let Some(sn) = run_name
+                        && let Some(store) = state.store.clone()
+                    {
+                        let tx = state.tools_tx.clone();
+                        rt.spawn(async move {
+                            let msg = match synth::run_saved_procedural_skill(&store, pid, &sn).await {
+                                Ok((_, out)) => format!("Ran '{}': {}", sn, out.stdout.chars().take(180).collect::<String>()),
+                                Err(e) => format!("Skill '{}' error: {e}", sn),
+                            };
+                            let _ = tx.send(ToolsUiEvent::SkillActionOutcome { message: msg });
+                        });
+                    }
+                });
+            });
+        }
+        MemoryTabKind::FeedsAndShelf => {
+            ui.columns(2, |cols| {
+                // LEFT: Feed Radar (max 5 active)
+                theme::section_frame().show(&mut cols[0], |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Self-Managed Feed Radar (Max 5 Active)").font(theme::display_font(13.5)).color(p.heading_fg))
+                            .on_hover_text("Polls RSS/Atom/arXiv/Reddit feeds; auto-unsubscribes feeds whose novelty EMA stays < 0.18 across 3 polls.");
+                        ui.add_enabled_ui(srv_status == ServerStatus::Ready, |ui| {
+                            if theme::outline_button_sized(ui, "Poll Now", [82.0, 24.0])
+                                .on_hover_text("Polls one due feed and scans Project Shelf immediately.")
+                                .clicked()
+                                && let Some(store) = state.store.clone()
+                            {
+                                let h_s = host.to_string();
+                                let tx = state.tools_tx.clone();
+                                rt.spawn(async move {
+                                    let llm_c = build_llm_client(45);
+                                    let web_c = web::build_client();
+                                    let notes = poll_background_world_touch(&llm_c, &web_c, &store, pid, &h_s, port).await;
+                                    let msg = if notes.is_empty() {
+                                        "Feed/Shelf poll completed (no new due updates)".to_string()
+                                    } else {
+                                        notes.join(" | ")
+                                    };
+                                    let _ = tx.send(ToolsUiEvent::SkillActionOutcome { message: msg });
+                                });
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        egui::ComboBox::from_id_salt("her_feed_kind_box")
+                            .selected_text(&state.new_feed_kind)
+                            .width(72.0)
+                            .show_ui(ui, |ui| {
+                                for k in ["rss", "arxiv", "reddit"] {
+                                    ui.selectable_value(&mut state.new_feed_kind, k.to_string(), k);
+                                }
+                            });
+                        ui.add(egui::TextEdit::singleline(&mut state.new_feed_topic).hint_text("Topic tag").desired_width(90.0));
+                        ui.add(egui::TextEdit::singleline(&mut state.new_feed_url).hint_text("https://export.arxiv.org/rss/cs.AI").desired_width(f32::INFINITY));
+                        if theme::outline_button_sized(ui, "+ Feed", [64.0, 24.0])
+                            .on_hover_text("Subscribes to a new RSS, Atom, arXiv, or Reddit .json feed (up to 5 active).")
+                            .clicked()
+                            && !state.new_feed_url.trim().is_empty()
+                            && let Some(ref store) = state.store
+                        {
+                            match store.upsert_feed_subscription(pid, &state.new_feed_url, &state.new_feed_kind, &state.new_feed_topic) {
+                                Ok(_) => {
+                                    state.new_feed_url.clear();
+                                    state.new_feed_topic.clear();
+                                    state.refresh_selected();
+                                }
+                                Err(e) => state.status_banner = Some(e),
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let mut toggle_feed: Option<(i64, bool)> = None;
+                    let mut del_feed: Option<i64> = None;
+                    ScrollArea::vertical().id_salt("her_feeds_list").show(ui, |ui| {
+                        for f in &state.feed_subs {
+                            theme::card_frame().show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    theme::pill_badge(ui, &f.feed_kind, p.accent_blue_pill_bg, p.accent_blue_pill_fg);
+                                    if !f.topic_tag.is_empty() {
+                                        theme::pill_badge(ui, &f.topic_tag, p.tag_bg, p.heading_fg);
+                                    }
+                                    pill_hover(
+                                        ui,
+                                        &format!("Novelty EMA {:.0}%", f.novelty_ema * 100.0),
+                                        if f.active { p.accent_green_bg } else { p.tag_bg },
+                                        if f.active { p.accent_green } else { p.text_muted },
+                                        "Auto-deactivates if Novelty EMA falls below 18% for 3 polls.",
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if theme::outline_button_sized(ui, "Delete", [58.0, 22.0])
+                                            .on_hover_text("Removes feed subscription.")
+                                            .clicked()
+                                        {
+                                            del_feed = Some(f.id);
+                                        }
+                                        if theme::outline_button_sized(ui, if f.active { "Pause" } else { "Resume" }, [62.0, 22.0])
+                                            .on_hover_text("Pauses or reactivates polling for this feed.")
+                                            .clicked()
+                                        {
+                                            toggle_feed = Some((f.id, !f.active));
+                                        }
+                                    });
+                                });
+                                ui.label(RichText::new(&f.feed_url).font(theme::stats_font(10.5)).color(p.text_muted));
+                            });
+                            ui.add_space(3.0);
+                        }
+                    });
+                    if let Some((fid, act)) = toggle_feed
+                        && let Some(ref store) = state.store
+                    {
+                        let _ = store.set_feed_active(fid, act);
+                        state.refresh_selected();
+                    }
+                    if let Some(fid) = del_feed
+                        && let Some(ref store) = state.store
+                    {
+                        let _ = store.delete_feed_subscription(fid);
+                        state.refresh_selected();
+                    }
+                });
+
+                // RIGHT: Scoped Read-Only Project Shelf
+                theme::section_frame().show(&mut cols[1], |ui| {
+                    ui.label(RichText::new("Scoped Read-Only Project Shelf").font(theme::display_font(13.5)).color(p.heading_fg))
+                        .on_hover_text("Opt-in read-only folder scanner: detects file edits on top 25 recent text files, rejects symlinks, and never writes inside your folder.");
+                    ui.add_space(4.0);
+                    let cur_shelf = state
+                        .active_persona()
+                        .and_then(|pr| pr.shelf_path.clone())
+                        .unwrap_or_else(|| "(None selected — strictly disabled)".to_string());
+                    ui.label(RichText::new(format!("Active Shelf Path: {cur_shelf}")).font(theme::stats_font(11.0)).color(p.text_secondary));
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if theme::primary_blue_button(ui, "Choose Folder...")
+                            .on_hover_text("Select one local project folder for read-only idle observation.")
+                            .clicked()
+                            && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                            && let Some(ref store) = state.store
+                        {
+                            let _ = store.set_persona_shelf_path(pid, Some(&dir.to_string_lossy()));
+                            state.status_banner = Some(format!("Set read-only shelf -> {}", dir.display()));
+                            state.refresh_selected();
+                        }
+                        if theme::outline_button_sized(ui, "Scan Now", [88.0, 28.0])
+                            .on_hover_text("Hashes the 25 newest text/code files and records unseen changes cleanly.")
+                            .clicked()
+                            && let Some(ref store) = state.store
+                        {
+                            match crate::her::autotrain::poll_readonly_shelf_tick(store, pid) {
+                                Ok(Some(m)) => state.status_banner = Some(m),
+                                Ok(None) => state.status_banner = Some("Shelf checked: no new changes.".into()),
+                                Err(e) => state.status_banner = Some(format!("Shelf blocked/error: {e}")),
+                            }
+                            state.refresh_selected();
+                        }
+                        if theme::outline_button_sized(ui, "Clear Shelf", [92.0, 28.0])
+                            .on_hover_text("Detaches the Project Shelf folder from this persona.")
+                            .clicked()
+                            && let Some(ref store) = state.store
+                        {
+                            let _ = store.set_persona_shelf_path(pid, None);
+                            state.status_banner = Some("Cleared Project Shelf path".into());
+                            state.refresh_selected();
+                        }
+                    });
+                });
+            });
+        }
+        MemoryTabKind::UserModel => {
+            ui.label(
+                RichText::new("Dynamic Theory of Mind: transparent model of what Her believes about your goals, skepticism, interests, and habits (decays if unreinforced > 7 days).")
+                    .font(theme::stats_font(11.5))
+                    .color(p.text_muted),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("her_new_belief_kind")
+                    .selected_text(&state.new_belief_kind)
+                    .width(92.0)
+                    .show_ui(ui, |ui| {
+                        for k in ["goal", "skepticism", "interest", "blind_spot", "habit"] {
+                            ui.selectable_value(&mut state.new_belief_kind, k.to_string(), k);
+                        }
+                    });
+                ui.add(egui::TextEdit::singleline(&mut state.new_belief_key).hint_text("Key (e.g. rigor)").desired_width(130.0));
+                ui.add(egui::TextEdit::singleline(&mut state.new_belief_value).hint_text("Observation about you...").desired_width(f32::INFINITY));
+                if theme::outline_button_sized(ui, "+ Add", [60.0, 24.0])
+                    .on_hover_text("Adds or updates a belief row in `user_mental_model` (closing conflicting values bi-temporally).")
+                    .clicked()
+                    && !state.new_belief_key.trim().is_empty()
+                    && !state.new_belief_value.trim().is_empty()
+                    && let Some(ref store) = state.store
+                {
+                    let _ = store.upsert_user_belief(pid, &state.new_belief_key, &state.new_belief_value, &state.new_belief_kind, 0.75);
+                    state.new_belief_key.clear();
+                    state.new_belief_value.clear();
+                    state.refresh_selected();
+                }
+            });
+            ui.add_space(6.0);
+            let mut del_bid: Option<i64> = None;
+            ScrollArea::vertical().id_salt("her_mem_user_model").show(ui, |ui| {
+                if state.user_beliefs.is_empty() {
+                    ui.label(RichText::new("No beliefs recorded about you yet.").color(p.text_muted));
+                    return;
+                }
+                for b in &state.user_beliefs {
+                    theme::card_frame().show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            theme::pill_badge(ui, &b.kind, p.accent_purple_bg, p.accent_purple_fg);
+                            ui.label(RichText::new(&b.belief_key).font(theme::display_font(12.5)).color(p.heading_fg));
+                            pill_hover(
+                                ui,
+                                &format!("Conf {:.0}%", b.confidence * 100.0),
+                                if b.valid_until.is_none() { p.accent_green_bg } else { p.tag_bg },
+                                if b.valid_until.is_none() { p.accent_green } else { p.text_muted },
+                                "Confidence decays automatically after 7 unreinforced days and closes below 20%.",
+                            );
+                            if b.valid_until.is_some() {
+                                theme::pill_badge(ui, "SUPERSEDED", p.tag_bg, p.text_muted);
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if theme::outline_button_sized(ui, "Delete", [60.0, 22.0])
+                                    .on_hover_text("Permanently removes this belief row from Her's mental model.")
+                                    .clicked()
+                                {
+                                    del_bid = Some(b.id);
+                                }
+                            });
+                        });
+                        ui.label(RichText::new(&b.belief_value).color(p.text_primary));
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+            if let Some(bid) = del_bid
+                && let Some(ref store) = state.store
+            {
+                let _ = store.delete_user_belief(bid);
+                state.refresh_selected();
+            }
+        }
     }
 }
 
@@ -2959,13 +3721,28 @@ fn render_glass_box_drawer(ui: &mut egui::Ui, state: &HerUiState) {
         RichText::new("Glass-Box Reasoning (Last Turn)")
             .font(theme::display_font(13.5))
             .color(p.heading_fg),
-    );
+    )
+    .on_hover_text("Transparent turn trace: Effort Tier, Think-Tool-Verify hops, Hostile Audit verdict, unseen notes, User Model cues, and friction flags.");
     let Some(ref gb) = state.glass_box else {
-        ui.label(RichText::new("Send a chat message to inspect gauges, retrieved memories, opinions, candidate filter scores, and agreement guardrail.").font(theme::stats_font(11.0)).color(p.text_muted));
+        ui.label(RichText::new("Send a chat message to inspect Effort Tier, tool verification hops, audit verdict, retrieved memories, and filter scores.").font(theme::stats_font(11.0)).color(p.text_muted));
         return;
     };
     ui.horizontal_wrapped(|ui| {
         theme::pill_badge(ui, &gb.persona_name, p.tag_bg, p.heading_fg);
+        if !gb.effort_tier.is_empty() {
+            let (ebg, efg) = match gb.effort_tier.as_str() {
+                "Investigate" => (p.accent_amber_bg, p.accent_amber_fg),
+                "Snap" => (p.accent_green_bg, p.accent_green),
+                _ => (p.accent_purple_bg, p.accent_purple_fg),
+            };
+            pill_hover(
+                ui,
+                &format!("Effort: {}", gb.effort_tier),
+                ebg,
+                efg,
+                "Effort Thermostat route: Snap (fast pass), Deliberate (filter + audit), or Investigate (3-hop verify loop + audit).",
+            );
+        }
         theme::pill_badge(ui, &format!("State: {}", gb.activity_label), p.tag_bg, p.text_secondary);
         theme::pill_badge(ui, &format!("Familiarity: {}", gb.familiarity_tier), p.accent_blue_pill_bg, p.accent_blue_pill_fg);
         theme::pill_badge(
@@ -2990,6 +3767,61 @@ fn render_glass_box_drawer(ui: &mut egui::Ui, state: &HerUiState) {
             );
         }
     });
+    if !gb.friction_flags.is_empty() {
+        ui.label(
+            RichText::new(format!("Friction Flags: {}", gb.friction_flags.join(", ")))
+                .font(theme::stats_font(11.0))
+                .color(p.accent_amber_fg),
+        )
+        .on_hover_text("CPU evasion/fatigue sensors from word-count drops, reply gaps, or sudden topic jumps after tension.");
+    }
+    if let Some(ref audit) = gb.audit_verdict {
+        let lbl = format!(
+            "Maker-Checker Audit: {} ({}){}",
+            if audit.bluff_detected { "BLUFF CAUGHT" } else { "PASS" },
+            audit.fix_directive,
+            if audit.unsupported_claim.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" — \"{}\"", audit.unsupported_claim)
+            }
+        );
+        ui.label(
+            RichText::new(lbl)
+                .font(theme::stats_font(11.0))
+                .color(if audit.bluff_detected { p.accent_amber_fg } else { p.accent_green }),
+        )
+        .on_hover_text("Hostile Auditor checks whether the drafted claim exceeds retrieved source coverage or tool observations.");
+    }
+    if !gb.verify_hops.is_empty() {
+        ui.label(RichText::new("Interleaved Think-Tool-Verify Hops:").font(theme::display_font(11.5)).color(p.heading_fg))
+            .on_hover_text("Bounded up to 3 internal hops before streaming; results wrapped in UNTRUSTED_WEB_DATA.");
+        for h in &gb.verify_hops {
+            ui.label(
+                RichText::new(format!(
+                    "  Hop {} [{}] '{}' ({}ms) -> {}",
+                    h.hop, h.action, h.input, h.duration_ms, h.observation_preview
+                ))
+                .font(theme::stats_font(10.5))
+                .color(p.text_secondary),
+            )
+            .on_hover_text(format!("Thought: {}", h.thought));
+        }
+    }
+    if !gb.user_unaware_notes.is_empty() {
+        ui.label(RichText::new("[USER_UNAWARE] Background Findings Surfaced:").font(theme::display_font(11.5)).color(p.heading_fg))
+            .on_hover_text("Notes or readings learned asynchronously (`user_knows = 0`) that were newly surfaced to you on this turn.");
+        for u in &gb.user_unaware_notes {
+            ui.label(RichText::new(format!("  • {u}")).font(theme::stats_font(10.5)).color(p.accent_blue_pill_fg));
+        }
+    }
+    if !gb.user_beliefs_used.is_empty() {
+        ui.label(RichText::new("User Mental Model Cues Applied:").font(theme::display_font(11.5)).color(p.heading_fg))
+            .on_hover_text("Active `user_mental_model` beliefs injected into the prompt tail.");
+        for (k, v, c) in &gb.user_beliefs_used {
+            ui.label(RichText::new(format!("  • {k}: {v} ({:.0}%)", c * 100.0)).font(theme::stats_font(10.5)).color(p.text_secondary));
+        }
+    }
     if !gb.active_gauges.is_empty() {
         let g_line: String = gb
             .active_gauges
@@ -3007,19 +3839,22 @@ fn render_glass_box_drawer(ui: &mut egui::Ui, state: &HerUiState) {
         ui.label(RichText::new(format!("Desk edit noted: {}", de.chars().take(90).collect::<String>())).font(theme::stats_font(11.0)).color(p.accent_blue_pill_fg));
     }
     if !gb.retrieved_memories.is_empty() {
-        ui.label(RichText::new("Retrieved Notes:").font(theme::display_font(11.5)).color(p.heading_fg));
+        ui.label(RichText::new("Retrieved Notes:").font(theme::display_font(11.5)).color(p.heading_fg))
+            .on_hover_text("Top semantically retrieved Module 3 notes/threads with cosine confidence.");
         for (title, sim) in &gb.retrieved_memories {
             ui.label(RichText::new(format!("  • [{sim:.2}] {title}")).font(theme::stats_font(11.0)).color(p.text_secondary));
         }
     }
     if !gb.retrieved_opinions.is_empty() {
-        ui.label(RichText::new("Active Opinions:").font(theme::display_font(11.5)).color(p.heading_fg));
+        ui.label(RichText::new("Active Opinions:").font(theme::display_font(11.5)).color(p.heading_fg))
+            .on_hover_text("Retrieved entries from Her's persistent opinion ledger.");
         for (top, st, conv) in &gb.retrieved_opinions {
             ui.label(RichText::new(format!("  • {top} ({:.0}%): {st}", conv * 100.0)).font(theme::stats_font(11.0)).color(p.text_secondary));
         }
     }
     if !gb.drafted_candidates.is_empty() {
-        ui.label(RichText::new("Persona Filter Candidates (CPU Scoring):").font(theme::display_font(11.5)).color(p.heading_fg));
+        ui.label(RichText::new("Persona Filter Candidates (CPU Scoring):").font(theme::display_font(11.5)).color(p.heading_fg))
+            .on_hover_text("Ranked 3 openings generated before streaming, scored by Bradley-Terry R_theta minus AI cliché penalty.");
         for c in &gb.drafted_candidates {
             let mark = if c.chosen { "WINNER" } else { "draft" };
             ui.label(
@@ -3032,6 +3867,96 @@ fn render_glass_box_drawer(ui: &mut egui::Ui, state: &HerUiState) {
             );
         }
     }
+}
+
+// ------------------------------------------------------------------
+// 5. FORENSIC LOGS (`her_logs` WITH CATEGORY FILTER PILLS)
+// ------------------------------------------------------------------
+
+fn render_forensic_logs_tab(ui: &mut egui::Ui, state: &mut HerUiState) {
+    let p = theme::p();
+    let Some(pid) = state.selected_persona_id else {
+        return;
+    };
+    theme::section_frame().show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Forensic Activity Logs").font(theme::display_font(15.0)).color(p.heading_fg))
+                .on_hover_text("Complete SQLite audit trail across verification, sandboxed tools, rollbacks, cross-exams, feeds, and errors.");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::outline_button_sized(ui, "Clear Logs", [92.0, 26.0])
+                    .on_hover_text("Clears all recorded log entries for the active persona.")
+                    .clicked()
+                    && let Some(ref store) = state.store
+                {
+                    let _ = store.clear_logs(pid);
+                    state.refresh_selected();
+                }
+                if theme::outline_button_sized(ui, "Refresh", [76.0, 26.0])
+                    .on_hover_text("Reloads the newest 200 log entries from SQLite.")
+                    .clicked()
+                {
+                    state.refresh_selected();
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            for (cat, hint) in [
+                ("All", "Show all recorded categories"),
+                ("Verify", "Interleaved Think-Tool-Verify hops & Hostile Auditor verdicts"),
+                ("Synth", "Sandboxed Python tool validations, AST rejections, and executions"),
+                ("Rollback", "Automatic misevolution rollbacks reverting skills after quality drops"),
+                ("Cross-Exam", "Silent cross-persona axiom debates testing recent opinions"),
+                ("Feed", "Feed Radar polling, novelty EMA updates, and auto-unsubscribe events"),
+                ("Shelf", "Read-only Project Shelf file change scans and security blocks"),
+                ("Scraper", "Web reader fetches, Academic/DOI lookups, and pointer distills"),
+                ("Memory", "Skill evolutions, vault artifacts, and consolidation passes"),
+                ("Filter", "Persona Voice Filter and contrastive exemplar calibration runs"),
+                ("Drive", "Hypothesis refutations, reflections, and homeostatic drive triggers"),
+                ("Error", "Errors and suppressed background task notices"),
+            ] {
+                let active = state.log_filter.eq_ignore_ascii_case(cat);
+                if theme::segmented_button(ui, cat, active)
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    state.log_filter = cat.to_string();
+                    state.refresh_selected();
+                }
+            }
+        });
+        ui.add_space(8.0);
+        ScrollArea::vertical().id_salt("her_forensic_logs_scroll").show(ui, |ui| {
+            if state.forensic_logs.is_empty() {
+                ui.label(RichText::new("No forensic logs matching this filter yet.").color(p.text_muted));
+                return;
+            }
+            for row in &state.forensic_logs {
+                theme::card_frame().show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let (cbg, cfg) = match row.category.as_str() {
+                            "Error" | "Rollback" => (p.accent_red_bg, p.accent_red),
+                            "Verify" | "Cross-Exam" => (p.accent_purple_bg, p.accent_purple_fg),
+                            "Synth" | "Feed" | "Shelf" => (p.accent_green_bg, p.accent_green),
+                            _ => (p.accent_blue_pill_bg, p.accent_blue_pill_fg),
+                        };
+                        theme::pill_badge(ui, &row.category, cbg, cfg);
+                        let ago = now_unix_secs().saturating_sub(row.created_at);
+                        theme::pill_badge(ui, &format!("{ago}s ago"), p.tag_bg, p.text_muted);
+                        ui.label(RichText::new(&row.summary).color(p.text_primary));
+                    });
+                    if !row.details_json.trim().is_empty() && row.details_json.trim() != "{}" {
+                        ui.label(
+                            RichText::new(&row.details_json)
+                                .font(theme::stats_font(10.5))
+                                .color(p.text_muted),
+                        );
+                    }
+                });
+                ui.add_space(3.0);
+            }
+        });
+    });
 }
 
 fn open_file_externally(path: &std::path::Path) -> Result<(), String> {

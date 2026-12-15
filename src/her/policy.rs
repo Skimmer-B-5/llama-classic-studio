@@ -58,6 +58,116 @@ impl MacroDrive {
     }
 }
 
+/// CPU Effort Thermostat governing how much test-time inference a user turn warrants:
+/// - `Snap`: casual banter, low urgency -> 1 fast streaming pass, no tools
+/// - `Deliberate`: nuanced reflection, opinion tension, or skepticism -> 3-draft R_theta gate + Hostile Auditor
+/// - `Investigate`: factual dispute, technical claim, active hypothesis clash, or lookup -> up to 3 tool hops + Hostile Auditor
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum EffortTier {
+    Snap,
+    #[default]
+    Deliberate,
+    Investigate,
+}
+
+impl EffortTier {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Snap => "Snap",
+            Self::Deliberate => "Deliberate",
+            Self::Investigate => "Investigate",
+        }
+    }
+}
+
+/// Pure-CPU classifier routing every turn before `llama.cpp` allocates tokens.
+pub fn choose_effort_tier(
+    state_vec: &[f32; STATE_DIM],
+    user_msg: &str,
+    dominant_drive: Option<&DriveGauge>,
+    top_opinion_conflict: f32,
+    has_explicit_claim: bool,
+) -> EffortTier {
+    let trimmed = user_msg.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let word_count = trimmed.split_whitespace().count();
+
+    let has_url = lower.contains("http://") || lower.contains("https://") || lower.contains("doi:");
+    let factual_dispute_markers = [
+        "prove it",
+        "prove that",
+        "cite ",
+        "source?",
+        "citation",
+        "evidence",
+        "incorrect",
+        "wrong about",
+        "fact check",
+        "calculate",
+        "compute",
+        "how many",
+        "percentage",
+        "dataset",
+        "table",
+        "verify",
+        "check this",
+        "look up",
+        "arxiv",
+        "study shows",
+    ]
+    .iter()
+    .any(|k| lower.contains(k));
+    let has_numbers_and_question =
+        trimmed.contains('?') && trimmed.chars().filter(|c| c.is_ascii_digit()).count() >= 2;
+
+    if has_url
+        || has_explicit_claim
+        || factual_dispute_markers
+        || has_numbers_and_question
+        || top_opinion_conflict >= 0.65
+    {
+        return EffortTier::Investigate;
+    }
+
+    let drive_excess = dominant_drive
+        .map(|d| (d.value - d.threshold).max(0.0))
+        .unwrap_or(0.0);
+    let gauge_peak = state_vec[128..134]
+        .iter()
+        .copied()
+        .fold(0.0_f32, f32::max);
+
+    let casual_greeting = [
+        "hi",
+        "hey",
+        "hello",
+        "morning",
+        "evening",
+        "night",
+        "coffee",
+        "tea",
+        "how's it going",
+        "what's up",
+        "sup",
+        "ok",
+        "okay",
+        "thanks",
+        "thank you",
+    ]
+    .iter()
+    .any(|g| lower == *g || (word_count <= 5 && lower.starts_with(g)));
+
+    if (casual_greeting || (word_count <= 7 && !trimmed.contains('?')))
+        && top_opinion_conflict < 0.30
+        && drive_excess < 0.15
+        && gauge_peak < 0.72
+    {
+        return EffortTier::Snap;
+    }
+
+    EffortTier::Deliberate
+}
+
 /// Builds the exact 136-dim state vector:
 /// `main_spine_proj (64) || mean_recent_5_actions_proj (64) || drive_gauges (6) || [boredom_ratio, hours_since_user_clamped] (2)`.
 pub fn build_state_vec(
@@ -368,6 +478,39 @@ mod tests {
             after.probs.iter().all(|&p| p > 1e-4),
             "All actions must retain non-zero probability mass: {:?}",
             after.probs
+        );
+    }
+
+    #[test]
+    fn effort_thermostat_routes_snap_deliberate_investigate() {
+        let s = build_state_vec(&[0.1; PROJ_DIM], &[], &[], 0.1, 0.2);
+        assert_eq!(
+            choose_effort_tier(&s, "hey, coffee yet?", None, 0.0, false),
+            EffortTier::Snap
+        );
+        assert_eq!(
+            choose_effort_tier(
+                &s,
+                "I'm not sure your approach to trust actually feels consistent to me.",
+                None,
+                0.4,
+                false
+            ),
+            EffortTier::Deliberate
+        );
+        assert_eq!(
+            choose_effort_tier(
+                &s,
+                "Can you verify the 1981 UK M3 inflation numbers or cite the Treasury table?",
+                None,
+                0.2,
+                true
+            ),
+            EffortTier::Investigate
+        );
+        assert_eq!(
+            choose_effort_tier(&s, "Wait", None, 0.72, false),
+            EffortTier::Investigate
         );
     }
 }

@@ -836,6 +836,18 @@ pub fn seed_margaret_thatcher_test_persona(store: &HerMindStore) -> Result<Forge
         None,
         false,
     );
+    let _ = store.upsert_hypothesis(
+        outcome.persona.id,
+        "Broad M3 monetary aggregates predict UK CPI inflation reliably within 18-24 months.",
+        "Fiscal_Arithmetic",
+        0.68,
+    );
+    let _ = store.upsert_hypothesis(
+        outcome.persona.id,
+        "State-backed industrial subsidies erode productivity growth faster than open-market restructuring.",
+        "Primary_Brief_Study",
+        0.74,
+    );
     Ok(outcome)
 }
 

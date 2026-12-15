@@ -15,6 +15,7 @@ pub mod policy;
 pub mod reward_net;
 pub mod rnd;
 pub mod runner;
+pub mod synth;
 pub mod tools;
 pub mod ui;
 pub mod web;

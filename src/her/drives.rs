@@ -153,3 +153,125 @@ pub fn gauges_to_6dims(gauges: &[DriveGauge]) -> [f32; 6] {
     }
     out
 }
+
+/// CPU-only conversational friction & evasion signals sensed from recent user messages.
+#[derive(Debug, Clone, Default)]
+pub struct FrictionSignals {
+    pub user_deflected: bool,
+    pub user_fatigued: bool,
+    pub summary_cue: Option<String>,
+}
+
+/// Rolling user cadence state (strictly in RAM/CPU).
+#[derive(Debug, Clone, Default)]
+pub struct UserFrictionTracker {
+    pub recent_word_counts: Vec<usize>,
+    pub last_user_turn_at: i64,
+    pub prev_user_emb: Vec<f32>,
+    pub prev_turn_tense: bool,
+}
+
+impl UserFrictionTracker {
+    /// Updates rolling metrics with the incoming user turn and computes deflection/fatigue flags.
+    pub fn observe_turn(
+        &mut self,
+        now_secs: i64,
+        word_count: usize,
+        emb_384: &[f32],
+        is_tense_turn: bool,
+    ) -> FrictionSignals {
+        let avg_wc = if self.recent_word_counts.is_empty() {
+            word_count as f32
+        } else {
+            let sum: usize = self.recent_word_counts.iter().sum();
+            sum as f32 / (self.recent_word_counts.len() as f32)
+        };
+        let reply_delay = if self.last_user_turn_at > 0 {
+            Some(now_secs.saturating_sub(self.last_user_turn_at))
+        } else {
+            None
+        };
+        let topic_cos = if self.prev_user_emb.len() == emb_384.len() && !emb_384.is_empty() {
+            Some(crate::her::nn::cosine_similarity(
+                &self.prev_user_emb,
+                emb_384,
+            ))
+        } else {
+            None
+        };
+
+        let sig = sense_user_friction(
+            avg_wc,
+            word_count,
+            reply_delay,
+            self.prev_turn_tense,
+            topic_cos,
+            !self.recent_word_counts.is_empty(),
+        );
+
+        self.recent_word_counts.push(word_count);
+        if self.recent_word_counts.len() > 5 {
+            self.recent_word_counts.remove(0);
+        }
+        self.last_user_turn_at = now_secs;
+        self.prev_user_emb = emb_384.to_vec();
+        self.prev_turn_tense = is_tense_turn;
+        sig
+    }
+}
+
+/// Pure testable friction detector (0 VRAM):
+/// - `user_deflected`: sudden topic pivot (`topic_cos < 0.18`) right after a high-tension turn.
+/// - `user_fatigued`: sharp word-count drop (`< 35%` of rolling average with brief text) or slow sparse pause.
+pub fn sense_user_friction(
+    avg_word_count: f32,
+    cur_words: usize,
+    reply_delay_secs: Option<i64>,
+    prev_tension: bool,
+    topic_cos: Option<f32>,
+    has_prior_turns: bool,
+) -> FrictionSignals {
+    if !has_prior_turns {
+        return FrictionSignals::default();
+    }
+    let user_deflected = prev_tension && topic_cos.is_some_and(|c| c < 0.18);
+    let word_drop = avg_word_count >= 12.0 && (cur_words as f32) < avg_word_count * 0.35 && cur_words <= 6;
+    let slow_sparse = reply_delay_secs.is_some_and(|d| d >= 180) && cur_words <= 5;
+    let user_fatigued = word_drop || slow_sparse;
+
+    let mut cues = Vec::new();
+    if user_deflected {
+        cues.push("user_deflected (abrupt topic pivot after tension — acknowledge lightly without nagging)");
+    }
+    if user_fatigued {
+        cues.push("user_fatigued (replies shortened/slowed — keep reply brief and unhurried)");
+    }
+    let summary_cue = if cues.is_empty() {
+        None
+    } else {
+        Some(format!("[FRICTION_SENSING: {}]", cues.join("; ")))
+    };
+
+    FrictionSignals {
+        user_deflected,
+        user_fatigued,
+        summary_cue,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn friction_sensing_detects_deflection_and_fatigue() {
+        let sig_deflect = sense_user_friction(20.0, 10, Some(25), true, Some(0.11), true);
+        assert!(sig_deflect.user_deflected);
+        assert!(!sig_deflect.user_fatigued);
+
+        let sig_fatigue = sense_user_friction(24.0, 4, Some(30), false, Some(0.65), true);
+        assert!(sig_fatigue.user_fatigued);
+        assert!(!sig_fatigue.user_deflected);
+        assert!(sig_fatigue.summary_cue.unwrap().contains("user_fatigued"));
+    }
+}
