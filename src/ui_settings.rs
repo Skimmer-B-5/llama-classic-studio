@@ -335,6 +335,7 @@ fn render_tab_body(
                                 (NavTab::Home, "Home (Discovery)"),
                                 (NavTab::Search, "Search Hugging Face"),
                                 (NavTab::Chat, "AI Chat"),
+                                (NavTab::Her, "Her (Living Neural Memory)"),
                                 (NavTab::MultiModel, "Multi Model"),
                                 (NavTab::LocalServer, "Local Server"),
                                 (NavTab::MyModels, "My Models"),

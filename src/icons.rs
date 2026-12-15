@@ -42,6 +42,7 @@ pub enum Icon {
     WandSparkles,
     Stats,
     Pause,
+    Her,
 }
 
 impl Icon {
@@ -86,6 +87,7 @@ impl Icon {
             Self::WandSparkles => ("bytes://icons/wand_sparkles.svg", include_bytes!("../assets/icons/wand_sparkles.svg")),
             Self::Stats => ("bytes://icons/bar_chart.svg", include_bytes!("../assets/icons/bar_chart.svg")),
             Self::Pause => ("bytes://icons/pause.svg", include_bytes!("../assets/icons/pause.svg")),
+            Self::Her => ("bytes://icons/her_cell.svg", include_bytes!("../assets/icons/her_cell.svg")),
         }
     }
 }
@@ -243,6 +245,10 @@ mod tests {
             Icon::Tune,
             Icon::Bolt,
             Icon::Description,
+            Icon::WandSparkles,
+            Icon::Stats,
+            Icon::Pause,
+            Icon::Her,
         ];
         for icon in all {
             let (uri, bytes) = icon.data();

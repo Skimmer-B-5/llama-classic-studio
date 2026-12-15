@@ -362,7 +362,9 @@ impl StudioApp {
         self.chats[idx].last_model_path = model.path.clone();
         save_chat(&self.chats[idx]);
 
-        let load = self.chats[idx].load_params.clone();
+        let mut load = self.chats[idx].load_params.clone();
+        let detected_vram_mb = self.telemetry.lock().vram_total_mb;
+        crate::server::enforce_low_vram_load_params(&mut load, detected_vram_mb);
         let inf = self.chats[idx].inference_params.clone();
         launch_server(
             Arc::clone(&self.server),
@@ -2062,7 +2064,9 @@ impl StudioApp {
 
                 let prompt = self.pages_ui.multi_prompt.clone();
                 let idx = self.active_chat_index();
-                let load = self.chats[idx].load_params.clone();
+                let mut load = self.chats[idx].load_params.clone();
+                let detected_vram_mb = self.telemetry.lock().vram_total_mb;
+                crate::server::enforce_low_vram_load_params(&mut load, detected_vram_mb);
                 let inf = self.chats[idx].inference_params.clone();
                 let tx = self.async_tx.clone();
                 self.pages_ui.multi_running = true;
