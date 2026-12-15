@@ -91,6 +91,19 @@ fn query_windows_gpu_util() -> Option<f32> {
     parse_typeperf_gpu_util(&text)
 }
 
+/// Probes total GPU VRAM (in MB) synchronously once for startup configuration.
+pub fn probe_gpu_vram_mb() -> (Option<String>, f32) {
+    if let Ok(nvml) = nvml_wrapper::Nvml::init()
+        && let Some((name, _used, total, _util)) = query_nvml(&nvml)
+    {
+        return (Some(name), total);
+    }
+    if let Some((name, _used, total, _util)) = query_nvidia_smi() {
+        return (Some(name), total);
+    }
+    (None, 0.0)
+}
+
 pub fn spawn_telemetry_poller(state: Arc<Mutex<SystemTelemetry>>) {
     std::thread::spawn(move || {
         let Ok(mut sys) = System::new_all() else {

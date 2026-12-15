@@ -174,6 +174,19 @@ pub fn resolve_backend_exe(kind: BackendKind, custom_path: &str) -> Option<PathB
     None
 }
 
+/// Enforces low-VRAM KV-cache quantization (`q8_0` for K and V unless already `q4_0`)
+/// whenever the detected GPU has <= 4 GB VRAM, reserving GPU headroom for `llama-server`.
+pub fn enforce_low_vram_load_params(load: &mut LoadParams, detected_vram_mb: f32) {
+    if detected_vram_mb > 0.0 && detected_vram_mb <= 4096.0 {
+        if matches!(load.cache_type_k, KvCacheType::F16 | KvCacheType::F32) {
+            load.cache_type_k = KvCacheType::Q8_0;
+        }
+        if matches!(load.cache_type_v, KvCacheType::F16 | KvCacheType::F32) {
+            load.cache_type_v = KvCacheType::Q8_0;
+        }
+    }
+}
+
 pub fn build_server_args(
     model: &LocalModelInfo,
     load: &LoadParams,
@@ -1269,6 +1282,38 @@ mod tests {
         assert!(raw.contains("Maintain third-person past tense."));
         assert!(raw.contains("Waiting beside the dock."));
         assert!(raw.contains("I step onto the gangplank."));
+    }
+
+    #[test]
+    fn low_vram_guard_enforces_q8_kv_and_single_slot() {
+        let model = LocalModelInfo {
+            id: "qwen".into(),
+            display_name: "qwen".into(),
+            repo_tag: "qwen".into(),
+            file_name: "qwen.gguf".into(),
+            path: "C:\\models\\qwen.gguf".into(),
+            shard_paths: vec![],
+            size_bytes: 1000,
+            modified_secs: 0,
+            arch: "Qwen2".into(),
+            quant: "Q4_K_M".into(),
+            is_embedding: false,
+            is_vision: false,
+            is_mmproj: false,
+            mmproj_candidates: vec![],
+            fit_status: FitStatus::PartialGpuOffload,
+            gguf: GgufSummary::default(),
+            default_preset: "Auto (GGUF Jinja)".into(),
+        };
+        let mut load = LoadParams::default();
+        load.cache_type_k = KvCacheType::F16;
+        load.cache_type_v = KvCacheType::F32;
+        enforce_low_vram_load_params(&mut load, 4096.0);
+        let args = build_server_args(&model, &load, &InferenceParams::default(), "127.0.0.1", 1234, false);
+        assert!(args.windows(2).any(|w| w == ["--port", "1234"]));
+        assert!(args.windows(2).any(|w| w == ["-np", "1"]));
+        assert!(args.windows(2).any(|w| w == ["--cache-type-k", "q8_0"]));
+        assert!(args.windows(2).any(|w| w == ["--cache-type-v", "q8_0"]));
     }
 
     #[test]

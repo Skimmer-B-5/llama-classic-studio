@@ -29,6 +29,7 @@ pub struct ChatUiState {
     pub open_notes: bool,
     pub new_preset_name: String,
     pub scroll_to_bottom: bool,
+    pub middle_scroll_delta_y: f32,
     pub rewrite_target_msg_id: Option<u64>,
     pub rewrite_instruction: String,
     pub rewrite_preset: Option<CustomRewritePreset>,
@@ -43,6 +44,8 @@ pub struct ChatUiState {
     pub last_tokenized_input: String,
     pub accurate_input_tokens: Option<usize>,
     pub input_tokenize_dirty_at: Option<std::time::Instant>,
+    pub composer_cached_key: (u64, u32, u32),
+    pub composer_cached_h: f32,
     pub input_tokenize_in_flight: bool,
     pub kv_cache_used_tokens: Option<usize>,
     pub kv_cache_total_tokens: Option<usize>,
@@ -71,6 +74,7 @@ impl Default for ChatUiState {
             open_notes: false,
             new_preset_name: String::new(),
             scroll_to_bottom: false,
+            middle_scroll_delta_y: 0.0,
             rewrite_target_msg_id: None,
             rewrite_instruction: String::new(),
             rewrite_preset: None,
@@ -85,6 +89,8 @@ impl Default for ChatUiState {
             last_tokenized_input: String::new(),
             accurate_input_tokens: None,
             input_tokenize_dirty_at: None,
+            composer_cached_key: (0, 0, 0),
+            composer_cached_h: 0.0,
             input_tokenize_in_flight: false,
             kv_cache_used_tokens: None,
             kv_cache_total_tokens: None,
@@ -812,6 +818,10 @@ fn render_chat_messages(
         .auto_shrink([false, false])
         .stick_to_bottom(true)
         .show_viewport(ui, |ui, viewport| {
+            if state.middle_scroll_delta_y.abs() > 0.001 {
+                ui.scroll_with_delta(vec2(0.0, state.middle_scroll_delta_y));
+                state.middle_scroll_delta_y = 0.0;
+            }
             ui.set_width(scroll_avail_w);
             ui.set_max_width(scroll_avail_w);
             let content_origin_y = ui.cursor().top();
@@ -2212,27 +2222,49 @@ fn render_chat_composer(
     // Match the exact Body font TextEdit uses so height measurement is 1:1 (eliminates generation flicker).
     let body_font = egui::TextStyle::Body.resolve(ui.style());
     let row_h = ui.fonts_mut(|f| f.row_height(&body_font));
-    let galley = ui.fonts_mut(|f| {
-        let mut job = egui::text::LayoutJob::simple(
-            if state.input_text.is_empty() {
-                hint.to_string()
-            } else {
-                state.input_text.clone()
-            },
-            body_font.clone(),
-            theme::p().text_primary,
-            text_w,
-        );
-        job.wrap.break_anywhere = false;
-        f.layout_job(job)
-    });
+    let composer_hash = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        if state.input_text.is_empty() {
+            hint.hash(&mut h);
+        } else {
+            state.input_text.hash(&mut h);
+        }
+        h.finish()
+    };
+    let composer_key = (
+        composer_hash,
+        (text_w * 4.0).round() as u32,
+        (body_font.size * 10.0).round() as u32,
+    );
+    let galley_h = if state.composer_cached_key == composer_key && state.composer_cached_h > 0.0 {
+        state.composer_cached_h
+    } else {
+        let h = ui.fonts_mut(|f| {
+            let mut job = egui::text::LayoutJob::simple(
+                if state.input_text.is_empty() {
+                    hint.to_string()
+                } else {
+                    state.input_text.clone()
+                },
+                body_font.clone(),
+                theme::p().text_primary,
+                text_w,
+            );
+            job.wrap.break_anywhere = false;
+            f.layout_job(job).size().y
+        });
+        state.composer_cached_key = composer_key;
+        state.composer_cached_h = h;
+        h
+    };
     let min_inner_h = CTRL_H - (FRAME_PAD_Y as f32) * 2.0;
     let trailing_line = if state.input_text.ends_with('\n') {
         row_h
     } else {
         0.0
     };
-    let text_h = (galley.size().y + trailing_line).max(row_h);
+    let text_h = (galley_h + trailing_line).max(row_h);
     let max_composer_h = (ui.ctx().content_rect().height() * 0.34).clamp(110.0, 260.0);
     let target_inner_h = text_h.clamp(min_inner_h, max_composer_h);
     let row_h_total = (target_inner_h + (FRAME_PAD_Y as f32) * 2.0).max(CTRL_H);
@@ -2352,12 +2384,8 @@ fn render_chat_composer(
                                 });
                                 let bksp = ui.ctx().input(|i| i.key_pressed(egui::Key::Backspace));
                                 if !typed_chars.is_empty() || bksp {
-                                    if !typed_chars.is_empty() {
-                                        state.input_text.push_str(&typed_chars);
-                                    }
-                                    if bksp && !state.input_text.is_empty() {
-                                        state.input_text.pop();
-                                    }
+                                    // Request focus only; TextEdit will process the frame's
+                                    // Event::Text / Paste / Backspace once on its own.
                                     ui.ctx().memory_mut(|m| m.request_focus(composer_id));
                                     let end_char = state.input_text.chars().count();
                                     if let Some(mut tstate) =
@@ -2896,10 +2924,11 @@ mod tests {
             modifiers: egui::Modifiers::SHIFT,
         });
         let mut plain_on_shift = true;
-        let _ = ctx.run_ui(shift_enter_raw, |ui| {
+        let mut out = ctx.run_ui(shift_enter_raw, |ui| {
             ui.ctx().input_mut(|i| i.modifiers = egui::Modifiers::SHIFT);
             plain_on_shift = ui.input(is_plain_enter);
         });
+        out.textures_delta.clear();
         assert!(!plain_on_shift);
 
         let mut plain_enter_raw = egui::RawInput::default();
@@ -2911,10 +2940,11 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         });
         let mut plain_on_enter = false;
-        let _ = ctx.run_ui(plain_enter_raw, |ui| {
+        let mut out = ctx.run_ui(plain_enter_raw, |ui| {
             ui.ctx().input_mut(|i| i.modifiers = egui::Modifiers::NONE);
             plain_on_enter = ui.input(is_plain_enter);
         });
+        out.textures_delta.clear();
         assert!(plain_on_enter);
 
         // Saving via plain Enter commits edited message
@@ -2923,5 +2953,34 @@ mod tests {
         assert!(matches!(act, ChatAction::SaveChatsDirty));
         assert_eq!(msg_body, "hello world");
         assert!(st.editing_msg.is_none());
+    }
+
+    #[test]
+    fn composer_autofocus_types_single_char_per_key_and_stays_fast() {
+        let ctx = egui::Context::default();
+        let mut st = ChatUiState::default();
+
+        // Warm-up frame so layout/memory exist, composer initially unfocused
+        let mut out0 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = render_chat_composer(ui, 640.0, ServerStatus::Stopped, false, &mut st);
+        });
+        out0.textures_delta.clear();
+        assert!(ctx.memory(|m| m.focused().is_none()));
+
+        let t0 = std::time::Instant::now();
+        let sample = "hello world typing check 123";
+        for ch in sample.chars() {
+            let mut raw = egui::RawInput::default();
+            raw.focused = true;
+            raw.events.push(egui::Event::Text(ch.to_string()));
+            let mut out = ctx.run_ui(raw, |ui| {
+                let _ = render_chat_composer(ui, 640.0, ServerStatus::Stopped, false, &mut st);
+            });
+            out.textures_delta.clear();
+        }
+        let elapsed = t0.elapsed();
+        assert_eq!(st.input_text, sample, "must type 1 char per key without duplicates or drops");
+        assert!(ctx.memory(|m| m.focused().is_some()), "composer should retain focus");
+        assert!(elapsed.as_millis() < 250, "28 keystrokes took too long: {elapsed:?}");
     }
 }

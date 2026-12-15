@@ -29,7 +29,7 @@ use crate::summarizer::{
     build_continuation_chat_and_folder, estimate_tokens_accurate, spawn_summarization_job,
     upsert_saved_summary, SummaryProgressMsg,
 };
-use crate::system_info::spawn_telemetry_poller;
+use crate::system_info::{probe_gpu_vram_mb, spawn_telemetry_poller};
 use crate::theme;
 use crate::types::*;
 use crate::ui_chat::{render_chat_center, render_settings_panel, ChatAction, ChatUiState};
@@ -76,6 +76,7 @@ pub struct LaunchOptions {
     pub scale_factor: Option<f32>,
     pub bench_profile: bool,
     pub bench_out: Option<String>,
+    pub skip_splash: bool,
 }
 
 enum AsyncMsg {
@@ -188,6 +189,244 @@ pub struct StudioApp {
     overlord_loading: bool,
     overlord_focus_pending: bool,
     overlord_abort: Option<tokio::task::AbortHandle>,
+    her_state: crate::her::ui::HerUiState,
+    #[cfg(windows)]
+    splash_handle: Option<crate::splash_sim::win32_host::SplashHandle>,
+    splash_dismissed_frames: u8,
+    startup_error: Option<String>,
+}
+
+pub struct BootData {
+    rt: tokio::runtime::Runtime,
+    prefs: AppPreferences,
+    presets: Arc<[PresetConfig]>,
+    chats: Vec<ChatSession>,
+    story_folders: Vec<StoryFolder>,
+    summaries: HashMap<String, ConversationSummaryRecord>,
+    local_models: Arc<[LocalModelInfo]>,
+    historical_models: Vec<HistoricalModelEntry>,
+    stats: UserStatsMemory,
+    fts_index: Option<crate::fts::FtsIndex>,
+    her_state: crate::her::ui::HerUiState,
+    home_cache: Option<HomeDiscoveryData>,
+    search_cache: Option<SearchCacheData>,
+    telemetry: Arc<Mutex<SystemTelemetry>>,
+    server: Arc<Mutex<ServerHandle>>,
+    detected_backends: Vec<DetectedBackendInfo>,
+    recovery_notices: Vec<String>,
+    startup_error: Option<String>,
+}
+
+/// Executes heavy startup I/O, SQLite initialization, model scanning, backend detection, and
+/// CPU embedder setup off the UI thread so the startup splash stays fluid at 60 FPS with 0 MB VRAM.
+pub fn prepare_boot_data(
+    launch: &LaunchOptions,
+    app_ready: Option<&Arc<AtomicBool>>,
+) -> BootData {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        prepare_boot_data_inner(launch)
+    }));
+    let data = match outcome {
+        Ok(d) => d,
+        Err(_) => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            let mut chats = vec![ChatSession::default()];
+            chats[0].title = "Recovered Chat".into();
+            BootData {
+                rt,
+                prefs: AppPreferences::default(),
+                presets: Arc::from(Vec::<PresetConfig>::new()),
+                chats,
+                story_folders: Vec::new(),
+                summaries: HashMap::new(),
+                local_models: Arc::from(Vec::<LocalModelInfo>::new()),
+                historical_models: Vec::new(),
+                stats: UserStatsMemory::default(),
+                fts_index: None,
+                her_state: crate::her::ui::HerUiState::new(Err(
+                    "Startup panicked before Her Mind DB init".to_string(),
+                )),
+                home_cache: None,
+                search_cache: None,
+                telemetry: Arc::new(Mutex::new(SystemTelemetry::default())),
+                server: Arc::new(Mutex::new(ServerHandle::default())),
+                detected_backends: Vec::new(),
+                recovery_notices: Vec::new(),
+                startup_error: Some("Startup encountered an unexpected initialization panic; recovered with defaults.".to_string()),
+            }
+        }
+    };
+    if let Some(flag) = app_ready {
+        flag.store(true, Ordering::Release);
+    }
+    data
+}
+
+fn prepare_boot_data_inner(launch: &LaunchOptions) -> BootData {
+    let mut errors: Vec<String> = Vec::new();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let telemetry = Arc::new(Mutex::new(SystemTelemetry::default()));
+    spawn_telemetry_poller(Arc::clone(&telemetry));
+    let (_gpu_name, probed_vram_mb) = probe_gpu_vram_mb();
+    if probed_vram_mb > 0.0 {
+        telemetry.lock().vram_total_mb = probed_vram_mb;
+    }
+
+    let mut prefs = load_preferences();
+    if !prefs.imported_from_lm_studio {
+        let (p_cnt, c_cnt) = import_from_lm_studio();
+        if p_cnt > 0 || c_cnt > 0 {
+            prefs.imported_from_lm_studio = true;
+            save_preferences(&prefs);
+        }
+    }
+
+    let presets: Arc<[PresetConfig]> = Arc::from(load_presets());
+    let chats = load_chats();
+    let story_folders = load_story_folders();
+    let summaries = load_all_summaries();
+    if prefs.active_chat_id.is_empty() || !chats.iter().any(|c| c.id == prefs.active_chat_id) {
+        prefs.active_chat_id = chats[0].id.clone();
+        save_preferences(&prefs);
+    }
+
+    let vram_for_scan = if probed_vram_mb > 0.0 {
+        probed_vram_mb
+    } else {
+        4096.0
+    };
+    let local_models: Arc<[LocalModelInfo]> = Arc::from(scan_local_models(
+        &prefs.models_dir,
+        vram_for_scan,
+        7.36,
+        &prefs.default_presets_by_model,
+    ));
+
+    let mut historical_models = load_historical_models();
+    let mut hist_changed = false;
+    for m in local_models.iter() {
+        if !m.is_mmproj && !historical_models.iter().any(|h| h.path == m.path) {
+            historical_models.push(HistoricalModelEntry {
+                path: m.path.clone(),
+                display_name: m.display_name.clone(),
+                file_name: m.file_name.clone(),
+                arch: m.arch.clone(),
+                quant: m.quant.clone(),
+                size_bytes: m.size_bytes,
+                last_used_at: m.modified_secs.saturating_mul(1000).max(1),
+            });
+            hist_changed = true;
+        }
+    }
+    for c in &chats {
+        if !c.last_model_path.trim().is_empty()
+            && !historical_models.iter().any(|h| h.path == c.last_model_path)
+        {
+            let fname = std::path::Path::new(&c.last_model_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&c.last_model_path)
+                .to_string();
+            let stem = fname.trim_end_matches(".gguf").to_string();
+            let quant = infer_quant_from_name(&fname);
+            historical_models.push(HistoricalModelEntry {
+                path: c.last_model_path.clone(),
+                display_name: stem,
+                file_name: fname,
+                arch: String::new(),
+                quant,
+                size_bytes: 0,
+                last_used_at: c.created_at.max(1),
+            });
+            hist_changed = true;
+        }
+    }
+    if hist_changed && launch.screenshot_out.is_none() {
+        save_historical_models(&historical_models);
+    }
+
+    let mut stats = UserStatsMemory::load();
+    let was_seeded = stats.seeded_from_archive;
+    if !launch.story_demo {
+        let had_split = stats.total_user_words > 0 || stats.total_assistant_words > 0;
+        let prev_extract_ver = stats.stats_extract_version;
+        stats.seed_from_chats_once(&chats, summaries.len());
+        stats.backfill_split_from_chats_if_needed(&chats);
+        let just_backfilled = (!had_split
+            && (stats.total_user_words > 0 || stats.total_assistant_words > 0))
+            || stats.stats_extract_version > prev_extract_ver;
+        if launch.screenshot_out.is_none() {
+            stats.session_count = stats.session_count.saturating_add(1);
+            if !was_seeded || just_backfilled {
+                stats.save();
+            }
+        }
+    }
+
+    let fts_index = if launch.bench_profile {
+        crate::fts::FtsIndex::open_in_memory().ok()
+    } else {
+        match crate::fts::FtsIndex::open_default() {
+            Ok(idx) => Some(idx),
+            Err(e) => {
+                errors.push(format!("FTS SQLite setup failed: {e}"));
+                None
+            }
+        }
+    };
+
+    let enable_bg_onnx = !launch.bench_profile && launch.screenshot_out.is_none();
+    let her_embedder = Arc::new(crate::her::embedder::HotCpuEmbedder::spawn(
+        &app_data_dir().join("fastembed_cache"),
+        enable_bg_onnx,
+    ));
+    let her_res = crate::her::memory::HerMindStore::open_default(her_embedder);
+    if let Err(ref e) = her_res {
+        errors.push(e.clone());
+    }
+    let her_state = crate::her::ui::HerUiState::new(her_res);
+
+    let home_cache = load_home_discovery_cache();
+    let search_cache = load_search_cache();
+
+    let server = Arc::new(Mutex::new(ServerHandle::default()));
+    let custom_path = chats
+        .iter()
+        .find(|c| c.id == prefs.active_chat_id)
+        .or_else(|| chats.first())
+        .map(|c| c.load_params.custom_server_path.clone())
+        .unwrap_or_default();
+    let detected_backends = detect_all_backends(&server, &custom_path);
+    let recovery_notices = crate::storage::take_recovery_notices();
+    let startup_error = (!errors.is_empty()).then(|| errors.join(" | "));
+
+    BootData {
+        rt,
+        prefs,
+        presets,
+        chats,
+        story_folders,
+        summaries,
+        local_models,
+        historical_models,
+        stats,
+        fts_index,
+        her_state,
+        home_cache,
+        search_cache,
+        telemetry,
+        server,
+        detected_backends,
+        recovery_notices,
+        startup_error,
+    }
 }
 
 #[derive(Debug, Default)]
@@ -208,106 +447,47 @@ impl Drop for StudioApp {
 
 impl StudioApp {
     pub fn new(cc: &eframe::CreationContext<'_>, launch: LaunchOptions) -> Self {
-        let mut prefs = load_preferences();
+        let boot = prepare_boot_data(&launch, None);
+        #[cfg(windows)]
+        {
+            Self::from_boot(cc, launch, boot, None)
+        }
+        #[cfg(not(windows))]
+        {
+            Self::from_boot(cc, launch, boot)
+        }
+    }
+
+    pub fn from_boot(
+        cc: &eframe::CreationContext<'_>,
+        launch: LaunchOptions,
+        boot: BootData,
+        #[cfg(windows)] splash_handle: Option<crate::splash_sim::win32_host::SplashHandle>,
+    ) -> Self {
+        let mut prefs = boot.prefs;
         theme::set_chat_typography(prefs.chat_font_size, prefs.chat_line_height_mult);
         theme::apply_theme(&cc.egui_ctx, prefs.theme);
         egui_extras::install_image_loaders(&cc.egui_ctx);
 
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime");
-
-        let telemetry = Arc::new(Mutex::new(SystemTelemetry::default()));
-        spawn_telemetry_poller(Arc::clone(&telemetry));
-
-        if !prefs.imported_from_lm_studio {
-            let (p_cnt, c_cnt) = import_from_lm_studio();
-            if p_cnt > 0 || c_cnt > 0 {
-                prefs.imported_from_lm_studio = true;
-                save_preferences(&prefs);
-            }
-        }
-
-        let presets: Arc<[PresetConfig]> = Arc::from(load_presets());
-        let chats = load_chats();
-        let story_folders = load_story_folders();
-        let summaries = load_all_summaries();
-        if prefs.active_chat_id.is_empty() || !chats.iter().any(|c| c.id == prefs.active_chat_id) {
-            prefs.active_chat_id = chats[0].id.clone();
-            save_preferences(&prefs);
-        }
-
-        let local_models: Arc<[LocalModelInfo]> = Arc::from(scan_local_models(
-            &prefs.models_dir,
-            4096.0,
-            7.36,
-            &prefs.default_presets_by_model,
-        ));
+        let rt = boot.rt;
+        let telemetry = boot.telemetry;
+        let presets = boot.presets;
+        let chats = boot.chats;
+        let story_folders = boot.story_folders;
+        let summaries = boot.summaries;
+        let local_models = boot.local_models;
         let quick_rewrite_presets_arc: Arc<[CustomRewritePreset]> =
             Arc::from(prefs.quick_rewrite_presets.as_slice());
-        let mut historical_models = load_historical_models();
-        let mut hist_changed = false;
-        for m in local_models.iter() {
-            if !m.is_mmproj
-                && !historical_models.iter().any(|h| h.path == m.path)
-            {
-                historical_models.push(HistoricalModelEntry {
-                    path: m.path.clone(),
-                    display_name: m.display_name.clone(),
-                    file_name: m.file_name.clone(),
-                    arch: m.arch.clone(),
-                    quant: m.quant.clone(),
-                    size_bytes: m.size_bytes,
-                    last_used_at: m.modified_secs.saturating_mul(1000).max(1),
-                });
-                hist_changed = true;
-            }
-        }
-        for c in &chats {
-            if !c.last_model_path.trim().is_empty()
-                && !historical_models.iter().any(|h| h.path == c.last_model_path)
-            {
-                let fname = std::path::Path::new(&c.last_model_path)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(&c.last_model_path)
-                    .to_string();
-                let stem = fname.trim_end_matches(".gguf").to_string();
-                let quant = infer_quant_from_name(&fname);
-                historical_models.push(HistoricalModelEntry {
-                    path: c.last_model_path.clone(),
-                    display_name: stem,
-                    file_name: fname,
-                    arch: String::new(),
-                    quant,
-                    size_bytes: 0,
-                    last_used_at: c.created_at.max(1),
-                });
-                hist_changed = true;
-            }
-        }
-        if hist_changed && launch.screenshot_out.is_none() {
-            save_historical_models(&historical_models);
-        }
-
-        let mut stats = UserStatsMemory::load();
-        let was_seeded = stats.seeded_from_archive;
-        if !launch.story_demo {
-            let had_split = stats.total_user_words > 0 || stats.total_assistant_words > 0;
-            let prev_extract_ver = stats.stats_extract_version;
-            stats.seed_from_chats_once(&chats, summaries.len());
-            stats.backfill_split_from_chats_if_needed(&chats);
-            let just_backfilled = (!had_split
-                && (stats.total_user_words > 0 || stats.total_assistant_words > 0))
-                || stats.stats_extract_version > prev_extract_ver;
-            if launch.screenshot_out.is_none() {
-                stats.session_count = stats.session_count.saturating_add(1);
-                if !was_seeded || just_backfilled {
-                    stats.save();
-                }
-            }
-        }
+        let historical_models = boot.historical_models;
+        let stats = boot.stats;
+        let fts_index = boot.fts_index;
+        let her_state = boot.her_state;
+        let home_cache_opt = boot.home_cache;
+        let search_cache_opt = boot.search_cache;
+        let server = boot.server;
+        let detected_backends = boot.detected_backends;
+        let recovery_notices = boot.recovery_notices;
+        let startup_error = boot.startup_error;
         let now_inst = std::time::Instant::now();
 
         let (stream_tx, stream_rx) = mpsc::unbounded_channel();
@@ -344,7 +524,7 @@ impl StudioApp {
             pages_ui: PagesState::new(),
             settings_ui: SettingsUiState::default(),
             telemetry,
-            server: Arc::new(Mutex::new(ServerHandle::default())),
+            server,
             downloads: Arc::new(Mutex::new(Vec::new())),
             show_downloads_drawer: false,
             next_download_id: 1,
@@ -397,11 +577,7 @@ impl StudioApp {
             bench_frame_ms: Vec::with_capacity(128),
             bench_start: bench_out.as_ref().map(|_| now_inst),
             bench_written: false,
-            fts_index: if bench_mode {
-                crate::fts::FtsIndex::open_in_memory().ok()
-            } else {
-                crate::fts::FtsIndex::open_default().ok()
-            },
+            fts_index,
             show_fts_modal: false,
             fts_query: String::new(),
             fts_results: Vec::new(),
@@ -412,6 +588,11 @@ impl StudioApp {
             overlord_loading: false,
             overlord_focus_pending: false,
             overlord_abort: None,
+            her_state,
+            #[cfg(windows)]
+            splash_handle,
+            splash_dismissed_frames: 0,
+            startup_error: startup_error.clone(),
         };
 
         // Restore persisted search query, sort, filters, and cached lists immediately.
@@ -424,10 +605,10 @@ impl StudioApp {
         app.pages_ui.selected_repo = app.prefs.search_selected_repo.clone();
         app.pages_ui.files_compat_only = app.prefs.search_files_compat_only;
 
-        if let Some(home_cache) = load_home_discovery_cache() {
+        if let Some(home_cache) = home_cache_opt {
             app.pages_ui.home_discovery = home_cache;
         }
-        if let Some(search_cache) = load_search_cache()
+        if let Some(search_cache) = search_cache_opt
             && launch.search_query.is_none()
             && search_cache.query == app.pages_ui.search_query
         {
@@ -730,7 +911,7 @@ impl StudioApp {
 
         // Fetch live under-12B Home discovery models on startup (non-blocking, with cache shown immediately).
         app.spawn_home_discovery_request();
-        app.refresh_detected_backends();
+        app.settings_ui.backends = detected_backends;
 
         let any_llama_installed = app.settings_ui.backends.iter().any(|b| {
             matches!(
@@ -764,9 +945,12 @@ impl StudioApp {
             ));
         }
 
-        let recovery_notices = crate::storage::take_recovery_notices();
-        if !recovery_notices.is_empty() {
-            app.set_toast(recovery_notices.join(" | "));
+        let mut init_notices = recovery_notices;
+        if let Some(err) = startup_error {
+            init_notices.push(err);
+        }
+        if !init_notices.is_empty() {
+            app.set_toast(init_notices.join(" | "));
         }
 
         app
@@ -775,9 +959,46 @@ impl StudioApp {
 }
 
 impl eframe::App for StudioApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        theme::p().bg_main.to_normalized_gamma_f32()
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.her_state.shutdown_background();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let bench_t0 = std::time::Instant::now();
         let ctx = ui.ctx().clone();
+        if self.splash_dismissed_frames < 12 {
+            self.splash_dismissed_frames = self.splash_dismissed_frames.saturating_add(1);
+            if self.splash_dismissed_frames == 1 {
+                #[cfg(windows)]
+                if let Some(ref handle) = self.splash_handle {
+                    handle.close();
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                ctx.request_repaint();
+            } else if self.splash_dismissed_frames == 2 {
+                #[cfg(windows)]
+                {
+                    if let Some(handle) = self.splash_handle.take() {
+                        handle.join();
+                    }
+                    if !crate::splash_sim::win32_host::is_current_process_foreground() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                    crate::splash_sim::win32_host::repair_main_window_keyboard_focus();
+                }
+                if let Some(ref err) = self.startup_error {
+                    self.set_toast(err.clone());
+                }
+                ctx.request_repaint();
+            } else {
+                #[cfg(windows)]
+                crate::splash_sim::win32_host::repair_main_window_keyboard_focus();
+            }
+        }
         self.process_async_events(&ctx);
         self.drive_middle_mouse_scroll(&ctx, ui.scope_id().with("middle_scroll_reticle"));
 
@@ -934,17 +1155,21 @@ impl eframe::App for StudioApp {
             srv_err.as_deref(),
         );
         self.render_downloads_window(&ctx);
-        let sum_source = self
-            .chats
-            .iter()
-            .find(|c| c.id == self.summary_ui.source_chat_id)
-            .cloned();
-        let sum_saved = self
-            .summary_ui
-            .summary_id
-            .as_deref()
-            .and_then(|id| self.summaries.get(id))
-            .cloned();
+        let (sum_source, sum_saved) = if self.summary_ui.open {
+            (
+                self.chats
+                    .iter()
+                    .find(|c| c.id == self.summary_ui.source_chat_id)
+                    .cloned(),
+                self.summary_ui
+                    .summary_id
+                    .as_deref()
+                    .and_then(|id| self.summaries.get(id))
+                    .cloned(),
+            )
+        } else {
+            (None, None)
+        };
         let sum_act = render_summary_modal(
             &ctx,
             &mut self.summary_ui,

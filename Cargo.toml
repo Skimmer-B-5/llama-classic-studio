@@ -1,11 +1,11 @@
 [package]
 name = "orchord"
-version = "1.1.1"
+version = "2.3.0"
 edition = "2024"
 description = "Orchord — native Rust local LLM studio powered by llama.cpp with multi-theme editorial typography, Hugging Face GGUF discovery, and long-story continuity"
 
 [dependencies]
-eframe = { version = "0.38.0", default-features = false, features = ["glow", "accesskit", "clipboard", "default_fonts", "links", "system_fonts"] }
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "clipboard", "default_fonts", "links", "system_fonts"] }
 egui = "0.38.0"
 egui_extras = { version = "0.38.0", features = ["image", "svg"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
@@ -23,6 +23,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 parking_lot = "0.12"
 nvml-wrapper = "0.10"
 rusqlite = { version = "0.32", features = ["bundled"] }
+fastembed = { version = "7.8", default-features = false, features = ["onnx", "ort-load-dynamic", "hf-hub-native-tls", "fancy-regex"] }
 
 [profile.release]
 opt-level = 3

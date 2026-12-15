@@ -8,6 +8,7 @@ pub enum NavTab {
     Search,
     #[default]
     Chat,
+    Her,
     MultiModel,
     LocalServer,
     MyModels,

@@ -23,3 +23,9 @@ chats/
 summaries/
 presets/
 models/
+*.orchord
+*.charnet
+her_vault/
+her_scripts/
+her_tools.json
+.fastembed_cache/

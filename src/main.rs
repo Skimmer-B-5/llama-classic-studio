@@ -4,10 +4,12 @@ mod app;
 mod backend_updates;
 mod fts;
 mod gguf;
+mod her;
 mod hf;
 mod icons;
 mod markdown;
 mod server;
+mod splash_sim;
 mod stats;
 mod storage;
 mod summarizer;
@@ -19,7 +21,8 @@ mod ui_pages;
 mod ui_settings;
 mod ui_summary;
 
-use app::{LaunchOptions, StudioApp};
+use app::{prepare_boot_data, LaunchOptions, StudioApp};
+use std::sync::{atomic::AtomicBool, Arc};
 use types::{AppTheme, NavTab};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -34,6 +37,7 @@ fn parse_nav_tab(value: &str) -> Option<NavTab> {
         "home" => Some(NavTab::Home),
         "search" => Some(NavTab::Search),
         "chat" => Some(NavTab::Chat),
+        "her" => Some(NavTab::Her),
         "mymodels" | "my-models" | "my_models" | "models" => Some(NavTab::MyModels),
         "localserver" | "local-server" | "local_server" | "server" => Some(NavTab::LocalServer),
         "multi" | "multimodel" | "multi-model" | "multi_model" => Some(NavTab::MultiModel),
@@ -116,6 +120,11 @@ where
             i += 1;
             continue;
         }
+        if arg == "--no-splash" {
+            launch.skip_splash = true;
+            i += 1;
+            continue;
+        }
         if arg == "--bench-out" && i + 1 < args.len() {
             launch.bench_out = Some(args[i + 1].clone());
             i += 2;
@@ -182,6 +191,9 @@ fn main() -> eframe::Result<()> {
     }));
 
     let cli = parse_cli_args_from(std::env::args());
+    let run_splash = !cli.launch.skip_splash
+        && cli.launch.screenshot_out.is_none()
+        && !cli.launch.bench_profile;
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Orchord")
@@ -193,12 +205,60 @@ fn main() -> eframe::Result<()> {
         viewport = viewport.with_icon(std::sync::Arc::new(icon_data));
     }
 
+    let launch = cli.launch;
+    if run_splash {
+        let app_ready = Arc::new(AtomicBool::new(false));
+        let ready_clone = Arc::clone(&app_ready);
+        let launch_clone = launch.clone();
+        let boot_handle = std::thread::Builder::new()
+            .name("orchord-boot".to_string())
+            .spawn(move || prepare_boot_data(&launch_clone, Some(&ready_clone)))
+            .expect("spawn boot thread");
+
+        #[cfg(windows)]
+        let splash_handle = match splash_sim::win32_host::show_and_wait_until_ready(
+            app_ready,
+            include_bytes!("../assets/orchord_logo.png"),
+        ) {
+            splash_sim::win32_host::SplashOutcome::Ready(h) => Some(h),
+            splash_sim::win32_host::SplashOutcome::Aborted => return Ok(()),
+            splash_sim::win32_host::SplashOutcome::Unavailable => None,
+        };
+
+        let boot = boot_handle.join().unwrap_or_else(|_| {
+            prepare_boot_data(&launch, None)
+        });
+        let options = eframe::NativeOptions {
+            viewport,
+            centered: true,
+            ..Default::default()
+        };
+        return eframe::run_native(
+            "Orchord",
+            options,
+            Box::new(move |cc| {
+                #[cfg(windows)]
+                {
+                    Ok(Box::new(StudioApp::from_boot(
+                        cc,
+                        launch,
+                        boot,
+                        splash_handle,
+                    )))
+                }
+                #[cfg(not(windows))]
+                {
+                    Ok(Box::new(StudioApp::from_boot(cc, launch, boot)))
+                }
+            }),
+        );
+    }
+
     let options = eframe::NativeOptions {
         viewport,
         ..Default::default()
     };
 
-    let launch = cli.launch;
     let res = eframe::run_native(
         "Orchord",
         options,

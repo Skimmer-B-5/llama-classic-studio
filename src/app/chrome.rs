@@ -271,6 +271,7 @@ impl StudioApp {
                         (NavTab::Home, Icon::Home, "Home"),
                         (NavTab::Search, Icon::Search, "Search Hugging Face GGUFs"),
                         (NavTab::Chat, Icon::Chat, "AI Chat"),
+                        (NavTab::Her, Icon::Her, "Her — Automated Identity & Memory"),
                         (NavTab::MultiModel, Icon::MultiModel, "Multi Model Compare"),
                         (NavTab::LocalServer, Icon::LocalServer, "Local Server"),
                         (NavTab::MyModels, Icon::MyModels, "My Models"),
@@ -322,7 +323,7 @@ impl StudioApp {
         loading_stage: Option<&str>,
     ) {
         match self.nav {
-            NavTab::Home | NavTab::MyModels | NavTab::Settings | NavTab::Stats => {}
+            NavTab::Home | NavTab::MyModels | NavTab::Settings | NavTab::Stats | NavTab::Her => {}
             NavTab::Search => {
                 egui::Panel::top("top_search_bar")
                     .exact_size(60.0)
@@ -1115,6 +1116,23 @@ impl StudioApp {
                         }
                     });
             }
+            NavTab::Her => {
+                egui::CentralPanel::default()
+                    .frame(Frame::new().fill(theme::p().bg_main).inner_margin(0.0))
+                    .show(ui, |ui| {
+                        let host = self.prefs.server_host.clone();
+                        let port = self.prefs.server_port;
+                        crate::her::ui::render_her_view(
+                            ui,
+                            &mut self.her_state,
+                            &self.rt,
+                            &host,
+                            port,
+                            srv_status,
+                            loaded_name,
+                        );
+                    });
+            }
         }
     }
 
@@ -1448,6 +1466,7 @@ impl StudioApp {
         }
 
         if !self.middle_scroll.active {
+            self.chat_ui.middle_scroll_delta_y = 0.0;
             return;
         }
 
@@ -1479,10 +1498,20 @@ impl StudioApp {
         };
 
         if scroll_y != 0.0 || scroll_x != 0.0 {
-            ctx.input_mut(|i| {
-                i.smooth_scroll_delta.y += scroll_y;
-                i.smooth_scroll_delta.x += scroll_x;
-            });
+            if self.nav == NavTab::Chat {
+                self.chat_ui.middle_scroll_delta_y = scroll_y;
+                if scroll_x != 0.0 {
+                    ctx.input_mut(|i| {
+                        i.smooth_scroll_delta.x += scroll_x;
+                    });
+                }
+            } else {
+                self.chat_ui.middle_scroll_delta_y = 0.0;
+                ctx.input_mut(|i| {
+                    i.smooth_scroll_delta.y += scroll_y;
+                    i.smooth_scroll_delta.x += scroll_x;
+                });
+            }
             ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
             ctx.request_repaint();
         } else {
@@ -1560,6 +1589,7 @@ impl StudioApp {
             return;
         }
         let now = std::time::Instant::now();
+        static TOKEN_HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
         if self.chat_ui.input_text.is_empty() {
             self.chat_ui.last_tokenized_input.clear();
             self.chat_ui.accurate_input_tokens = Some(0);
@@ -1575,8 +1605,8 @@ impl StudioApp {
                 let host = self.prefs.server_host.clone();
                 let port = self.prefs.server_port;
                 let tx = self.async_tx.clone();
+                let client = TOKEN_HTTP.get_or_init(reqwest::Client::new).clone();
                 self.rt.spawn(async move {
-                    let client = reqwest::Client::new();
                     let tokens = crate::server::tokenize_text(&client, &host, port, &text).await;
                     let _ = tx.send(AsyncMsg::TokenizeInputDone { text, tokens });
                 });
@@ -1592,8 +1622,8 @@ impl StudioApp {
             let host = self.prefs.server_host.clone();
             let port = self.prefs.server_port;
             let tx = self.async_tx.clone();
+            let client = TOKEN_HTTP.get_or_init(reqwest::Client::new).clone();
             self.rt.spawn(async move {
-                let client = reqwest::Client::new();
                 if let Some(stats) =
                     crate::server::fetch_kv_cache_usage(&client, &host, port).await
                 {
