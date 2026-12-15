@@ -1122,6 +1122,11 @@ impl StudioApp {
                     .show(ui, |ui| {
                         let host = self.prefs.server_host.clone();
                         let port = self.prefs.server_port;
+                        let active_n_ctx = self
+                            .chats
+                            .get(self.active_chat_index())
+                            .map(|c| c.load_params.n_ctx)
+                            .unwrap_or(8192);
                         crate::her::ui::render_her_view(
                             ui,
                             &mut self.her_state,
@@ -1130,6 +1135,7 @@ impl StudioApp {
                             port,
                             srv_status,
                             loaded_name,
+                            active_n_ctx,
                         );
                     });
             }

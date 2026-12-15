@@ -397,7 +397,7 @@ fn configure_hidden(cmd: &mut Command) {
     let _ = cmd;
 }
 
-fn probe_python_works(exe: &str) -> bool {
+pub fn probe_python_works(exe: &str) -> bool {
     let mut cmd = Command::new(exe);
     cmd.args(["-c", "import encodings, json, sys"])
         .stdin(Stdio::null())
@@ -658,7 +658,7 @@ fn run_mcp_stdio_session(
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": { "name": "orchord-her", "version": "2.3.0" }
+                "clientInfo": { "name": "orchord-her", "version": "2.4.0" }
             }
         });
         stdin
@@ -800,7 +800,7 @@ async fn run_mcp_http_session(
         "params": {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": { "name": "orchord-her", "version": "2.3.0" }
+            "clientInfo": { "name": "orchord-her", "version": "2.4.0" }
         }
     });
     let (sid, _) = post_mcp_http(client, cfg, None, &init).await?;

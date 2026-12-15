@@ -78,6 +78,8 @@ pub struct PersonaRow {
     pub last_user_interaction_at: i64,
     pub desk_file_hash: Option<String>,
     pub familiarity_score: f32,
+    pub shelf_path: Option<String>,
+    pub shelf_snapshot_json: Option<String>,
 }
 
 pub fn familiarity_tier_label(score: f32) -> &'static str {
@@ -132,7 +134,7 @@ pub struct MainMemoryRow {
 pub struct AdditionalMemoryRow {
     pub id: i64,
     pub persona_id: i64,
-    pub kind: String, // "note" | "open_thread" | "artifact" | "chat" | "callback" | "unsent_draft" | "scar_residue"
+    pub kind: String, // "note" | "open_thread" | "artifact" | "chat" | "callback" | "unsent_draft" | "scar_residue" | "subtask_exemplar"
     pub title: String,
     pub content: String,
     pub vault_path: String,
@@ -144,6 +146,7 @@ pub struct AdditionalMemoryRow {
     pub cooldown_until: i64,
     pub expires_at: Option<i64>,
     pub private: bool,
+    pub user_knows: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,6 +161,101 @@ pub struct AddressMemoryRow {
     pub dopamine_delta: f32,
     pub visit_count: i64,
     pub last_visited_at: i64,
+    pub user_knows: bool,
+    pub coverage: String, // "excerpt" | "summary" | "full"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HypothesisRow {
+    pub id: i64,
+    pub persona_id: i64,
+    pub claim: String,
+    pub drive_name: String,
+    pub confidence: f32,
+    pub status: String, // "active" | "confirmed" | "refuted" | "abandoned"
+    pub supporting_refs: Vec<String>,
+    pub falsifying_refs: Vec<String>,
+    pub last_tested_at: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserBeliefRow {
+    pub id: i64,
+    pub persona_id: i64,
+    pub belief_key: String,
+    pub belief_value: String,
+    pub confidence: f32,
+    pub kind: String, // "goal" | "skepticism" | "interest" | "blind_spot" | "habit"
+    pub valid_from: i64,
+    pub valid_until: Option<i64>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProceduralSkillRow {
+    pub id: i64,
+    pub persona_id: i64,
+    pub name: String,
+    pub description: String,
+    pub trigger_keywords: String,
+    pub script_path: String,
+    pub code_hash: String,
+    pub version: i64,
+    pub status: String, // "active" | "disabled" | "rolled_back"
+    pub success_count: i64,
+    pub fail_count: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemorySkillRow {
+    pub id: i64,
+    pub persona_id: i64,
+    pub skill_name: String,
+    pub version: i64,
+    pub prompt_template: String,
+    pub active: bool,
+    pub avg_reward: f32,
+    pub uses: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FailureCaseRow {
+    pub id: i64,
+    pub persona_id: i64,
+    pub turn_context: String,
+    pub bad_reply: String,
+    pub feedback_kind: String, // "off" | "meh" | "bluff" | "drift"
+    pub resolved: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedSubscriptionRow {
+    pub id: i64,
+    pub persona_id: i64,
+    pub feed_url: String,
+    pub feed_kind: String, // "rss" | "arxiv" | "reddit"
+    pub topic_tag: String,
+    pub novelty_ema: f32,
+    pub low_novelty_streak: i64,
+    pub active: bool,
+    pub last_polled_at: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HerLogRow {
+    pub id: i64,
+    pub persona_id: i64,
+    pub category: String, // "Verify" | "Synth" | "Rollback" | "Cross-Exam" | "Feed" | "Shelf" | "Scraper" | "Memory" | "Filter" | "Drive" | "Error"
+    pub summary: String,
+    pub details_json: String,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +271,7 @@ pub struct ConsolidateReport {
     pub pruned_orphans: usize,
     pub expired_drafts: usize,
     pub scars_compressed: usize,
+    pub decayed_beliefs: usize,
 }
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, alter_sql: &str) -> Result<(), String> {
@@ -335,7 +434,100 @@ impl HerMindStore {
              CREATE TABLE IF NOT EXISTS her_meta (
                  k TEXT PRIMARY KEY,
                  v TEXT NOT NULL
-             );",
+             );
+
+             CREATE TABLE IF NOT EXISTS hypotheses (
+                 id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+                 persona_id           INTEGER NOT NULL REFERENCES personas(id) ON DELETE CASCADE,
+                 claim                TEXT NOT NULL,
+                 drive_name           TEXT NOT NULL DEFAULT '',
+                 confidence           REAL NOT NULL DEFAULT 0.50,
+                 status               TEXT NOT NULL DEFAULT 'active',
+                 supporting_refs_json TEXT NOT NULL DEFAULT '[]',
+                 falsifying_refs_json TEXT NOT NULL DEFAULT '[]',
+                 last_tested_at       INTEGER NOT NULL DEFAULT 0,
+                 created_at           INTEGER NOT NULL,
+                 updated_at           INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_hypotheses_persona ON hypotheses(persona_id, status, last_tested_at ASC);
+
+             CREATE TABLE IF NOT EXISTS user_mental_model (
+                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                 persona_id   INTEGER NOT NULL REFERENCES personas(id) ON DELETE CASCADE,
+                 belief_key   TEXT NOT NULL,
+                 belief_value TEXT NOT NULL,
+                 confidence   REAL NOT NULL DEFAULT 0.50,
+                 kind         TEXT NOT NULL DEFAULT 'interest',
+                 valid_from   INTEGER NOT NULL,
+                 valid_until  INTEGER,
+                 updated_at   INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_tom_persona ON user_mental_model(persona_id, valid_until, updated_at DESC);
+
+             CREATE TABLE IF NOT EXISTS procedural_skills (
+                 id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                 persona_id       INTEGER NOT NULL REFERENCES personas(id) ON DELETE CASCADE,
+                 name             TEXT NOT NULL,
+                 description      TEXT NOT NULL DEFAULT '',
+                 trigger_keywords TEXT NOT NULL DEFAULT '',
+                 script_path      TEXT NOT NULL,
+                 code_hash        TEXT NOT NULL,
+                 version          INTEGER NOT NULL DEFAULT 1,
+                 status           TEXT NOT NULL DEFAULT 'active',
+                 success_count    INTEGER NOT NULL DEFAULT 0,
+                 fail_count       INTEGER NOT NULL DEFAULT 0,
+                 created_at       INTEGER NOT NULL,
+                 updated_at       INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_proc_skills_persona ON procedural_skills(persona_id, status);
+
+             CREATE TABLE IF NOT EXISTS memory_skills (
+                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                 persona_id      INTEGER NOT NULL REFERENCES personas(id) ON DELETE CASCADE,
+                 skill_name      TEXT NOT NULL,
+                 version         INTEGER NOT NULL DEFAULT 1,
+                 prompt_template TEXT NOT NULL,
+                 active          INTEGER NOT NULL DEFAULT 1,
+                 avg_reward      REAL NOT NULL DEFAULT 0.0,
+                 uses            INTEGER NOT NULL DEFAULT 0,
+                 created_at      INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_mem_skills_persona ON memory_skills(persona_id, active, skill_name);
+
+             CREATE TABLE IF NOT EXISTS failure_cases (
+                 id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                 persona_id    INTEGER NOT NULL REFERENCES personas(id) ON DELETE CASCADE,
+                 turn_context  TEXT NOT NULL,
+                 bad_reply     TEXT NOT NULL,
+                 feedback_kind TEXT NOT NULL,
+                 resolved      INTEGER NOT NULL DEFAULT 0,
+                 created_at    INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_failures_persona ON failure_cases(persona_id, resolved, id DESC);
+
+             CREATE TABLE IF NOT EXISTS feed_subscriptions (
+                 id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+                 persona_id         INTEGER NOT NULL REFERENCES personas(id) ON DELETE CASCADE,
+                 feed_url           TEXT NOT NULL,
+                 feed_kind          TEXT NOT NULL DEFAULT 'rss',
+                 topic_tag          TEXT NOT NULL DEFAULT '',
+                 novelty_ema        REAL NOT NULL DEFAULT 0.60,
+                 low_novelty_streak INTEGER NOT NULL DEFAULT 0,
+                 active             INTEGER NOT NULL DEFAULT 1,
+                 last_polled_at     INTEGER NOT NULL DEFAULT 0,
+                 created_at         INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_feeds_persona ON feed_subscriptions(persona_id, active, last_polled_at ASC);
+
+             CREATE TABLE IF NOT EXISTS her_logs (
+                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                 persona_id   INTEGER NOT NULL REFERENCES personas(id) ON DELETE CASCADE,
+                 category     TEXT NOT NULL,
+                 summary      TEXT NOT NULL,
+                 details_json TEXT NOT NULL DEFAULT '{}',
+                 created_at   INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_her_logs_persona ON her_logs(persona_id, id DESC);",
         )
         .map_err(|e| format!("Her schema error: {e}"))?;
 
@@ -395,6 +587,43 @@ impl HerMindStore {
             "opinions",
             "embedding",
             "ALTER TABLE opinions ADD COLUMN embedding BLOB NOT NULL DEFAULT X'';",
+        )?;
+
+        ensure_column(
+            &conn,
+            "personas",
+            "shelf_path",
+            "ALTER TABLE personas ADD COLUMN shelf_path TEXT;",
+        )?;
+        ensure_column(
+            &conn,
+            "personas",
+            "shelf_snapshot_json",
+            "ALTER TABLE personas ADD COLUMN shelf_snapshot_json TEXT;",
+        )?;
+        ensure_column(
+            &conn,
+            "additional_memory",
+            "user_knows",
+            "ALTER TABLE additional_memory ADD COLUMN user_knows INTEGER NOT NULL DEFAULT 1;",
+        )?;
+        ensure_column(
+            &conn,
+            "addresses_memory",
+            "user_knows",
+            "ALTER TABLE addresses_memory ADD COLUMN user_knows INTEGER NOT NULL DEFAULT 1;",
+        )?;
+        ensure_column(
+            &conn,
+            "addresses_memory",
+            "coverage",
+            "ALTER TABLE addresses_memory ADD COLUMN coverage TEXT NOT NULL DEFAULT 'excerpt';",
+        )?;
+        ensure_column(
+            &conn,
+            "feed_subscriptions",
+            "low_novelty_streak",
+            "ALTER TABLE feed_subscriptions ADD COLUMN low_novelty_streak INTEGER NOT NULL DEFAULT 0;",
         )?;
 
         Ok(store)
@@ -460,7 +689,8 @@ impl HerMindStore {
         let mut stmt = conn
             .prepare(
                 "SELECT id, name, gauges_json, charnet_blob, active_flag, created_at, updated_at,
-                        last_model_name, last_exit_tone, last_user_interaction_at, desk_file_hash, familiarity_score
+                        last_model_name, last_exit_tone, last_user_interaction_at, desk_file_hash, familiarity_score,
+                        shelf_path, shelf_snapshot_json
                  FROM personas ORDER BY active_flag DESC, updated_at DESC, id DESC",
             )
             .map_err(|e| e.to_string())?;
@@ -478,7 +708,8 @@ impl HerMindStore {
         let conn = self.connect().map_err(|e| e.to_string())?;
         conn.query_row(
             "SELECT id, name, gauges_json, charnet_blob, active_flag, created_at, updated_at,
-                    last_model_name, last_exit_tone, last_user_interaction_at, desk_file_hash, familiarity_score
+                    last_model_name, last_exit_tone, last_user_interaction_at, desk_file_hash, familiarity_score,
+                    shelf_path, shelf_snapshot_json
              FROM personas WHERE id = ?1",
             params![persona_id],
             Self::map_persona,
@@ -507,6 +738,8 @@ impl HerMindStore {
             last_user_interaction_at: row.get::<_, Option<i64>>(9)?.unwrap_or(0),
             desk_file_hash: row.get(10)?,
             familiarity_score: row.get::<_, Option<f32>>(11)?.unwrap_or(0.0).clamp(0.0, 1.0),
+            shelf_path: row.get(12)?,
+            shelf_snapshot_json: row.get(13)?,
         })
     }
 
@@ -563,6 +796,7 @@ impl HerMindStore {
             .map_err(|e| e.to_string())?;
         }
         tx.commit().map_err(|e| e.to_string())?;
+        let _ = self.ensure_starter_memory_skills(pid);
         self.get_persona(pid)?
             .ok_or_else(|| "Created persona disappeared".to_string())
     }
@@ -879,6 +1113,34 @@ impl HerMindStore {
         expires_at: Option<i64>,
         private: bool,
     ) -> Result<AdditionalMemoryRow, String> {
+        self.add_additional_memory_with_flags(
+            persona_id,
+            kind,
+            title,
+            content,
+            write_vault_file,
+            salience,
+            cooldown_until,
+            expires_at,
+            private,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_additional_memory_with_flags(
+        &self,
+        persona_id: i64,
+        kind: &str,
+        title: &str,
+        content: &str,
+        write_vault_file: bool,
+        salience: f32,
+        cooldown_until: i64,
+        expires_at: Option<i64>,
+        private: bool,
+        user_knows: bool,
+    ) -> Result<AdditionalMemoryRow, String> {
         let now = now_unix_secs();
         let vault_path = if write_vault_file {
             let slug: String = title
@@ -906,8 +1168,8 @@ impl HerMindStore {
         let emb = self.embed(&format!("{title}\n{content}"));
         let conn = self.connect().map_err(|e| e.to_string())?;
         conn.execute(
-            "INSERT INTO additional_memory (persona_id, kind, title, content, vault_path, embedding, salience, mentions, created_at, last_used_at, cooldown_until, expires_at, private)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8, ?9, ?10, ?11)",
+            "INSERT INTO additional_memory (persona_id, kind, title, content, vault_path, embedding, salience, mentions, created_at, last_used_at, cooldown_until, expires_at, private, user_knows)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8, ?9, ?10, ?11, ?12)",
             params![
                 persona_id,
                 kind.trim(),
@@ -919,7 +1181,8 @@ impl HerMindStore {
                 now,
                 cooldown_until,
                 expires_at,
-                if private { 1i64 } else { 0i64 }
+                if private { 1i64 } else { 0i64 },
+                if user_knows { 1i64 } else { 0i64 }
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -931,7 +1194,7 @@ impl HerMindStore {
     pub fn get_additional_memory(&self, id: i64) -> Result<Option<AdditionalMemoryRow>, String> {
         let conn = self.connect().map_err(|e| e.to_string())?;
         conn.query_row(
-            "SELECT id, persona_id, kind, title, content, vault_path, embedding, salience, mentions, created_at, last_used_at, cooldown_until, expires_at, private
+            "SELECT id, persona_id, kind, title, content, vault_path, embedding, salience, mentions, created_at, last_used_at, cooldown_until, expires_at, private, user_knows
              FROM additional_memory WHERE id = ?1",
             params![id],
             Self::map_additional,
@@ -951,7 +1214,7 @@ impl HerMindStore {
         if let Some(kf) = kind_filter {
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, persona_id, kind, title, content, vault_path, embedding, salience, mentions, created_at, last_used_at, cooldown_until, expires_at, private
+                    "SELECT id, persona_id, kind, title, content, vault_path, embedding, salience, mentions, created_at, last_used_at, cooldown_until, expires_at, private, user_knows
                      FROM additional_memory WHERE persona_id = ?1 AND kind = ?2 ORDER BY id DESC LIMIT ?3",
                 )
                 .map_err(|e| e.to_string())?;
@@ -964,7 +1227,7 @@ impl HerMindStore {
         } else {
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, persona_id, kind, title, content, vault_path, embedding, salience, mentions, created_at, last_used_at, cooldown_until, expires_at, private
+                    "SELECT id, persona_id, kind, title, content, vault_path, embedding, salience, mentions, created_at, last_used_at, cooldown_until, expires_at, private, user_knows
                      FROM additional_memory WHERE persona_id = ?1 ORDER BY id DESC LIMIT ?2",
                 )
                 .map_err(|e| e.to_string())?;
@@ -995,7 +1258,25 @@ impl HerMindStore {
             cooldown_until: r.get::<_, Option<i64>>(11)?.unwrap_or(0),
             expires_at: r.get(12)?,
             private: r.get::<_, Option<i64>>(13)?.unwrap_or(0) != 0,
+            user_knows: r.get::<_, Option<i64>>(14)?.unwrap_or(1) != 0,
         })
+    }
+
+    pub fn mark_additional_user_knows(&self, ids: &[i64]) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.connect().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        for id in ids {
+            tx.execute(
+                "UPDATE additional_memory SET user_knows = 1 WHERE id = ?1",
+                params![id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn retrieve_top_additional(
@@ -1084,7 +1365,7 @@ impl HerMindStore {
     ) -> Result<Option<AdditionalMemoryRow>, String> {
         let conn = self.connect().map_err(|e| e.to_string())?;
         conn.query_row(
-            "SELECT id, persona_id, kind, title, content, vault_path, embedding, salience, mentions, created_at, last_used_at, cooldown_until, expires_at, private
+            "SELECT id, persona_id, kind, title, content, vault_path, embedding, salience, mentions, created_at, last_used_at, cooldown_until, expires_at, private, user_knows
              FROM additional_memory
              WHERE persona_id = ?1 AND kind = 'unsent_draft' AND (expires_at IS NULL OR expires_at > ?2)
              ORDER BY id DESC LIMIT 1",
@@ -1409,6 +1690,7 @@ impl HerMindStore {
     // MODULE 4 — Addresses Memory (Pointer-Only External Index)
     // ------------------------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_address(
         &self,
         persona_id: i64,
@@ -1419,21 +1701,53 @@ impl HerMindStore {
         embedding: &[f32],
         dopamine_delta: f32,
     ) -> Result<i64, String> {
+        self.upsert_address_with_meta(
+            persona_id,
+            uri,
+            title,
+            impression,
+            drive_tag,
+            embedding,
+            dopamine_delta,
+            true,
+            "excerpt",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_address_with_meta(
+        &self,
+        persona_id: i64,
+        uri: &str,
+        title: &str,
+        impression: &str,
+        drive_tag: &str,
+        embedding: &[f32],
+        dopamine_delta: f32,
+        user_knows: bool,
+        coverage: &str,
+    ) -> Result<i64, String> {
+        let cov = match coverage.trim().to_ascii_lowercase().as_str() {
+            "full" => "full",
+            "summary" => "summary",
+            _ => "excerpt",
+        };
         let conn = self.connect().map_err(|e| e.to_string())?;
-        let existing: Option<(i64, i64, f32)> = conn
+        let existing: Option<(i64, i64, f32, i64)> = conn
             .query_row(
-                "SELECT id, visit_count, dopamine_delta FROM addresses_memory WHERE persona_id = ?1 AND lower(uri) = lower(?2) LIMIT 1",
+                "SELECT id, visit_count, dopamine_delta, user_knows FROM addresses_memory WHERE persona_id = ?1 AND lower(uri) = lower(?2) LIMIT 1",
                 params![persona_id, uri.trim()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, Option<i64>>(3)?.unwrap_or(1))),
             )
             .optional()
             .map_err(|e| e.to_string())?;
 
         let now = now_unix_secs();
-        if let Some((id, visits, prev_dop)) = existing {
+        if let Some((id, visits, prev_dop, prev_knows)) = existing {
             let merged = (prev_dop * 0.5 + dopamine_delta).clamp(-1.0, 2.0);
+            let knows_flag = if prev_knows != 0 || user_knows { 1i64 } else { 0i64 };
             conn.execute(
-                "UPDATE addresses_memory SET title = ?1, impression = ?2, drive_tag = ?3, embedding = ?4, dopamine_delta = ?5, visit_count = ?6, last_visited_at = ?7 WHERE id = ?8",
+                "UPDATE addresses_memory SET title = ?1, impression = ?2, drive_tag = ?3, embedding = ?4, dopamine_delta = ?5, visit_count = ?6, last_visited_at = ?7, user_knows = ?8, coverage = ?9 WHERE id = ?10",
                 params![
                     title.trim(),
                     impression.trim(),
@@ -1442,6 +1756,8 @@ impl HerMindStore {
                     merged,
                     visits.saturating_add(1),
                     now,
+                    knows_flag,
+                    cov,
                     id
                 ],
             )
@@ -1449,8 +1765,8 @@ impl HerMindStore {
             Ok(id)
         } else {
             conn.execute(
-                "INSERT INTO addresses_memory (persona_id, uri, title, impression, drive_tag, embedding, dopamine_delta, visit_count, last_visited_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8)",
+                "INSERT INTO addresses_memory (persona_id, uri, title, impression, drive_tag, embedding, dopamine_delta, visit_count, last_visited_at, user_knows, coverage)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10)",
                 params![
                     persona_id,
                     uri.trim(),
@@ -1459,7 +1775,9 @@ impl HerMindStore {
                     drive_tag.trim(),
                     encode_f32s(embedding),
                     dopamine_delta,
-                    now
+                    now,
+                    if user_knows { 1i64 } else { 0i64 },
+                    cov
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -1467,11 +1785,28 @@ impl HerMindStore {
         }
     }
 
+    pub fn mark_addresses_user_knows(&self, ids: &[i64]) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.connect().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        for id in ids {
+            tx.execute(
+                "UPDATE addresses_memory SET user_knows = 1 WHERE id = ?1",
+                params![id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn list_addresses(&self, persona_id: i64, limit: usize) -> Result<Vec<AddressMemoryRow>, String> {
         let conn = self.connect().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, persona_id, uri, title, impression, drive_tag, embedding, dopamine_delta, visit_count, last_visited_at
+                "SELECT id, persona_id, uri, title, impression, drive_tag, embedding, dopamine_delta, visit_count, last_visited_at, user_knows, coverage
                  FROM addresses_memory WHERE persona_id = ?1 ORDER BY last_visited_at DESC, id DESC LIMIT ?2",
             )
             .map_err(|e| e.to_string())?;
@@ -1489,6 +1824,10 @@ impl HerMindStore {
                     dopamine_delta: r.get(7)?,
                     visit_count: r.get(8)?,
                     last_visited_at: r.get(9)?,
+                    user_knows: r.get::<_, Option<i64>>(10)?.unwrap_or(1) != 0,
+                    coverage: r
+                        .get::<_, Option<String>>(11)?
+                        .unwrap_or_else(|| "excerpt".to_string()),
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -1604,8 +1943,8 @@ impl HerMindStore {
         }
         for (residue, orig_title, r_emb) in scars_to_insert {
             tx.execute(
-                "INSERT INTO additional_memory (persona_id, kind, title, content, vault_path, embedding, salience, mentions, created_at, last_used_at, cooldown_until, expires_at, private)
-                 VALUES (?1, 'scar_residue', ?2, ?3, '', ?4, 0.42, 1, ?5, ?5, 0, NULL, 0)",
+                "INSERT INTO additional_memory (persona_id, kind, title, content, vault_path, embedding, salience, mentions, created_at, last_used_at, cooldown_until, expires_at, private, user_knows)
+                 VALUES (?1, 'scar_residue', ?2, ?3, '', ?4, 0.42, 1, ?5, ?5, 0, NULL, 0, 1)",
                 params![persona_id, residue, format!("Residue from: {orig_title}"), encode_f32s(&r_emb), now],
             )
             .map_err(|e| e.to_string())?;
@@ -1615,7 +1954,1124 @@ impl HerMindStore {
                 .map_err(|e| e.to_string())?;
         }
         tx.commit().map_err(|e| e.to_string())?;
+        rep.decayed_beliefs = self.decay_stale_user_beliefs(persona_id, 7 * 86_400).unwrap_or(0);
         Ok(rep)
+    }
+
+    // ------------------------------------------------------------------
+    // READ-ONLY PROJECT SHELF METADATA
+    // ------------------------------------------------------------------
+
+    pub fn set_persona_shelf_path(&self, persona_id: i64, shelf_path: Option<&str>) -> Result<(), String> {
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE personas SET shelf_path = ?1, shelf_snapshot_json = NULL WHERE id = ?2",
+            params![shelf_path.map(|s| s.trim()), persona_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_persona_shelf_snapshot(&self, persona_id: i64, snapshot_json: &str) -> Result<(), String> {
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE personas SET shelf_snapshot_json = ?1 WHERE id = ?2",
+            params![snapshot_json, persona_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // HYPOTHESIS BOARD (Falsifiable Theses)
+    // ------------------------------------------------------------------
+
+    pub fn upsert_hypothesis(
+        &self,
+        persona_id: i64,
+        claim: &str,
+        drive_name: &str,
+        initial_confidence: f32,
+    ) -> Result<HypothesisRow, String> {
+        let now = now_unix_secs();
+        let cl = claim.trim();
+        let conf = initial_confidence.clamp(0.05, 0.95);
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM hypotheses WHERE persona_id = ?1 AND LOWER(claim) = LOWER(?2) LIMIT 1",
+                params![persona_id, cl],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let hid = if let Some(eid) = existing {
+            conn.execute(
+                "UPDATE hypotheses SET drive_name = ?1, updated_at = ?2 WHERE id = ?3",
+                params![drive_name.trim(), now, eid],
+            )
+            .map_err(|e| e.to_string())?;
+            eid
+        } else {
+            conn.execute(
+                "INSERT INTO hypotheses (persona_id, claim, drive_name, confidence, status, supporting_refs_json, falsifying_refs_json, last_tested_at, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 'active', '[]', '[]', 0, ?5, ?5)",
+                params![persona_id, cl, drive_name.trim(), conf, now],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.last_insert_rowid()
+        };
+
+        self.get_hypothesis(hid)?
+            .ok_or_else(|| "Hypothesis missing".to_string())
+    }
+
+    fn map_hypothesis(r: &rusqlite::Row<'_>) -> SqlResult<HypothesisRow> {
+        let sup_j: String = r.get(6)?;
+        let fal_j: String = r.get(7)?;
+        Ok(HypothesisRow {
+            id: r.get(0)?,
+            persona_id: r.get(1)?,
+            claim: r.get(2)?,
+            drive_name: r.get(3)?,
+            confidence: r.get::<_, f32>(4)?.clamp(0.0, 1.0),
+            status: r.get(5)?,
+            supporting_refs: serde_json::from_str(&sup_j).unwrap_or_default(),
+            falsifying_refs: serde_json::from_str(&fal_j).unwrap_or_default(),
+            last_tested_at: r.get(8)?,
+            created_at: r.get(9)?,
+            updated_at: r.get(10)?,
+        })
+    }
+
+    pub fn get_hypothesis(&self, id: i64) -> Result<Option<HypothesisRow>, String> {
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, persona_id, claim, drive_name, confidence, status, supporting_refs_json, falsifying_refs_json, last_tested_at, created_at, updated_at
+             FROM hypotheses WHERE id = ?1",
+            params![id],
+            Self::map_hypothesis,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    /// Returns oldest-tested active hypotheses first so background cycles test rather than stall on one.
+    pub fn active_hypotheses(&self, persona_id: i64, limit: usize) -> Result<Vec<HypothesisRow>, String> {
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, persona_id, claim, drive_name, confidence, status, supporting_refs_json, falsifying_refs_json, last_tested_at, created_at, updated_at
+                 FROM hypotheses WHERE persona_id = ?1 AND status = 'active'
+                 ORDER BY last_tested_at ASC, id ASC LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![persona_id, limit as i64], Self::map_hypothesis)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_hypotheses(&self, persona_id: i64, limit: usize) -> Result<Vec<HypothesisRow>, String> {
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, persona_id, claim, drive_name, confidence, status, supporting_refs_json, falsifying_refs_json, last_tested_at, created_at, updated_at
+                 FROM hypotheses WHERE persona_id = ?1 ORDER BY updated_at DESC, id DESC LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![persona_id, limit as i64], Self::map_hypothesis)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn record_hypothesis_evidence(
+        &self,
+        hypothesis_id: i64,
+        supports: bool,
+        uri_or_note: &str,
+        delta: f32,
+        reasoning: &str,
+    ) -> Result<HypothesisRow, String> {
+        let mut h = self
+            .get_hypothesis(hypothesis_id)?
+            .ok_or_else(|| "Hypothesis not found".to_string())?;
+        let mag = delta.abs().clamp(0.02, 0.65);
+        h.confidence = if supports {
+            (h.confidence + mag).clamp(0.0, 1.0)
+        } else {
+            (h.confidence - mag).clamp(0.0, 1.0)
+        };
+        let entry = if reasoning.trim().is_empty() {
+            uri_or_note.trim().to_string()
+        } else {
+            format!("{} — {}", uri_or_note.trim(), reasoning.trim())
+        };
+        if supports {
+            if !entry.is_empty() {
+                h.supporting_refs.push(entry);
+            }
+        } else if !entry.is_empty() {
+            h.falsifying_refs.push(entry);
+        }
+
+        let was_active = h.status == "active";
+        h.status = if h.confidence < 0.25 {
+            "refuted".to_string()
+        } else if h.confidence >= 0.88 && h.supporting_refs.len() >= 2 {
+            "confirmed".to_string()
+        } else {
+            "active".to_string()
+        };
+
+        let now = now_unix_secs();
+        let sup_json = serde_json::to_string(&h.supporting_refs).map_err(|e| e.to_string())?;
+        let fal_json = serde_json::to_string(&h.falsifying_refs).map_err(|e| e.to_string())?;
+        {
+            let conn = self.connect().map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE hypotheses
+                 SET confidence = ?1, status = ?2, supporting_refs_json = ?3, falsifying_refs_json = ?4, last_tested_at = ?5, updated_at = ?5
+                 WHERE id = ?6",
+                params![h.confidence, h.status, sup_json, fal_json, now, h.id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        // If newly refuted, enqueue a Reconsider thread + log evidence so she can candidly admit revision
+        if was_active && h.status == "refuted" {
+            let reason_txt = if reasoning.trim().is_empty() {
+                h.falsifying_refs.last().cloned().unwrap_or_default()
+            } else {
+                reasoning.trim().to_string()
+            };
+            let _ = self.add_additional_memory_with_flags(
+                h.persona_id,
+                "open_thread",
+                &format!("Reconsider: {}", h.claim.chars().take(64).collect::<String>()),
+                &format!(
+                    "Previous hypothesis refuted (conf {:.2} < 0.25): '{}' — counter-evidence: {} ({})",
+                    h.confidence, h.claim, uri_or_note.trim(), reason_txt
+                ),
+                false,
+                0.90,
+                0,
+                None,
+                false,
+                false,
+            );
+            let _ = self.append_log(
+                h.persona_id,
+                "Drive",
+                &format!("Hypothesis refuted ({:.0}%): {}", h.confidence * 100.0, h.claim),
+                &format!("{{\"hypothesis_id\":{},\"ref\":{:?}}}", h.id, uri_or_note.trim()),
+            );
+        }
+
+        self.get_hypothesis(h.id)?
+            .ok_or_else(|| "Updated hypothesis missing".to_string())
+    }
+
+    // ------------------------------------------------------------------
+    // DYNAMIC THEORY OF MIND (`user_mental_model`)
+    // ------------------------------------------------------------------
+
+    pub fn upsert_user_belief(
+        &self,
+        persona_id: i64,
+        belief_key: &str,
+        belief_value: &str,
+        kind: &str,
+        confidence: f32,
+    ) -> Result<UserBeliefRow, String> {
+        let now = now_unix_secs();
+        let key_t = belief_key.trim();
+        let val_t = belief_value.trim();
+        let kind_t = match kind.trim().to_ascii_lowercase().as_str() {
+            "goal" | "skepticism" | "interest" | "blind_spot" | "habit" => {
+                kind.trim().to_ascii_lowercase()
+            }
+            _ => "interest".to_string(),
+        };
+        let conf = confidence.clamp(0.1, 1.0);
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        let existing: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT id, belief_value FROM user_mental_model
+                 WHERE persona_id = ?1 AND LOWER(belief_key) = LOWER(?2) AND valid_until IS NULL LIMIT 1",
+                params![persona_id, key_t],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let bid = if let Some((eid, prev_val)) = existing {
+            if prev_val.eq_ignore_ascii_case(val_t) {
+                conn.execute(
+                    "UPDATE user_mental_model SET confidence = MIN(1.0, ?1), kind = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![conf, kind_t, now, eid],
+                )
+                .map_err(|e| e.to_string())?;
+                eid
+            } else {
+                // Close old belief bi-temporally and open the revised value
+                conn.execute(
+                    "UPDATE user_mental_model SET valid_until = ?1 WHERE id = ?2",
+                    params![now, eid],
+                )
+                .map_err(|e| e.to_string())?;
+                conn.execute(
+                    "INSERT INTO user_mental_model (persona_id, belief_key, belief_value, confidence, kind, valid_from, valid_until, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?6)",
+                    params![persona_id, key_t, val_t, conf, kind_t, now],
+                )
+                .map_err(|e| e.to_string())?;
+                conn.last_insert_rowid()
+            }
+        } else {
+            conn.execute(
+                "INSERT INTO user_mental_model (persona_id, belief_key, belief_value, confidence, kind, valid_from, valid_until, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?6)",
+                params![persona_id, key_t, val_t, conf, kind_t, now],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.last_insert_rowid()
+        };
+
+        conn.query_row(
+            "SELECT id, persona_id, belief_key, belief_value, confidence, kind, valid_from, valid_until, updated_at
+             FROM user_mental_model WHERE id = ?1",
+            params![bid],
+            Self::map_user_belief,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn map_user_belief(r: &rusqlite::Row<'_>) -> SqlResult<UserBeliefRow> {
+        Ok(UserBeliefRow {
+            id: r.get(0)?,
+            persona_id: r.get(1)?,
+            belief_key: r.get(2)?,
+            belief_value: r.get(3)?,
+            confidence: r.get::<_, f32>(4)?.clamp(0.0, 1.0),
+            kind: r.get(5)?,
+            valid_from: r.get(6)?,
+            valid_until: r.get(7)?,
+            updated_at: r.get(8)?,
+        })
+    }
+
+    pub fn list_user_beliefs(
+        &self,
+        persona_id: i64,
+        active_only: bool,
+        limit: usize,
+    ) -> Result<Vec<UserBeliefRow>, String> {
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        let sql = if active_only {
+            "SELECT id, persona_id, belief_key, belief_value, confidence, kind, valid_from, valid_until, updated_at
+             FROM user_mental_model WHERE persona_id = ?1 AND valid_until IS NULL
+             ORDER BY confidence DESC, updated_at DESC LIMIT ?2"
+        } else {
+            "SELECT id, persona_id, belief_key, belief_value, confidence, kind, valid_from, valid_until, updated_at
+             FROM user_mental_model WHERE persona_id = ?1
+             ORDER BY updated_at DESC, id DESC LIMIT ?2"
+        };
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![persona_id, limit as i64], Self::map_user_belief)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_user_belief(&self, row_id: i64) -> Result<(), String> {
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM user_mental_model WHERE id = ?1", params![row_id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn decay_stale_user_beliefs(&self, persona_id: i64, stale_secs: i64) -> Result<usize, String> {
+        let now = now_unix_secs();
+        let cutoff = now.saturating_sub(stale_secs);
+        let active = self.list_user_beliefs(persona_id, true, 200)?;
+        let mut conn = self.connect().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut closed = 0usize;
+        for b in active {
+            if b.updated_at <= cutoff {
+                let next_conf = (b.confidence - 0.15).max(0.0);
+                if next_conf < 0.20 {
+                    tx.execute(
+                        "UPDATE user_mental_model SET confidence = ?1, valid_until = ?2 WHERE id = ?3",
+                        params![next_conf, now, b.id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    closed += 1;
+                } else {
+                    tx.execute(
+                        "UPDATE user_mental_model SET confidence = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![next_conf, now, b.id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(closed)
+    }
+
+    // ------------------------------------------------------------------
+    // SANDBOXED PROCEDURAL SKILLS (`procedural_skills`)
+    // ------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_procedural_skill(
+        &self,
+        persona_id: i64,
+        name: &str,
+        description: &str,
+        trigger_keywords: &str,
+        script_path: &str,
+        code_hash: &str,
+    ) -> Result<ProceduralSkillRow, String> {
+        let now = now_unix_secs();
+        let nm = name.trim();
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        let existing: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT id, version FROM procedural_skills WHERE persona_id = ?1 AND LOWER(name) = LOWER(?2) LIMIT 1",
+                params![persona_id, nm],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let sid = if let Some((eid, ver)) = existing {
+            conn.execute(
+                "UPDATE procedural_skills SET description = ?1, trigger_keywords = ?2, script_path = ?3, code_hash = ?4, version = ?5, status = 'active', updated_at = ?6 WHERE id = ?7",
+                params![
+                    description.trim(),
+                    trigger_keywords.trim(),
+                    script_path,
+                    code_hash,
+                    ver + 1,
+                    now,
+                    eid
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            eid
+        } else {
+            conn.execute(
+                "INSERT INTO procedural_skills (persona_id, name, description, trigger_keywords, script_path, code_hash, version, status, success_count, fail_count, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 'active', 0, 0, ?7, ?7)",
+                params![
+                    persona_id,
+                    nm,
+                    description.trim(),
+                    trigger_keywords.trim(),
+                    script_path,
+                    code_hash,
+                    now
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.last_insert_rowid()
+        };
+
+        conn.query_row(
+            "SELECT id, persona_id, name, description, trigger_keywords, script_path, code_hash, version, status, success_count, fail_count, created_at, updated_at
+             FROM procedural_skills WHERE id = ?1",
+            params![sid],
+            Self::map_procedural_skill,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn map_procedural_skill(r: &rusqlite::Row<'_>) -> SqlResult<ProceduralSkillRow> {
+        Ok(ProceduralSkillRow {
+            id: r.get(0)?,
+            persona_id: r.get(1)?,
+            name: r.get(2)?,
+            description: r.get(3)?,
+            trigger_keywords: r.get(4)?,
+            script_path: r.get(5)?,
+            code_hash: r.get(6)?,
+            version: r.get(7)?,
+            status: r.get(8)?,
+            success_count: r.get(9)?,
+            fail_count: r.get(10)?,
+            created_at: r.get(11)?,
+            updated_at: r.get(12)?,
+        })
+    }
+
+    pub fn list_procedural_skills(&self, persona_id: i64) -> Result<Vec<ProceduralSkillRow>, String> {
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, persona_id, name, description, trigger_keywords, script_path, code_hash, version, status, success_count, fail_count, created_at, updated_at
+                 FROM procedural_skills WHERE persona_id = ?1 ORDER BY updated_at DESC, id DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![persona_id], Self::map_procedural_skill)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn record_procedural_skill_outcome(&self, skill_id: i64, ok: bool) -> Result<(), String> {
+        let now = now_unix_secs();
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        if ok {
+            conn.execute(
+                "UPDATE procedural_skills SET success_count = success_count + 1, updated_at = ?1 WHERE id = ?2",
+                params![now, skill_id],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            conn.execute(
+                "UPDATE procedural_skills SET fail_count = fail_count + 1, updated_at = ?1 WHERE id = ?2",
+                params![now, skill_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn set_procedural_skill_status(&self, skill_id: i64, status: &str) -> Result<(), String> {
+        let now = now_unix_secs();
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE procedural_skills SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            params![status, now, skill_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_procedural_skill(&self, skill_id: i64) -> Result<(), String> {
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        let path: Option<String> = conn
+            .query_row(
+                "SELECT script_path FROM procedural_skills WHERE id = ?1",
+                params![skill_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM procedural_skills WHERE id = ?1", params![skill_id])
+            .map_err(|e| e.to_string())?;
+        if let Some(p) = path
+            && !p.is_empty()
+        {
+            let _ = std::fs::remove_file(p);
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // EVOLVING MEMORY SKILLS & MISEVOLUTION ROLLBACK (`memory_skills`, `failure_cases`)
+    // ------------------------------------------------------------------
+
+    pub fn ensure_starter_memory_skills(&self, persona_id: i64) -> Result<(), String> {
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM memory_skills WHERE persona_id = ?1",
+                params![persona_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if count > 0 {
+            return Ok(());
+        }
+        let now = now_unix_secs();
+        let starters = [
+            ("extract_verbal_tic", "Preserve concrete rhetorical phrasing, dry turns of phrase, and characteristic cadence rather than smoothing prose."),
+            ("capture_temporal_change", "Record what specific new fact or figure altered an earlier conviction along with why."),
+            ("distill_counter_argument", "State the strongest primary counter-claim and empirical check before dismissing any opposing view."),
+            ("track_user_belief", "Infer the user's genuine goals, skepticism, or blind spots concretely without therapist platitudes."),
+            ("compress_scar_residue", "Distill resolved or faded friction into a neutral 4-6 word affective residue without dramatizing."),
+            ("extract_callback_hook", "Save one quiet concrete recurring personal detail worthy of rare delayed recall later."),
+        ];
+        for (name, tpl) in starters {
+            conn.execute(
+                "INSERT INTO memory_skills (persona_id, skill_name, version, prompt_template, active, avg_reward, uses, created_at)
+                 VALUES (?1, ?2, 1, ?3, 1, 0.50, 0, ?4)",
+                params![persona_id, name, tpl, now],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn map_memory_skill(r: &rusqlite::Row<'_>) -> SqlResult<MemorySkillRow> {
+        Ok(MemorySkillRow {
+            id: r.get(0)?,
+            persona_id: r.get(1)?,
+            skill_name: r.get(2)?,
+            version: r.get(3)?,
+            prompt_template: r.get(4)?,
+            active: r.get::<_, i64>(5)? != 0,
+            avg_reward: r.get(6)?,
+            uses: r.get(7)?,
+            created_at: r.get(8)?,
+        })
+    }
+
+    pub fn list_memory_skills(&self, persona_id: i64, active_only: bool) -> Result<Vec<MemorySkillRow>, String> {
+        let _ = self.ensure_starter_memory_skills(persona_id);
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        let sql = if active_only {
+            "SELECT id, persona_id, skill_name, version, prompt_template, active, avg_reward, uses, created_at
+             FROM memory_skills WHERE persona_id = ?1 AND active = 1 ORDER BY skill_name ASC, version DESC"
+        } else {
+            "SELECT id, persona_id, skill_name, version, prompt_template, active, avg_reward, uses, created_at
+             FROM memory_skills WHERE persona_id = ?1 ORDER BY skill_name ASC, version DESC"
+        };
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![persona_id], Self::map_memory_skill)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn promote_memory_skill_version(
+        &self,
+        persona_id: i64,
+        skill_name: &str,
+        new_template: &str,
+    ) -> Result<MemorySkillRow, String> {
+        let now = now_unix_secs();
+        let mut conn = self.connect().map_err(|e| e.to_string())?;
+        let cur_ver: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM memory_skills WHERE persona_id = ?1 AND skill_name = ?2",
+                params![persona_id, skill_name],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let next_ver = cur_ver + 1;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE memory_skills SET active = 0 WHERE persona_id = ?1 AND skill_name = ?2",
+            params![persona_id, skill_name],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO memory_skills (persona_id, skill_name, version, prompt_template, active, avg_reward, uses, created_at)
+             VALUES (?1, ?2, ?3, ?4, 1, 0.50, 0, ?5)",
+            params![persona_id, skill_name, next_ver, new_template.trim(), now],
+        )
+        .map_err(|e| e.to_string())?;
+        let new_id = tx.last_insert_rowid();
+        tx.commit().map_err(|e| e.to_string())?;
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, persona_id, skill_name, version, prompt_template, active, avg_reward, uses, created_at
+             FROM memory_skills WHERE id = ?1",
+            params![new_id],
+            Self::map_memory_skill,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn rollback_memory_skill(&self, persona_id: i64, skill_name: &str) -> Result<Option<MemorySkillRow>, String> {
+        let mut conn = self.connect().map_err(|e| e.to_string())?;
+        let active_ver: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM memory_skills WHERE persona_id = ?1 AND skill_name = ?2 AND active = 1 LIMIT 1",
+                params![persona_id, skill_name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(cur_ver) = active_ver else {
+            return Ok(None);
+        };
+        if cur_ver <= 1 {
+            return Ok(None);
+        }
+        let prev_id: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM memory_skills WHERE persona_id = ?1 AND skill_name = ?2 AND version < ?3 ORDER BY version DESC LIMIT 1",
+                params![persona_id, skill_name, cur_ver],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(pid_prev) = prev_id else {
+            return Ok(None);
+        };
+
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE memory_skills SET active = 0 WHERE persona_id = ?1 AND skill_name = ?2",
+            params![persona_id, skill_name],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE memory_skills SET active = 1 WHERE id = ?1",
+            params![pid_prev],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        let restored = conn
+            .query_row(
+                "SELECT id, persona_id, skill_name, version, prompt_template, active, avg_reward, uses, created_at
+                 FROM memory_skills WHERE id = ?1",
+                params![pid_prev],
+                Self::map_memory_skill,
+            )
+            .map_err(|e| e.to_string())?;
+        let _ = self.append_log(
+            persona_id,
+            "Rollback",
+            &format!("Reverted memory skill '{}' from v{} back to v{}", skill_name, cur_ver, restored.version),
+            &format!("{{\"skill\":\"{skill_name}\",\"from_v\":{cur_ver},\"to_v\":{}}}", restored.version),
+        );
+        Ok(Some(restored))
+    }
+
+    pub fn record_failure_case(
+        &self,
+        persona_id: i64,
+        turn_context: &str,
+        bad_reply: &str,
+        feedback_kind: &str,
+    ) -> Result<i64, String> {
+        let now = now_unix_secs();
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO failure_cases (persona_id, turn_context, bad_reply, feedback_kind, resolved, created_at)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+            params![
+                persona_id,
+                turn_context.trim(),
+                bad_reply.trim(),
+                feedback_kind.trim(),
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_unresolved_failures(&self, persona_id: i64, limit: usize) -> Result<Vec<FailureCaseRow>, String> {
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, persona_id, turn_context, bad_reply, feedback_kind, resolved, created_at
+                 FROM failure_cases WHERE persona_id = ?1 AND resolved = 0 ORDER BY id DESC LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![persona_id, limit as i64], |r| {
+                Ok(FailureCaseRow {
+                    id: r.get(0)?,
+                    persona_id: r.get(1)?,
+                    turn_context: r.get(2)?,
+                    bad_reply: r.get(3)?,
+                    feedback_kind: r.get(4)?,
+                    resolved: r.get::<_, i64>(5)? != 0,
+                    created_at: r.get(6)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn resolve_failure_cases(&self, ids: &[i64]) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.connect().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        for id in ids {
+            tx.execute("UPDATE failure_cases SET resolved = 1 WHERE id = ?1", params![id])
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Records the rolling feedback quality before a skill mutation (`baseline_quality`) and clears pending post-mutation samples.
+    pub fn arm_misevolution_guard(
+        &self,
+        persona_id: i64,
+        skill_name: &str,
+        baseline_quality: f32,
+        procedural_skill_id: Option<i64>,
+    ) -> Result<(), String> {
+        let payload = serde_json::json!({
+            "skill_name": skill_name,
+            "procedural_skill_id": procedural_skill_id,
+            "baseline": baseline_quality.clamp(0.0, 1.0),
+            "samples": Vec::<f32>::new(),
+        });
+        self.set_meta(&format!("misevol_guard_{persona_id}"), &payload.to_string())
+    }
+
+    /// Appends a `1.0` (Good/Glad) or `0.0` (Off/Meh) sample to both the persona's rolling 10-turn quality
+    /// window and any armed misevolution guard; automatically rolls back if quality drops > 0.15 over 10 events.
+    pub fn record_feedback_and_check_rollback(
+        &self,
+        persona_id: i64,
+        is_positive: bool,
+    ) -> Result<Option<String>, String> {
+        let val = if is_positive { 1.0_f32 } else { 0.0_f32 };
+        // Update rolling global quality window in her_meta
+        let q_key = format!("quality_win_{persona_id}");
+        let mut q_win: Vec<f32> = self
+            .get_meta(&q_key)?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        q_win.push(val);
+        if q_win.len() > 10 {
+            q_win.remove(0);
+        }
+        let _ = self.set_meta(&q_key, &serde_json::to_string(&q_win).unwrap_or_default());
+
+        let g_key = format!("misevol_guard_{persona_id}");
+        let Some(raw) = self.get_meta(&g_key)? else {
+            return Ok(None);
+        };
+        let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return Ok(None);
+        };
+        let baseline = v.get("baseline").and_then(|x| x.as_f64()).unwrap_or(0.75) as f32;
+        let skill_name = v.get("skill_name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let proc_id = v.get("procedural_skill_id").and_then(|x| x.as_i64());
+        let mut samples: Vec<f32> = v
+            .get("samples")
+            .and_then(|x| serde_json::from_value(x.clone()).ok())
+            .unwrap_or_default();
+        samples.push(val);
+        if samples.len() > 10 {
+            samples.remove(0);
+        }
+        v["samples"] = serde_json::json!(samples);
+        let _ = self.set_meta(&g_key, &v.to_string());
+
+        if samples.len() >= 10 {
+            let avg = samples.iter().sum::<f32>() / (samples.len() as f32);
+            if baseline - avg > 0.15 {
+                let mut notice = None;
+                if !skill_name.is_empty()
+                    && let Ok(Some(restored)) = self.rollback_memory_skill(persona_id, &skill_name)
+                {
+                    notice = Some(format!(
+                        "Misevolution lock reverted '{}' to v{} (quality {:.0}% -> {:.0}%)",
+                        skill_name,
+                        restored.version,
+                        baseline * 100.0,
+                        avg * 100.0
+                    ));
+                }
+                if let Some(pid_proc) = proc_id {
+                    let _ = self.set_procedural_skill_status(pid_proc, "rolled_back");
+                    let _ = self.append_log(
+                        persona_id,
+                        "Rollback",
+                        &format!("Disabled procedural skill #{pid_proc} after quality drop ({:.0}% -> {:.0}%)", baseline * 100.0, avg * 100.0),
+                        "{}",
+                    );
+                    if notice.is_none() {
+                        notice = Some(format!("Disabled procedural skill #{pid_proc} (quality drop)"));
+                    }
+                }
+                let _ = self.set_meta(&g_key, "{}");
+                return Ok(notice);
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn rolling_quality_ratio(&self, persona_id: i64) -> f32 {
+        let q_key = format!("quality_win_{persona_id}");
+        let q_win: Vec<f32> = self
+            .get_meta(&q_key)
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        if q_win.is_empty() {
+            0.75
+        } else {
+            q_win.iter().sum::<f32>() / (q_win.len() as f32)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // SELF-MANAGED FEED RADAR (`feed_subscriptions`, max 5 active)
+    // ------------------------------------------------------------------
+
+    pub fn upsert_feed_subscription(
+        &self,
+        persona_id: i64,
+        feed_url: &str,
+        feed_kind: &str,
+        topic_tag: &str,
+    ) -> Result<FeedSubscriptionRow, String> {
+        let now = now_unix_secs();
+        let url_t = feed_url.trim();
+        let kind_t = match feed_kind.trim().to_ascii_lowercase().as_str() {
+            "arxiv" | "reddit" => feed_kind.trim().to_ascii_lowercase(),
+            _ => "rss".to_string(),
+        };
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM feed_subscriptions WHERE persona_id = ?1 AND LOWER(feed_url) = LOWER(?2) LIMIT 1",
+                params![persona_id, url_t],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let fid = if let Some(eid) = existing {
+            conn.execute(
+                "UPDATE feed_subscriptions SET feed_kind = ?1, topic_tag = ?2, active = 1, low_novelty_streak = 0 WHERE id = ?3",
+                params![kind_t, topic_tag.trim(), eid],
+            )
+            .map_err(|e| e.to_string())?;
+            eid
+        } else {
+            let active_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM feed_subscriptions WHERE persona_id = ?1 AND active = 1",
+                    params![persona_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if active_count >= 5 {
+                return Err("Max 5 active feeds per persona (disable or remove one first).".to_string());
+            }
+            conn.execute(
+                "INSERT INTO feed_subscriptions (persona_id, feed_url, feed_kind, topic_tag, novelty_ema, low_novelty_streak, active, last_polled_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 0.60, 0, 1, 0, ?5)",
+                params![persona_id, url_t, kind_t, topic_tag.trim(), now],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.last_insert_rowid()
+        };
+
+        conn.query_row(
+            "SELECT id, persona_id, feed_url, feed_kind, topic_tag, novelty_ema, low_novelty_streak, active, last_polled_at, created_at
+             FROM feed_subscriptions WHERE id = ?1",
+            params![fid],
+            Self::map_feed,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn map_feed(r: &rusqlite::Row<'_>) -> SqlResult<FeedSubscriptionRow> {
+        Ok(FeedSubscriptionRow {
+            id: r.get(0)?,
+            persona_id: r.get(1)?,
+            feed_url: r.get(2)?,
+            feed_kind: r.get(3)?,
+            topic_tag: r.get(4)?,
+            novelty_ema: r.get::<_, f32>(5)?.clamp(0.0, 1.0),
+            low_novelty_streak: r.get::<_, Option<i64>>(6)?.unwrap_or(0),
+            active: r.get::<_, i64>(7)? != 0,
+            last_polled_at: r.get(8)?,
+            created_at: r.get(9)?,
+        })
+    }
+
+    pub fn list_feed_subscriptions(&self, persona_id: i64) -> Result<Vec<FeedSubscriptionRow>, String> {
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, persona_id, feed_url, feed_kind, topic_tag, novelty_ema, low_novelty_streak, active, last_polled_at, created_at
+                 FROM feed_subscriptions WHERE persona_id = ?1 ORDER BY active DESC, id DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![persona_id], Self::map_feed)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn due_feed_subscription(&self, persona_id: i64, min_interval_secs: i64) -> Result<Option<FeedSubscriptionRow>, String> {
+        let cutoff = now_unix_secs().saturating_sub(min_interval_secs);
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, persona_id, feed_url, feed_kind, topic_tag, novelty_ema, low_novelty_streak, active, last_polled_at, created_at
+             FROM feed_subscriptions WHERE persona_id = ?1 AND active = 1 AND last_polled_at <= ?2
+             ORDER BY last_polled_at ASC, id ASC LIMIT 1",
+            params![persona_id, cutoff],
+            Self::map_feed,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    /// Updates `novelty_ema` via EMA and auto-deactivates feed if `< 0.18` for 3 consecutive polls.
+    pub fn record_feed_poll_result(&self, feed_id: i64, item_novelty: f32) -> Result<bool, String> {
+        let now = now_unix_secs();
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        let cur: (i64, f32, i64, String) = conn
+            .query_row(
+                "SELECT persona_id, novelty_ema, COALESCE(low_novelty_streak, 0), feed_url FROM feed_subscriptions WHERE id = ?1",
+                params![feed_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        let next_ema = (0.65 * cur.1 + 0.35 * item_novelty.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        let streak = if next_ema < 0.18 { cur.2 + 1 } else { 0 };
+        let keep_active = streak < 3;
+        conn.execute(
+            "UPDATE feed_subscriptions SET novelty_ema = ?1, low_novelty_streak = ?2, active = ?3, last_polled_at = ?4 WHERE id = ?5",
+            params![next_ema, streak, if keep_active { 1i64 } else { 0i64 }, now, feed_id],
+        )
+        .map_err(|e| e.to_string())?;
+        if !keep_active {
+            let _ = self.append_log(
+                cur.0,
+                "Feed",
+                &format!("Auto-unsubscribed low-novelty feed (EMA {:.2} x3): {}", next_ema, cur.3),
+                "{}",
+            );
+        }
+        Ok(keep_active)
+    }
+
+    pub fn set_feed_active(&self, feed_id: i64, active: bool) -> Result<(), String> {
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE feed_subscriptions SET active = ?1, low_novelty_streak = 0 WHERE id = ?2",
+            params![if active { 1i64 } else { 0i64 }, feed_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_feed_subscription(&self, feed_id: i64) -> Result<(), String> {
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM feed_subscriptions WHERE id = ?1", params![feed_id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // FORENSIC LOGS (`her_logs`)
+    // ------------------------------------------------------------------
+
+    pub fn append_log(
+        &self,
+        persona_id: i64,
+        category: &str,
+        summary: &str,
+        details_json: &str,
+    ) -> Result<i64, String> {
+        let now = now_unix_secs();
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO her_logs (persona_id, category, summary, details_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![persona_id, category.trim(), summary.trim(), details_json, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_logs(
+        &self,
+        persona_id: i64,
+        category_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<HerLogRow>, String> {
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        if let Some(cat) = category_filter.filter(|c| !c.trim().is_empty() && !c.eq_ignore_ascii_case("All")) {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, persona_id, category, summary, details_json, created_at
+                     FROM her_logs WHERE persona_id = ?1 AND LOWER(category) = LOWER(?2) ORDER BY id DESC LIMIT ?3",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![persona_id, cat.trim(), limit as i64], |r| {
+                    Ok(HerLogRow {
+                        id: r.get(0)?,
+                        persona_id: r.get(1)?,
+                        category: r.get(2)?,
+                        summary: r.get(3)?,
+                        details_json: r.get(4)?,
+                        created_at: r.get(5)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                out.push(r.map_err(|e| e.to_string())?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, persona_id, category, summary, details_json, created_at
+                     FROM her_logs WHERE persona_id = ?1 ORDER BY id DESC LIMIT ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![persona_id, limit as i64], |r| {
+                    Ok(HerLogRow {
+                        id: r.get(0)?,
+                        persona_id: r.get(1)?,
+                        category: r.get(2)?,
+                        summary: r.get(3)?,
+                        details_json: r.get(4)?,
+                        created_at: r.get(5)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                out.push(r.map_err(|e| e.to_string())?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn clear_logs(&self, persona_id: i64) -> Result<(), String> {
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM her_logs WHERE persona_id = ?1", params![persona_id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -1929,6 +3385,28 @@ mod tests {
             .unwrap();
         assert_eq!(op.topic, "Silence");
 
+        // Verify all Pass 1-3 tables & extended columns exist cleanly after v1 migration
+        let h = store.upsert_hypothesis(list[0].id, "Treasury rules curb excess", "Fiscal", 0.55).unwrap();
+        assert_eq!(h.status, "active");
+        let tom = store.upsert_user_belief(list[0].id, "focus", "rust systems", "interest", 0.7).unwrap();
+        assert_eq!(tom.belief_key, "focus");
+        let add_bg = store
+            .add_additional_memory_with_flags(list[0].id, "note", "Quiet discovery", "Body", false, 0.7, 0, None, false, false)
+            .unwrap();
+        assert!(!add_bg.user_knows);
+        let addr_id = store
+            .upsert_address_with_meta(list[0].id, "https://example.com/p1", "P1", "Imp", "Drive", &store.embed("P1"), 0.5, false, "summary")
+            .unwrap();
+        let addrs = store.list_addresses(list[0].id, 5).unwrap();
+        assert_eq!(addrs[0].id, addr_id);
+        assert!(!addrs[0].user_knows);
+        assert_eq!(addrs[0].coverage, "summary");
+        store.set_persona_shelf_path(list[0].id, Some("C:/tmp/shelf")).unwrap();
+        assert_eq!(store.list_memory_skills(list[0].id, true).unwrap().len(), 6);
+        let _ = store.upsert_feed_subscription(list[0].id, "https://arxiv.org/rss/cs.AI", "arxiv", "AI").unwrap();
+        let _ = store.append_log(list[0].id, "Verify", "Migration verified", "{}").unwrap();
+        assert_eq!(store.list_logs(list[0].id, Some("Verify"), 5).unwrap().len(), 1);
+
         cleanup(&dir);
     }
 
@@ -2078,6 +3556,71 @@ mod tests {
             .map(|(_, r)| (r.title.len() + r.content.len()).div_ceil(4) + 10)
             .sum();
         assert!(approx_toks <= 180, "exemplars exceeded 180-token cap: {approx_toks}");
+
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn hypothesis_refutation_user_knows_and_misevolution_rollback_work() {
+        let (store, dir) = temp_store("pass1_cognitive");
+        let p = store
+            .create_persona_from_preset(StarterPreset::ObsessiveStrategist)
+            .unwrap();
+
+        // 1. Hypothesis refutation below 0.25 -> status 'refuted' + Reconsider thread + log
+        let h = store
+            .upsert_hypothesis(p.id, "Port bottlenecks always precede commodity spikes", "Strategic", 0.45)
+            .unwrap();
+        let h2 = store
+            .record_hypothesis_evidence(
+                h.id,
+                false,
+                "https://example.org/counter",
+                0.28,
+                "2014 container surplus saw no commodity inflation",
+            )
+            .unwrap();
+        assert_eq!(h2.status, "refuted");
+        assert!(h2.confidence < 0.25);
+        let threads = store.list_additional_memories(p.id, Some("open_thread"), 10).unwrap();
+        assert!(threads.iter().any(|t| t.title.starts_with("Reconsider:")));
+
+        // 2. Asymmetric user_knows: background discovery defaults 0 and flips to 1 when surfaced
+        let unseen = store
+            .add_additional_memory_with_flags(
+                p.id,
+                "note",
+                "Port cable discrepancy",
+                "Tonnage fell 11% before report.",
+                false,
+                0.75,
+                0,
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        assert!(!unseen.user_knows);
+        store.mark_additional_user_knows(&[unseen.id]).unwrap();
+        assert!(store.get_additional_memory(unseen.id).unwrap().unwrap().user_knows);
+
+        // 3. Misevolution rollback reverts v2 back to v1 when rolling quality drops > 0.15
+        let promoted = store
+            .promote_memory_skill_version(p.id, "extract_verbal_tic", "Overfitted verbose template v2")
+            .unwrap();
+        assert_eq!(promoted.version, 2);
+        store.arm_misevolution_guard(p.id, "extract_verbal_tic", 0.85, None).unwrap();
+        let mut rolled_msg = None;
+        for i in 0..10 {
+            let positive = i < 3; // 30% quality -> drop of 0.55 > 0.15
+            if let Some(m) = store.record_feedback_and_check_rollback(p.id, positive).unwrap() {
+                rolled_msg = Some(m);
+            }
+        }
+        assert!(rolled_msg.is_some(), "Misevolution guard must auto-revert v2 -> v1");
+        let active_skills = store.list_memory_skills(p.id, true).unwrap();
+        let reverted = active_skills.iter().find(|s| s.skill_name == "extract_verbal_tic").unwrap();
+        assert_eq!(reverted.version, 1);
 
         cleanup(&dir);
     }
