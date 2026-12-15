@@ -16,7 +16,8 @@ use crate::her::autotrain::{
 };
 use crate::her::drives::{tick_gauges, DriveGauge, StarterPreset};
 use crate::her::forge::{
-    ask_model_and_forge_persona, ForgeRequest, ForgedPersonaOutcome,
+    ask_model_and_forge_persona, ensure_margaret_thatcher_seeded_once,
+    seed_margaret_thatcher_test_persona, ForgeRequest, ForgedPersonaOutcome,
 };
 use crate::her::memory::{
     familiarity_tier_label, now_unix_secs, AdditionalMemoryRow, AddressMemoryRow, HerMindStore,
@@ -334,6 +335,15 @@ impl HerUiState {
             status_banner: None,
             last_gauge_tick_ui: std::time::Instant::now(),
         };
+        if let Some(ref s) = st.store
+            && let Some(tid) = ensure_margaret_thatcher_seeded_once(s)
+        {
+            st.selected_persona_id = Some(tid);
+            st.status_banner = Some(
+                "Ready with Margaret Thatcher (test) + open Person Forge for creating anyone."
+                    .to_string(),
+            );
+        }
         st.refresh_all();
         st
     }
@@ -1829,6 +1839,16 @@ fn render_autotrain_and_coach(
                                     .color(p.text_muted),
                             );
                         }
+                        ui.label(
+                            RichText::new(format!(
+                                "Persona Filter Spec: {} workflow rules | {} tool habits | {} contrastive exemplars calibrated",
+                                f.filter_profile.workflow_rules.len(),
+                                f.filter_profile.tool_patterns.len(),
+                                f.calibrated_exemplars,
+                            ))
+                            .font(theme::stats_font(11.0))
+                            .color(p.text_secondary),
+                        );
                     }
                 });
 
@@ -2388,6 +2408,15 @@ fn render_soul_and_drives(ui: &mut egui::Ui, state: &mut HerUiState) {
                             state.refresh_all();
                         }
                     }
+                    if theme::outline_button_sized(ui, "+ Test: Margaret Thatcher", [180.0, 26.0])
+                        .clicked()
+                        && let Some(ref store) = state.store
+                        && let Ok(created) = seed_margaret_thatcher_test_persona(store)
+                    {
+                        state.selected_persona_id = Some(created.persona.id);
+                        state.status_banner = Some(created.summary);
+                        state.refresh_all();
+                    }
                 });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -2552,7 +2581,15 @@ fn render_soul_and_drives(ui: &mut egui::Ui, state: &mut HerUiState) {
                         .selected_text(&state.new_main_kind)
                         .width(96.0)
                         .show_ui(ui, |ui| {
-                            for k in ["rule", "worldview", "background", "voice"] {
+                            for k in [
+                                "rule",
+                                "worldview",
+                                "background",
+                                "voice",
+                                "blind_spot",
+                                "workflow_rule",
+                                "tool_pattern",
+                            ] {
                                 ui.selectable_value(&mut state.new_main_kind, k.to_string(), k);
                             }
                         });

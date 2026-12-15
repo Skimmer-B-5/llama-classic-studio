@@ -630,12 +630,21 @@ pub(crate) async fn run_persona_filter_calibration_round(
         .retrieve_top_addresses(persona_id, &q_emb, 3)
         .unwrap_or_default();
 
+    let exemplars = store
+        .list_additional_memories(persona_id, Some("subtask_exemplar"), 20)
+        .unwrap_or_default();
     let open_questions: Vec<&str> = notes
         .iter()
         .filter(|n| n.kind == "open_thread")
         .map(|n| n.title.as_str())
         .collect();
-    let prompt_question = if !open_questions.is_empty() {
+    let prompt_question = if cycle_idx % 2 == 1 && !exemplars.is_empty() {
+        let ex = &exemplars[(cycle_idx / 2) % exemplars.len()];
+        format!(
+            "Respond cleanly as {} to this moment: {} (Target boundary: {})",
+            persona.name, ex.title, ex.content.replace('\n', " ")
+        )
+    } else if !open_questions.is_empty() {
         open_questions[cycle_idx % open_questions.len()].to_string()
     } else if let Some(t) = topic_hint.filter(|s| !s.trim().is_empty()) {
         format!("Someone challenges you directly about '{t}' — how do you actually respond as {}?", persona.name)

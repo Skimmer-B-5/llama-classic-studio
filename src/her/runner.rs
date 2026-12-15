@@ -495,7 +495,25 @@ pub(crate) fn repair_truncated_json_array(raw: &str) -> Option<String> {
     }
 }
 
-fn parse_structured_json_text<T: for<'de> Deserialize<'de>>(
+fn repair_truncated_filter_profile_json(raw: &str) -> Option<String> {
+    let start = raw.find('{')?;
+    let body = &raw[start..];
+    let ex_idx = body.find("\"subtask_exemplars\"")?;
+    let after_key = &body[ex_idx..];
+    let repaired_arr = repair_truncated_json_array(after_key)?;
+    let prefix = body[..ex_idx].trim_end().trim_end_matches(',');
+    let candidate = format!(
+        "{},\"subtask_exemplars\":{},\"tool_patterns\":[]}}",
+        prefix, repaired_arr
+    );
+    if serde_json::from_str::<Value>(&candidate).is_ok() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn parse_structured_json_text<T: for<'de> Deserialize<'de>>(
     raw_text: &str,
     open_ch: char,
     close_ch: char,
@@ -504,13 +522,19 @@ fn parse_structured_json_text<T: for<'de> Deserialize<'de>>(
     if trimmed.is_empty() {
         return Err("empty model response".to_string());
     }
-    if let Some(balanced) = extract_balanced_json(trimmed, open_ch, close_ch)
-        && let Ok(parsed) = serde_json::from_str::<T>(&balanced)
+    let slice = extract_json_slice(trimmed, open_ch, close_ch);
+    if let Ok(parsed) = serde_json::from_str::<T>(slice) {
+        return Ok(parsed);
+    }
+    if open_ch == '{'
+        && let Some(repaired_obj) = repair_truncated_filter_profile_json(trimmed)
+        && let Ok(parsed) = serde_json::from_str::<T>(&repaired_obj)
     {
         return Ok(parsed);
     }
-    let slice = extract_json_slice(trimmed, open_ch, close_ch);
-    if let Ok(parsed) = serde_json::from_str::<T>(slice) {
+    if let Some(balanced) = extract_balanced_json(trimmed, open_ch, close_ch)
+        && let Ok(parsed) = serde_json::from_str::<T>(&balanced)
+    {
         return Ok(parsed);
     }
     if open_ch == '['
@@ -1044,13 +1068,25 @@ pub(crate) async fn run_autonomous_step_internal(
         .filter(|t| !t.is_empty())
         .map(|t| format!("\nStudy Topic Focus: {t}"))
         .unwrap_or_default();
+    let tool_hints: Vec<&str> = mains
+        .iter()
+        .filter(|m| m.slot_kind == "tool_pattern")
+        .take(3)
+        .map(|m| m.content.as_str())
+        .collect();
+    let tool_hint_line = if tool_hints.is_empty() {
+        String::new()
+    } else {
+        format!("\nTool Habits: {}", tool_hints.join(" | "))
+    };
     let context_tail = format!(
-        "[DRIVE COMPULSION]\nSelected Drive: {}\nActive Need Gauge: {}\nDrift: focus_vs_wander={:+.2}, intensity={:+.2}{}\nNotes: {}\nAddresses: {}\n\nPropose EXACTLY 4 concise, distinct execution candidates for '{}'.",
+        "[DRIVE COMPULSION]\nSelected Drive: {}\nActive Need Gauge: {}\nDrift: focus_vs_wander={:+.2}, intensity={:+.2}{}{}\nNotes: {}\nAddresses: {}\n\nPropose EXACTLY 4 concise, distinct execution candidates for '{}'.",
         sampled.drive.label(),
         dom.as_ref().map(|(_, n, _)| n.as_str()).unwrap_or("Ambient"),
         sampled.drift[0],
         sampled.drift[1],
         topic_line,
+        tool_hint_line,
         top_notes.iter().map(|n| n.title.as_str()).collect::<Vec<_>>().join(", "),
         top_addrs.iter().map(|a| a.title.as_str()).collect::<Vec<_>>().join(", "),
         sampled.drive.label(),
@@ -1444,6 +1480,9 @@ pub async fn stream_her_chat_turn(
     let confidence_hedge = memory_confidence_needs_hedge(top_mem_cos, !top_notes_scored.is_empty());
 
     let top_addrs = store.retrieve_top_addresses(persona_id, &q_emb, 4).unwrap_or_default();
+    let retrieved_exemplars = store
+        .retrieve_compact_subtask_exemplars(persona_id, &q_emb, 2, 165)
+        .unwrap_or_default();
     let relevant_opinions = store
         .query_relevant_opinions(persona_id, &q_emb, 3)
         .unwrap_or_default();
@@ -1540,10 +1579,20 @@ pub async fn stream_her_chat_turn(
         } else {
             ""
         };
+        let exemplar_cue = if retrieved_exemplars.is_empty() {
+            String::new()
+        } else {
+            let lines: Vec<String> = retrieved_exemplars
+                .iter()
+                .map(|(_, ex)| format!("- ({}) {}", ex.title, ex.content.replace('\n', " | ")))
+                .collect();
+            format!("\nVoice Exemplars:\n{}", lines.join("\n"))
+        };
         let filter_prompt = format!(
-            "Studied anchors: {}\nUser just said to you ({}): '{}'{} \n\
+            "Studied anchors: {}{}\nUser just said to you ({}): '{}'{} \n\
              Propose 3 distinct candidate response angles/openings strictly in first-person AS {} (1-2 sentences each inside `opening_beat`), varying cadence, emotional conviction, and focus.",
             if mem_hint.is_empty() { "core axioms" } else { &mem_hint },
+            exemplar_cue,
             persona.name,
             user_text,
             contrarian_hint,
@@ -1707,6 +1756,12 @@ pub async fn stream_her_chat_turn(
     }
     if guardrail_active {
         tail.push_str("[SPINE_REMINDER: Keep your independent judgment crisp; avoid empty agreement.]\n");
+    }
+    if !retrieved_exemplars.is_empty() {
+        tail.push_str("[VOICE_EXEMPLARS]\n");
+        for (_, ex) in &retrieved_exemplars {
+            tail.push_str(&format!("- [{}] {}\n", ex.title, ex.content.replace('\n', " | ")));
+        }
     }
     if let Some(ref tone) = chosen_tone {
         tail.push_str(&format!("{tone}\n"));

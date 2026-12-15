@@ -330,7 +330,12 @@ impl HerMindStore {
                  embedding  BLOB NOT NULL DEFAULT X'',
                  updated_at INTEGER NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS idx_opinions_persona ON opinions(persona_id, updated_at DESC);",
+             CREATE INDEX IF NOT EXISTS idx_opinions_persona ON opinions(persona_id, updated_at DESC);
+
+             CREATE TABLE IF NOT EXISTS her_meta (
+                 k TEXT PRIMARY KEY,
+                 v TEXT NOT NULL
+             );",
         )
         .map_err(|e| format!("Her schema error: {e}"))?;
 
@@ -422,6 +427,28 @@ impl HerMindStore {
         let e = self.embed(text);
         let p = self.project(&e);
         (e, p)
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>, String> {
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT v FROM her_meta WHERE k = ?1",
+            params![key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<(), String> {
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO her_meta (k, v) VALUES (?1, ?2)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![key, value],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -1078,6 +1105,41 @@ impl HerMindStore {
         Ok(())
     }
 
+    /// Retrieves top matching `subtask_exemplar` voice anchors within a strict token budget
+    /// (so 1-2 retrieved exemplars stay comfortably under 180 tokens inside a 4K context window).
+    pub fn retrieve_compact_subtask_exemplars(
+        &self,
+        persona_id: i64,
+        query_emb: &[f32],
+        max_items: usize,
+        token_budget: usize,
+    ) -> Result<Vec<(f32, AdditionalMemoryRow)>, String> {
+        let all = self.list_additional_memories(persona_id, Some("subtask_exemplar"), 40)?;
+        let mut scored: Vec<(f32, AdditionalMemoryRow)> = all
+            .into_iter()
+            .map(|row| (cosine_similarity(query_emb, &row.embedding), row))
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+        let mut picked = Vec::new();
+        let mut used_tokens = 0usize;
+        for (sim, row) in scored {
+            let est_tokens = (row.title.len() + row.content.len()).div_ceil(4) + 10;
+            if !picked.is_empty() && used_tokens + est_tokens > token_budget {
+                continue;
+            }
+            if picked.is_empty() && est_tokens > token_budget.max(120) {
+                continue;
+            }
+            used_tokens += est_tokens;
+            picked.push((sim, row));
+            if picked.len() >= max_items {
+                break;
+            }
+        }
+        Ok(picked)
+    }
+
     // ------------------------------------------------------------------
     // OPINION LEDGER
     // ------------------------------------------------------------------
@@ -1334,10 +1396,10 @@ impl HerMindStore {
     }
 
     pub fn recent_action_projs(&self, persona_id: i64, limit: usize) -> Result<Vec<Vec<f32>>, String> {
-        let rows = self.list_additional_memories(persona_id, None, 40)?;
+        let rows = self.list_additional_memories(persona_id, None, 60)?;
         Ok(rows
             .into_iter()
-            .filter(|r| r.kind != "chat")
+            .filter(|r| r.kind != "chat" && r.kind != "subtask_exemplar")
             .take(limit)
             .map(|r| self.project(&r.embedding))
             .collect())
@@ -1976,6 +2038,46 @@ mod tests {
         assert!(detected.as_deref().unwrap_or("").contains("acoustic decay"));
         // Re-checking without further edit returns None
         assert!(store.check_desk_external_edit(p.id, &p.name).unwrap().is_none());
+
+        // 5. Meta table & compact exemplar token-budget retrieval (<180 tokens)
+        store.set_meta("test_k", "v1").unwrap();
+        assert_eq!(store.get_meta("test_k").unwrap().as_deref(), Some("v1"));
+        let _ex1 = store
+            .add_additional_memory_ex(
+                p.id,
+                "subtask_exemplar",
+                "user sycophancy trap",
+                "Voice: Flattery wastes both our mornings.\nBoundary: Rejects praise; demands rigor.",
+                false,
+                0.94,
+                0,
+                None,
+                true,
+            )
+            .unwrap();
+        let _ex2 = store
+            .add_additional_memory_ex(
+                p.id,
+                "subtask_exemplar",
+                "user being wrong",
+                "Voice: Your premise fails basic arithmetic.\nBoundary: Confronts error plainly without hedging.",
+                false,
+                0.94,
+                0,
+                None,
+                true,
+            )
+            .unwrap();
+        let (ex_q, _) = store.embed_and_project("flattery wrong arithmetic");
+        let picked = store
+            .retrieve_compact_subtask_exemplars(p.id, &ex_q, 2, 165)
+            .unwrap();
+        assert!(!picked.is_empty());
+        let approx_toks: usize = picked
+            .iter()
+            .map(|(_, r)| (r.title.len() + r.content.len()).div_ceil(4) + 10)
+            .sum();
+        assert!(approx_toks <= 180, "exemplars exceeded 180-token cap: {approx_toks}");
 
         cleanup(&dir);
     }
