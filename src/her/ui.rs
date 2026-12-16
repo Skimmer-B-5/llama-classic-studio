@@ -1062,19 +1062,44 @@ fn render_header(
                 if let Some(new_id) = switch_to
                     && Some(new_id) != state.selected_persona_id
                 {
-                    state.shutdown_background();
                     if let Some(ref store) = state.store {
                         let _ = store.set_active_persona(new_id);
                     }
-                    state.selected_persona_id = Some(new_id);
-                    state.activity_logs.clear();
-                    state.chat_messages.clear();
-                    state.arena_round = None;
-                    state.autotrain_finished = None;
-                    state.autotrain_progress = AutoTrainProgress::default();
-                    state.unlocked_main_ids.clear();
-                    state.main_drafts.clear();
+                    reset_persona_transient_state(state, new_id);
                     state.refresh_selected();
+                }
+
+                if theme::outline_button_sized(ui, "Load .charnet", [96.0, 26.0])
+                    .on_hover_text("Load a portable .charnet character file and switch to it.")
+                    .clicked()
+                {
+                    open_charnet_file_loader(state);
+                }
+
+                if let Some(active) = state.active_persona().cloned()
+                    && theme::outline_button_sized(ui, "Save .charnet", [96.0, 26.0])
+                        .on_hover_text("Export the active character's portable .charnet file.")
+                        .clicked()
+                {
+                    save_charnet_file_dialog(state, active.id, &active.name);
+                }
+
+                let folder_hint = state
+                    .store
+                    .as_ref()
+                    .map(|store| {
+                        let dir = state
+                            .active_persona()
+                            .map(|pr| store.persona_vault_dir(pr.id))
+                            .unwrap_or_else(|| store.vault_root_dir().to_path_buf());
+                        format!("Open Her's character folder in Explorer:\n{}", dir.display())
+                    })
+                    .unwrap_or_else(|| "Open Her's character folder in Explorer.".to_string());
+                if theme::outline_button_sized(ui, "Folder", [62.0, 26.0])
+                    .on_hover_text(folder_hint)
+                    .clicked()
+                {
+                    open_character_folder(state);
                 }
 
                 ui.separator();
@@ -2639,33 +2664,17 @@ fn render_soul_and_drives(ui: &mut egui::Ui, state: &mut HerUiState) {
                 });
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
-                    if theme::primary_blue_button(ui, "Save Soul File (.charnet)").clicked()
-                        && let Some(ref store) = state.store
-                        && let Ok(bytes) = store.export_charnet_bundle(persona.id)
-                        && let Some(path) = rfd::FileDialog::new()
-                            .set_file_name(&format!("{}.charnet", persona.name.replace(' ', "_")))
-                            .add_filter("Her Identity File", &["charnet"])
-                            .save_file()
-                    {
-                        if crate::storage::atomic_write_bytes(&path, &bytes, false).is_ok() {
-                            state.status_banner = Some(format!("Saved Soul File -> {}", path.display()));
-                        }
+                    if theme::primary_blue_button(ui, "Save Soul File (.charnet)").clicked() {
+                        save_charnet_file_dialog(state, persona.id, &persona.name);
                     }
-                    if theme::outline_button_sized(ui, "Load Soul File (.charnet)", [164.0, 30.0]).clicked()
-                        && let Some(ref store) = state.store
-                        && let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Her Identity File", &["charnet"])
-                            .pick_file()
-                        && let Ok(bytes) = std::fs::read(&path)
+                    if theme::outline_button_sized(ui, "Load Soul File (.charnet)", [164.0, 30.0]).clicked() {
+                        open_charnet_file_loader(state);
+                    }
+                    if theme::outline_button_sized(ui, "Open Character Folder", [156.0, 30.0])
+                        .on_hover_text("Opens this character's folder containing desk.md, vault artifacts, and synth scripts.")
+                        .clicked()
                     {
-                        match store.import_charnet_bundle(&bytes) {
-                            Ok(imp) => {
-                                state.selected_persona_id = Some(imp.id);
-                                state.status_banner = Some(format!("Loaded '{}' successfully", imp.name));
-                                state.refresh_all();
-                            }
-                            Err(e) => state.status_banner = Some(e),
-                        }
+                        open_character_folder(state);
                     }
                     if theme::tinted_outline_button_sized(
                         ui,
@@ -3957,6 +3966,94 @@ fn render_forensic_logs_tab(ui: &mut egui::Ui, state: &mut HerUiState) {
             }
         });
     });
+}
+
+fn reset_persona_transient_state(state: &mut HerUiState, new_id: i64) {
+    state.shutdown_background();
+    state.selected_persona_id = Some(new_id);
+    state.activity_logs.clear();
+    state.chat_messages.clear();
+    state.arena_round = None;
+    state.autotrain_finished = None;
+    state.autotrain_progress = AutoTrainProgress::default();
+    state.unlocked_main_ids.clear();
+    state.main_drafts.clear();
+}
+
+fn default_character_dir(state: &HerUiState) -> Option<std::path::PathBuf> {
+    let store = state.store.as_ref()?;
+    let dir = state
+        .active_persona()
+        .map(|pr| store.persona_vault_dir(pr.id))
+        .unwrap_or_else(|| store.vault_root_dir().to_path_buf());
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir)
+}
+
+fn open_charnet_file_loader(state: &mut HerUiState) {
+    let Some(store) = state.store.clone() else {
+        return;
+    };
+    let mut dialog = rfd::FileDialog::new().add_filter("Her Character File", &["charnet"]);
+    if let Some(dir) = default_character_dir(state) {
+        dialog = dialog.set_directory(dir);
+    }
+    let Some(path) = dialog.pick_file() else {
+        return;
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => {
+            state.status_banner = Some(format!("Failed to read character file: {e}"));
+            return;
+        }
+    };
+    match store.import_charnet_bundle(&bytes) {
+        Ok(imp) => {
+            reset_persona_transient_state(state, imp.id);
+            state.status_banner = Some(format!("Loaded character '{}' from {}", imp.name, path.display()));
+            state.refresh_all();
+        }
+        Err(e) => state.status_banner = Some(e),
+    }
+}
+
+fn save_charnet_file_dialog(state: &mut HerUiState, persona_id: i64, persona_name: &str) {
+    let Some(store) = state.store.clone() else {
+        return;
+    };
+    let bytes = match store.export_charnet_bundle(persona_id) {
+        Ok(b) => b,
+        Err(e) => {
+            state.status_banner = Some(format!("Failed to export character: {e}"));
+            return;
+        }
+    };
+    let mut dialog = rfd::FileDialog::new()
+        .set_file_name(&format!("{}.charnet", persona_name.replace(' ', "_")))
+        .add_filter("Her Character File", &["charnet"]);
+    if let Some(dir) = default_character_dir(state) {
+        dialog = dialog.set_directory(dir);
+    }
+    let Some(path) = dialog.save_file() else {
+        return;
+    };
+    if let Err(e) = crate::storage::atomic_write_bytes(&path, &bytes, false) {
+        state.status_banner = Some(format!("Failed to save character file: {e}"));
+    } else {
+        state.status_banner = Some(format!("Saved character file -> {}", path.display()));
+    }
+}
+
+fn open_character_folder(state: &mut HerUiState) {
+    let Some(dir) = default_character_dir(state) else {
+        return;
+    };
+    if let Err(e) = open_file_externally(&dir) {
+        state.status_banner = Some(format!("Could not open folder {}: {e}", dir.display()));
+    } else {
+        state.status_banner = Some(format!("Opened character folder: {}", dir.display()));
+    }
 }
 
 fn open_file_externally(path: &std::path::Path) -> Result<(), String> {

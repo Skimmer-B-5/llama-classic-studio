@@ -644,6 +644,10 @@ impl HerMindStore {
         self.vault_root.join(persona_id.to_string())
     }
 
+    pub fn vault_root_dir(&self) -> &std::path::Path {
+        &self.vault_root
+    }
+
     pub fn embed(&self, text: &str) -> Vec<f32> {
         self.embedder.embed(text)
     }
