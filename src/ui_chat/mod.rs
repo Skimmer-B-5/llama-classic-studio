@@ -50,6 +50,7 @@ pub struct ChatUiState {
     pub kv_cache_used_tokens: Option<usize>,
     pub kv_cache_total_tokens: Option<usize>,
     pub last_kv_poll_at: Option<std::time::Instant>,
+    pub text_suggestions_enabled: bool,
 }
 
 impl Default for ChatUiState {
@@ -95,6 +96,7 @@ impl Default for ChatUiState {
             kv_cache_used_tokens: None,
             kv_cache_total_tokens: None,
             last_kv_poll_at: None,
+            text_suggestions_enabled: true,
         }
     }
 }
@@ -373,6 +375,31 @@ pub fn render_chat_center(
         if let Some(att) = attach_image_from_path(&p) {
             state.pending_attachments.push(att);
         }
+    }
+
+    // Feed recent chat words to context predictor only when conversation length changes
+    if state.text_suggestions_enabled && !chat.messages.is_empty() {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        chat.id.hash(&mut h);
+        chat.messages.len().hash(&mut h);
+        chat.messages
+            .last()
+            .and_then(|m| m.current())
+            .map(|v| v.content.len())
+            .unwrap_or(0)
+            .hash(&mut h);
+        let sig = h.finish() | 1;
+        let recent_sample: String = chat
+            .messages
+            .iter()
+            .rev()
+            .take(8)
+            .filter_map(|m| m.current())
+            .map(|v| v.content.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        crate::text_suggest::feed_context_text(sig, &recent_sample);
     }
 
     // 1. Anchored Top Workspace Toolbar (~44 px)
@@ -1453,21 +1480,29 @@ fn render_message_action_icons(
                         let edit_w = (inner_w - 16.0).max(180.0);
                         ui.set_width(edit_w);
                         ui.set_max_width(edit_w);
-                        let edit_resp = ui.add(
-                            TextEdit::multiline(&mut state.rewrite_instruction)
-                                .return_key(Some(egui::KeyboardShortcut::new(
-                                    egui::Modifiers::SHIFT,
-                                    egui::Key::Enter,
-                                )))
-                                .frame(Frame::NONE)
-                                .margin(egui::Margin::ZERO)
-                                .desired_width(edit_w)
-                                .desired_rows(2)
-                                .hint_text(
-                                    RichText::new("How should this reply change? (Enter to apply)")
-                                        .color(theme::p().text_muted.gamma_multiply(0.50)),
-                                ),
+                        let rw_edit_id = ui.make_persistent_id(("chat_rewrite_edit", msg_id));
+                        let edit_out = crate::text_suggest::show_text_edit_with_suggestions(
+                            ui,
+                            &mut state.rewrite_instruction,
+                            |buf| {
+                                TextEdit::multiline(buf)
+                                    .return_key(Some(egui::KeyboardShortcut::new(
+                                        egui::Modifiers::SHIFT,
+                                        egui::Key::Enter,
+                                    )))
+                                    .frame(Frame::NONE)
+                                    .margin(egui::Margin::ZERO)
+                                    .desired_width(edit_w)
+                                    .desired_rows(2)
+                                    .hint_text(
+                                        RichText::new("How should this reply change? (Enter to apply)")
+                                            .color(theme::p().text_muted.gamma_multiply(0.50)),
+                                    )
+                            },
+                            rw_edit_id,
+                            state.text_suggestions_enabled,
                         );
+                        let edit_resp = edit_out.response;
                         if wand_resp.clicked() {
                             edit_resp.request_focus();
                             edit_clicked_req = true;
@@ -1587,17 +1622,24 @@ fn render_message_surface_and_body(
             let enter_save = ui.input(is_plain_enter);
             let esc_cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
             let mut has_edit_focus = false;
+            let suggest_on = state.text_suggestions_enabled;
             if let Some((_, ref mut buf)) = state.editing_msg {
-                let edit_resp = ui.add(
-                    TextEdit::multiline(buf)
-                        .id(edit_id)
-                        .return_key(Some(egui::KeyboardShortcut::new(
-                            egui::Modifiers::SHIFT,
-                            egui::Key::Enter,
-                        )))
-                        .desired_width(inner_w)
-                        .desired_rows(3),
+                let edit_out = crate::text_suggest::show_text_edit_with_suggestions(
+                    ui,
+                    buf,
+                    |b| {
+                        TextEdit::multiline(b)
+                            .return_key(Some(egui::KeyboardShortcut::new(
+                                egui::Modifiers::SHIFT,
+                                egui::Key::Enter,
+                            )))
+                            .desired_width(inner_w)
+                            .desired_rows(3)
+                    },
+                    edit_id,
+                    suggest_on,
                 );
+                let edit_resp = edit_out.response;
                 if state.just_focused_edit_id == Some(msg_id) {
                     edit_resp.request_focus();
                     let end_char = buf.chars().count();
@@ -2434,24 +2476,30 @@ fn render_chat_composer(
                                             if top_pad > 0.5 {
                                                 ui.add_space(top_pad);
                                             }
-                                            let edit_resp = ui.add(
-                                                TextEdit::multiline(&mut state.input_text)
-                                                    .id(composer_id)
-                                                    .font(egui::TextStyle::Body)
-                                                    .return_key(shift_return)
-                                                    .hint_text(
-                                                        RichText::new(hint).color(
-                                                            theme::p()
-                                                                .text_muted
-                                                                .gamma_multiply(0.55),
-                                                        ),
-                                                    )
-                                                    .frame(Frame::NONE)
-                                                    .margin(egui::Margin::ZERO)
-                                                    .desired_width(text_w)
-                                                    .desired_rows(1),
-                                            );
-                                            edit_focused = edit_resp.has_focus();
+                                            let edit_out =
+                                                crate::text_suggest::show_text_edit_with_suggestions(
+                                                    ui,
+                                                    &mut state.input_text,
+                                                    |buf| {
+                                                        TextEdit::multiline(buf)
+                                                            .font(egui::TextStyle::Body)
+                                                            .return_key(shift_return)
+                                                            .hint_text(
+                                                                RichText::new(hint).color(
+                                                                    theme::p()
+                                                                        .text_muted
+                                                                        .gamma_multiply(0.55),
+                                                                ),
+                                                            )
+                                                            .frame(Frame::NONE)
+                                                            .margin(egui::Margin::ZERO)
+                                                            .desired_width(text_w)
+                                                            .desired_rows(1)
+                                                    },
+                                                    composer_id,
+                                                    state.text_suggestions_enabled,
+                                                );
+                                            edit_focused = edit_out.response.has_focus();
                                         });
                                 },
                             );

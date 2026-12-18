@@ -15,7 +15,7 @@ use crate::icons::{self, Icon};
 use crate::server::{
     build_chat_api_payload, build_server_args, effective_system_prompt, format_raw_prompt,
     launch_server, resolve_backend_exe, stream_chat_completion, stream_rewrite_completion,
-    ServerHandle, ServerStatus, StreamEvent,
+    ServerHandle, ServerStatus, StreamCancelHandle, StreamEvent,
 };
 use crate::stats::{render_stats_page, StatsAction, UserStatsMemory};
 use crate::storage::{
@@ -136,6 +136,10 @@ pub struct StudioApp {
     upd_tx: mpsc::UnboundedSender<UpdateProgressMsg>,
     upd_rx: mpsc::UnboundedReceiver<UpdateProgressMsg>,
     active_abort: Option<tokio::task::AbortHandle>,
+    next_stream_id: u64,
+    active_stream_id: Option<u64>,
+    active_stream_cancel: Option<StreamCancelHandle>,
+    active_stream_target: Option<(String, u64)>,
     completed_download_ids: std::collections::HashSet<u64>,
     toast: Option<(String, std::time::Instant)>,
     screenshot_out: Option<String>,
@@ -535,6 +539,10 @@ impl StudioApp {
             upd_tx,
             upd_rx,
             active_abort: None,
+            next_stream_id: 1,
+            active_stream_id: None,
+            active_stream_cancel: None,
+            active_stream_target: None,
             completed_download_ids: std::collections::HashSet::new(),
             toast: None,
             screenshot_out: launch.screenshot_out,
