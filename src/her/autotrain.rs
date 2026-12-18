@@ -1931,6 +1931,7 @@ mod tests {
                 persona_filter_enabled: true,
                 ..Default::default()
             },
+            crate::server::StreamCancelHandle::new(),
             chat_tx,
         )
         .await;
@@ -2104,6 +2105,7 @@ mod tests {
                 persona_filter_enabled: true,
                 ..Default::default()
             },
+            crate::server::StreamCancelHandle::new(),
             chat_tx,
         )
         .await;

@@ -784,6 +784,8 @@ pub struct AppPreferences {
     pub chat_font_size: f32,
     #[serde(default = "default_chat_line_height_mult")]
     pub chat_line_height_mult: f32,
+    #[serde(default = "default_true")]
+    pub text_suggestions_enabled: bool,
 }
 
 fn default_chat_font_size() -> f32 {
@@ -831,6 +833,7 @@ impl Default for AppPreferences {
             claude_easter_egg_unlocked: false,
             chat_font_size: default_chat_font_size(),
             chat_line_height_mult: default_chat_line_height_mult(),
+            text_suggestions_enabled: true,
         }
     }
 }

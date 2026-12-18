@@ -677,17 +677,48 @@ impl StudioApp {
         }
     }
 
+    pub(super) fn cancel_active_stream(&mut self) -> Option<(String, u64)> {
+        self.active_stream_id = None;
+        if let Some(cancel) = self.active_stream_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(ab) = self.active_abort.take() {
+            ab.abort();
+        }
+        while self.stream_rx.try_recv().is_ok() {}
+        self.active_stream_target.take()
+    }
+
+    pub(super) fn prepare_new_stream(
+        &mut self,
+        chat_id: String,
+        msg_id: u64,
+    ) -> (u64, StreamCancelHandle) {
+        self.cancel_active_stream();
+        let stream_id = self.next_stream_id;
+        self.next_stream_id = self.next_stream_id.wrapping_add(1).max(1);
+        let cancel = StreamCancelHandle::new();
+        self.active_stream_id = Some(stream_id);
+        self.active_stream_cancel = Some(cancel.clone());
+        self.active_stream_target = Some((chat_id, msg_id));
+        (stream_id, cancel)
+    }
+
     pub(super) fn process_async_events(&mut self, ctx: &egui::Context) {
         let mut any = false;
         while let Ok(ev) = self.stream_rx.try_recv() {
             any = true;
             match ev {
                 StreamEvent::Delta {
+                    stream_id,
                     chat_id,
                     msg_id,
                     content,
                     reasoning,
                 } => {
+                    if self.active_stream_id != Some(stream_id) {
+                        continue;
+                    }
                     if let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id)
                         && let Some(msg) = chat.messages.iter_mut().find(|m| m.id == msg_id)
                         && let Some(ver) = msg.current_mut()
@@ -700,6 +731,7 @@ impl StudioApp {
                     }
                 }
                 StreamEvent::Done {
+                    stream_id,
                     chat_id,
                     msg_id,
                     tokens_per_sec,
@@ -707,7 +739,13 @@ impl StudioApp {
                     gen_secs,
                     stop_reason,
                 } => {
+                    if self.active_stream_id != Some(stream_id) {
+                        continue;
+                    }
                     self.active_abort = None;
+                    self.active_stream_id = None;
+                    self.active_stream_cancel = None;
+                    self.active_stream_target = None;
                     self.server.lock().last_tok_per_sec = tokens_per_sec;
                     if let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) {
                         let is_cont = chat.continuation_of.is_some();
@@ -740,11 +778,18 @@ impl StudioApp {
                     }
                 }
                 StreamEvent::Error {
+                    stream_id,
                     chat_id,
                     msg_id,
                     message,
                 } => {
+                    if self.active_stream_id != Some(stream_id) {
+                        continue;
+                    }
                     self.active_abort = None;
+                    self.active_stream_id = None;
+                    self.active_stream_cancel = None;
+                    self.active_stream_target = None;
                     if let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id)
                         && let Some(msg) = chat.messages.iter_mut().find(|m| m.id == msg_id)
                         && let Some(ver) = msg.current_mut()
@@ -1210,6 +1255,13 @@ impl StudioApp {
                 }
             }
             ChatAction::DeleteChat(id) => {
+                if self
+                    .active_stream_target
+                    .as_ref()
+                    .is_some_and(|(cid, _)| cid == &id)
+                {
+                    self.cancel_active_stream();
+                }
                 delete_chat_file(&id);
                 self.chats.retain(|c| c.id != id);
                 if self.chats.is_empty() {
@@ -1312,6 +1364,7 @@ impl StudioApp {
                 save_chat(&self.chats[idx]);
                 self.chat_ui.scroll_to_bottom = true;
 
+                let (stream_id, cancel) = self.prepare_new_stream(snapshot.id.clone(), asst_id);
                 let abort = stream_chat_completion(
                     &self.rt,
                     self.prefs.server_host.clone(),
@@ -1319,16 +1372,29 @@ impl StudioApp {
                     snapshot,
                     asst_id,
                     false,
+                    stream_id,
+                    cancel,
                     self.stream_tx.clone(),
                 );
                 self.active_abort = Some(abort);
             }
             ChatAction::StopGeneration => {
-                if let Some(ab) = self.active_abort.take() {
-                    ab.abort();
+                let target = self.cancel_active_stream();
+                if let Some((cid, mid)) = target {
+                    if let Some(chat) = self.chats.iter_mut().find(|c| c.id == cid) {
+                        if let Some(msg) = chat.messages.iter_mut().find(|m| m.id == mid)
+                            && let Some(ver) = msg.current_mut()
+                            && ver.stop_reason.is_none()
+                        {
+                            ver.stop_reason = Some("cancelled".to_string());
+                        }
+                        save_chat(chat);
+                    }
+                } else {
                     let idx = self.active_chat_index();
                     if let Some(last) = self.chats[idx].messages.last_mut()
                         && let Some(ver) = last.current_mut()
+                        && ver.stop_reason.is_none()
                     {
                         ver.stop_reason = Some("cancelled".to_string());
                     }
@@ -1350,6 +1416,7 @@ impl StudioApp {
                     let msg_id = last.id;
                     let snapshot = self.chats[idx].clone();
                     self.chat_ui.scroll_to_bottom = true;
+                    let (stream_id, cancel) = self.prepare_new_stream(snapshot.id.clone(), msg_id);
                     let abort = stream_chat_completion(
                         &self.rt,
                         self.prefs.server_host.clone(),
@@ -1357,6 +1424,8 @@ impl StudioApp {
                         snapshot,
                         msg_id,
                         true,
+                        stream_id,
+                        cancel,
                         self.stream_tx.clone(),
                     );
                     self.active_abort = Some(abort);
@@ -1395,6 +1464,8 @@ impl StudioApp {
                         });
                         save_chat(&self.chats[idx]);
                         self.chat_ui.scroll_to_bottom = true;
+                        let (stream_id, cancel) =
+                            self.prepare_new_stream(snapshot.id.clone(), asst_id);
                         let abort = stream_chat_completion(
                             &self.rt,
                             self.prefs.server_host.clone(),
@@ -1402,6 +1473,8 @@ impl StudioApp {
                             snapshot,
                             asst_id,
                             false,
+                            stream_id,
+                            cancel,
                             self.stream_tx.clone(),
                         );
                         self.active_abort = Some(abort);
@@ -1428,6 +1501,8 @@ impl StudioApp {
                         save_chat(&self.chats[idx]);
                         self.chat_ui.scroll_to_bottom = true;
 
+                        let (stream_id, cancel) =
+                            self.prepare_new_stream(snapshot.id.clone(), msg_id);
                         let abort = stream_chat_completion(
                             &self.rt,
                             self.prefs.server_host.clone(),
@@ -1435,6 +1510,8 @@ impl StudioApp {
                             snapshot,
                             msg_id,
                             false,
+                            stream_id,
+                            cancel,
                             self.stream_tx.clone(),
                         );
                         self.active_abort = Some(abort);
@@ -1486,6 +1563,8 @@ impl StudioApp {
                         save_chat(&self.chats[idx]);
                         self.chat_ui.scroll_to_bottom = true;
 
+                        let (stream_id, cancel) =
+                            self.prepare_new_stream(snapshot.id.clone(), target_id);
                         let abort = stream_chat_completion(
                             &self.rt,
                             self.prefs.server_host.clone(),
@@ -1493,6 +1572,8 @@ impl StudioApp {
                             snapshot,
                             target_id,
                             false,
+                            stream_id,
+                            cancel,
                             self.stream_tx.clone(),
                         );
                         self.active_abort = Some(abort);
@@ -1520,6 +1601,8 @@ impl StudioApp {
                         save_chat(&self.chats[idx]);
                         self.chat_ui.scroll_to_bottom = true;
 
+                        let (stream_id, cancel) =
+                            self.prepare_new_stream(snapshot.id.clone(), asst_id);
                         let abort = stream_chat_completion(
                             &self.rt,
                             self.prefs.server_host.clone(),
@@ -1527,6 +1610,8 @@ impl StudioApp {
                             snapshot,
                             asst_id,
                             false,
+                            stream_id,
+                            cancel,
                             self.stream_tx.clone(),
                         );
                         self.active_abort = Some(abort);
@@ -1569,6 +1654,8 @@ impl StudioApp {
                     self.chats[idx].messages[pos].selected_version = last_ver;
                     save_chat(&self.chats[idx]);
 
+                    let (stream_id, cancel) =
+                        self.prepare_new_stream(snapshot.id.clone(), msg_id);
                     let abort = stream_rewrite_completion(
                         &self.rt,
                         self.prefs.server_host.clone(),
@@ -1579,6 +1666,8 @@ impl StudioApp {
                         original_response,
                         instruction,
                         preset,
+                        stream_id,
+                        cancel,
                         self.stream_tx.clone(),
                     );
                     self.active_abort = Some(abort);

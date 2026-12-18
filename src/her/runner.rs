@@ -1581,8 +1581,12 @@ pub async fn stream_her_chat_turn(
     user_text: String,
     active_focus: Option<String>,
     meta: ChatTurnContextMeta,
+    cancel: crate::server::StreamCancelHandle,
     tx: mpsc::UnboundedSender<RunnerEvent>,
 ) {
+    if cancel.is_cancelled() {
+        return;
+    }
     let client = build_llm_client(60);
 
     let Ok(Some(mut persona)) = store.get_persona(persona_id) else {
@@ -2307,18 +2311,30 @@ pub async fn stream_her_chat_turn(
         "max_tokens": 768,
     });
 
+    if cancel.is_cancelled() {
+        return;
+    }
     let started = std::time::Instant::now();
-    let mut resp = match client.post(&url).json(&body).send().await {
+    let resp_res = tokio::select! {
+        biased;
+        _ = cancel.notified() => return,
+        res = client.post(&url).json(&body).send() => res,
+    };
+    let mut resp = match resp_res {
         Ok(r) => r,
         Err(e) => {
-            let _ = tx.send(RunnerEvent::Error(format!("Cortex error: {e}")));
+            if !cancel.is_cancelled() {
+                let _ = tx.send(RunnerEvent::Error(format!("Cortex error: {e}")));
+            }
             return;
         }
     };
     if !resp.status().is_success() {
         let st = resp.status();
         let txt = resp.text().await.unwrap_or_default();
-        let _ = tx.send(RunnerEvent::Error(format!("llama-server {st}: {txt}")));
+        if !cancel.is_cancelled() {
+            let _ = tx.send(RunnerEvent::Error(format!("llama-server {st}: {txt}")));
+        }
         return;
     }
 
@@ -2326,9 +2342,26 @@ pub async fn stream_her_chat_turn(
     let mut full_reply = String::new();
     let mut toks = 0usize;
 
-    while let Ok(Some(bytes)) = resp.chunk().await {
+    loop {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let next_bytes = tokio::select! {
+            biased;
+            _ = cancel.notified() => return,
+            res = resp.chunk() => res,
+        };
+        let Ok(Some(bytes)) = next_bytes else {
+            break;
+        };
+        if cancel.is_cancelled() {
+            return;
+        }
         line_buf.push_str(&String::from_utf8_lossy(&bytes));
         while let Some(nl) = line_buf.find('\n') {
+            if cancel.is_cancelled() {
+                return;
+            }
             let line = line_buf[..nl].trim().to_string();
             line_buf.drain(..=nl);
             let Some(data) = line.strip_prefix("data:") else {
@@ -2349,9 +2382,14 @@ pub async fn stream_her_chat_turn(
             {
                 toks += 1;
                 full_reply.push_str(delta);
-                let _ = tx.send(RunnerEvent::ChatDelta(delta.to_string()));
+                if !cancel.is_cancelled() {
+                    let _ = tx.send(RunnerEvent::ChatDelta(delta.to_string()));
+                }
             }
         }
+    }
+    if cancel.is_cancelled() {
+        return;
     }
 
     let elapsed = started.elapsed().as_secs_f32().max(0.01);

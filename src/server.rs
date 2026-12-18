@@ -8,9 +8,50 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use parking_lot::Mutex;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Level-triggered cooperative cancellation signal paired with Tokio abort so stopping or
+/// regenerating drops the active HTTP stream immediately with zero lost wakeups.
+#[derive(Clone)]
+pub struct StreamCancelHandle {
+    tx: Arc<watch::Sender<bool>>,
+    rx: watch::Receiver<bool>,
+}
+
+impl Default for StreamCancelHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamCancelHandle {
+    pub fn new() -> Self {
+        let (tx, rx) = watch::channel(false);
+        Self {
+            tx: Arc::new(tx),
+            rx,
+        }
+    }
+
+    pub fn cancel(&self) {
+        let _ = self.tx.send(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    pub async fn notified(&self) {
+        let mut rx = self.rx.clone();
+        while !*rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerStatus {
@@ -23,12 +64,14 @@ pub enum ServerStatus {
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
     Delta {
+        stream_id: u64,
         chat_id: String,
         msg_id: u64,
         content: String,
         reasoning: String,
     },
     Done {
+        stream_id: u64,
         chat_id: String,
         msg_id: u64,
         tokens_per_sec: Option<f32>,
@@ -37,6 +80,7 @@ pub enum StreamEvent {
         stop_reason: Option<String>,
     },
     Error {
+        stream_id: u64,
         chat_id: String,
         msg_id: u64,
         message: String,
@@ -842,6 +886,7 @@ pub fn build_rewrite_messages(
     Ok(trimmed)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn stream_chat_completion(
     rt: &tokio::runtime::Runtime,
     host: String,
@@ -849,11 +894,25 @@ pub fn stream_chat_completion(
     chat: ChatSession,
     target_msg_id: u64,
     continue_last: bool,
+    stream_id: u64,
+    cancel: StreamCancelHandle,
     tx: mpsc::UnboundedSender<StreamEvent>,
 ) -> tokio::task::AbortHandle {
-    stream_prepared_completion(rt, host, port, chat, target_msg_id, continue_last, None, tx)
+    stream_prepared_completion(
+        rt,
+        host,
+        port,
+        chat,
+        target_msg_id,
+        continue_last,
+        None,
+        stream_id,
+        cancel,
+        tx,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn stream_rewrite_completion(
     rt: &tokio::runtime::Runtime,
     host: String,
@@ -864,6 +923,8 @@ pub fn stream_rewrite_completion(
     original_response: String,
     custom_instruction: String,
     preset: Option<CustomRewritePreset>,
+    stream_id: u64,
+    cancel: StreamCancelHandle,
     tx: mpsc::UnboundedSender<StreamEvent>,
 ) -> tokio::task::AbortHandle {
     let prepared = build_rewrite_messages(
@@ -881,6 +942,8 @@ pub fn stream_rewrite_completion(
         target_msg_id,
         false,
         Some(prepared),
+        stream_id,
+        cancel,
         tx,
     )
 }
@@ -894,9 +957,14 @@ fn stream_prepared_completion(
     target_msg_id: u64,
     continue_last: bool,
     explicit_messages: Option<Result<Vec<(Role, String, Vec<ChatAttachment>)>, String>>,
+    stream_id: u64,
+    cancel: StreamCancelHandle,
     tx: mpsc::UnboundedSender<StreamEvent>,
 ) -> tokio::task::AbortHandle {
     let join = rt.spawn(async move {
+        if cancel.is_cancelled() {
+            return;
+        }
         let req_started = std::time::Instant::now();
         let trimmed_res = match explicit_messages {
             Some(res) => res,
@@ -914,11 +982,14 @@ fn stream_prepared_completion(
         let trimmed = match trimmed_res {
             Ok(t) => t,
             Err(err) => {
-                let _ = tx.send(StreamEvent::Error {
-                    chat_id: chat.id,
-                    msg_id: target_msg_id,
-                    message: err,
-                });
+                if !cancel.is_cancelled() {
+                    let _ = tx.send(StreamEvent::Error {
+                        stream_id,
+                        chat_id: chat.id,
+                        msg_id: target_msg_id,
+                        message: err,
+                    });
+                }
                 return;
             }
         };
@@ -960,14 +1031,25 @@ fn stream_prepared_completion(
             (format!("http://{host}:{port}/v1/chat/completions"), b)
         };
 
-        let resp = match client.post(&url).json(&body).send().await {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let resp_res = tokio::select! {
+            biased;
+            _ = cancel.notified() => return,
+            res = client.post(&url).json(&body).send() => res,
+        };
+        let resp = match resp_res {
             Ok(r) => r,
             Err(e) => {
-                let _ = tx.send(StreamEvent::Error {
-                    chat_id: chat.id,
-                    msg_id: target_msg_id,
-                    message: format!("Request failed: {e}"),
-                });
+                if !cancel.is_cancelled() {
+                    let _ = tx.send(StreamEvent::Error {
+                        stream_id,
+                        chat_id: chat.id,
+                        msg_id: target_msg_id,
+                        message: format!("Request failed: {e}"),
+                    });
+                }
                 return;
             }
         };
@@ -975,11 +1057,14 @@ fn stream_prepared_completion(
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            let _ = tx.send(StreamEvent::Error {
-                chat_id: chat.id,
-                msg_id: target_msg_id,
-                message: format!("llama-server returned {status}: {text}"),
-            });
+            if !cancel.is_cancelled() {
+                let _ = tx.send(StreamEvent::Error {
+                    stream_id,
+                    chat_id: chat.id,
+                    msg_id: target_msg_id,
+                    message: format!("llama-server returned {status}: {text}"),
+                });
+            }
             return;
         }
 
@@ -990,9 +1075,26 @@ fn stream_prepared_completion(
         let mut stop_reason: Option<String> = None;
         let mut emitted_tokens: usize = 0;
 
-        while let Ok(Some(chunk)) = stream.chunk().await {
+        loop {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let next_chunk = tokio::select! {
+                biased;
+                _ = cancel.notified() => return,
+                res = stream.chunk() => res,
+            };
+            let Ok(Some(chunk)) = next_chunk else {
+                break;
+            };
+            if cancel.is_cancelled() {
+                return;
+            }
             line_buf.push_str(&String::from_utf8_lossy(&chunk));
             while let Some(pos) = line_buf.find('\n') {
+                if cancel.is_cancelled() {
+                    return;
+                }
                 let line = line_buf[..pos].trim().to_string();
                 line_buf.drain(..=pos);
                 let Some(data) = line.strip_prefix("data:") else {
@@ -1004,14 +1106,17 @@ fn stream_prepared_completion(
                     if last_tps.is_none() && emitted_tokens > 0 && gen_secs > 0.05 {
                         last_tps = Some(emitted_tokens as f32 / gen_secs);
                     }
-                    let _ = tx.send(StreamEvent::Done {
-                        chat_id: chat.id,
-                        msg_id: target_msg_id,
-                        tokens_per_sec: last_tps,
-                        ttft_secs,
-                        gen_secs,
-                        stop_reason,
-                    });
+                    if !cancel.is_cancelled() {
+                        let _ = tx.send(StreamEvent::Done {
+                            stream_id,
+                            chat_id: chat.id,
+                            msg_id: target_msg_id,
+                            tokens_per_sec: last_tps,
+                            ttft_secs,
+                            gen_secs,
+                            stop_reason,
+                        });
+                    }
                     return;
                 }
                 if let Ok(val) = serde_json::from_str::<Value>(data) {
@@ -1033,12 +1138,15 @@ fn stream_prepared_completion(
                                 ttft_secs = Some(req_started.elapsed().as_secs_f32());
                             }
                             emitted_tokens += 1;
-                            let _ = tx.send(StreamEvent::Delta {
-                                chat_id: chat.id.clone(),
-                                msg_id: target_msg_id,
-                                content,
-                                reasoning: String::new(),
-                            });
+                            if !cancel.is_cancelled() {
+                                let _ = tx.send(StreamEvent::Delta {
+                                    stream_id,
+                                    chat_id: chat.id.clone(),
+                                    msg_id: target_msg_id,
+                                    content,
+                                    reasoning: String::new(),
+                                });
+                            }
                         }
                         if val.get("stop").and_then(|s| s.as_bool()) == Some(true) {
                             let reason = if val.get("stopped_word").and_then(|b| b.as_bool()) == Some(true) {
@@ -1051,14 +1159,17 @@ fn stream_prepared_completion(
                                 "stopped"
                             };
                             let gen_secs = req_started.elapsed().as_secs_f32();
-                            let _ = tx.send(StreamEvent::Done {
-                                chat_id: chat.id,
-                                msg_id: target_msg_id,
-                                tokens_per_sec: last_tps,
-                                ttft_secs,
-                                gen_secs,
-                                stop_reason: Some(reason.to_string()),
-                            });
+                            if !cancel.is_cancelled() {
+                                let _ = tx.send(StreamEvent::Done {
+                                    stream_id,
+                                    chat_id: chat.id,
+                                    msg_id: target_msg_id,
+                                    tokens_per_sec: last_tps,
+                                    ttft_secs,
+                                    gen_secs,
+                                    stop_reason: Some(reason.to_string()),
+                                });
+                            }
                             return;
                         }
                     } else if let Some(choice) = val.get("choices").and_then(|c| c.get(0)) {
@@ -1085,26 +1196,32 @@ fn stream_prepared_completion(
                                 ttft_secs = Some(req_started.elapsed().as_secs_f32());
                             }
                             emitted_tokens += 1;
-                            let _ = tx.send(StreamEvent::Delta {
-                                chat_id: chat.id.clone(),
-                                msg_id: target_msg_id,
-                                content,
-                                reasoning,
-                            });
+                            if !cancel.is_cancelled() {
+                                let _ = tx.send(StreamEvent::Delta {
+                                    stream_id,
+                                    chat_id: chat.id.clone(),
+                                    msg_id: target_msg_id,
+                                    content,
+                                    reasoning,
+                                });
+                            }
                         }
                     }
                 }
             }
         }
 
-        let _ = tx.send(StreamEvent::Done {
-            chat_id: chat.id,
-            msg_id: target_msg_id,
-            tokens_per_sec: last_tps,
-            ttft_secs,
-            gen_secs: req_started.elapsed().as_secs_f32(),
-            stop_reason,
-        });
+        if !cancel.is_cancelled() {
+            let _ = tx.send(StreamEvent::Done {
+                stream_id,
+                chat_id: chat.id,
+                msg_id: target_msg_id,
+                tokens_per_sec: last_tps,
+                ttft_secs,
+                gen_secs: req_started.elapsed().as_secs_f32(),
+                stop_reason,
+            });
+        }
     });
 
     join.abort_handle()
@@ -1336,5 +1453,26 @@ mod tests {
         assert_eq!(msgs[3]["content"], "First user line.\n\nSecond user line.");
         assert_eq!(msgs[4]["role"], "assistant");
         assert_eq!(msgs[4]["content"], "Reply A.\n\nReply B.");
+    }
+
+    #[test]
+    fn stream_cancel_handle_wakes_waiter_immediately() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cancel = StreamCancelHandle::new();
+        assert!(!cancel.is_cancelled());
+        let cancel_bg = cancel.clone();
+        let res = rt.block_on(async move {
+            let fut = tokio::spawn(async move {
+                cancel_bg.notified().await;
+                cancel_bg.is_cancelled()
+            });
+            tokio::task::yield_now().await;
+            cancel.cancel();
+            tokio::time::timeout(std::time::Duration::from_millis(200), fut)
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        assert!(res);
     }
 }

@@ -657,6 +657,18 @@ fn render_tab_body(
                         action = SettingsAction::SavePrefs;
                     }
 
+                    ui.add_space(10.0);
+                    if ui
+                        .checkbox(
+                            &mut prefs.text_suggestions_enabled,
+                            "Cursor word suggestions & Windows autocorrect",
+                        )
+                        .on_hover_text("Shows Windows OS spelling fixes and predictive word pills right above your typing cursor in chat composers (click or press Tab to accept).")
+                        .changed()
+                    {
+                        action = SettingsAction::SavePrefs;
+                    }
+
                     ui.add_space(12.0);
                     ui.label(
                         RichText::new("Live Typography Sample")

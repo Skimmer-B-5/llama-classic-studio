@@ -935,6 +935,7 @@ impl StudioApp {
                         let all_models = Arc::clone(&self.local_models);
                         let mut render_mode = self.prefs.render_mode;
                         let is_streaming = self.active_abort.is_some();
+                        self.chat_ui.text_suggestions_enabled = self.prefs.text_suggestions_enabled;
                         let story_strip = self.build_story_strip_context(&self.chats[idx]);
                         let quick_rewrites = Arc::clone(&self.quick_rewrite_presets_arc);
                         let act = render_chat_center(
@@ -1122,6 +1123,7 @@ impl StudioApp {
                     .show(ui, |ui| {
                         let host = self.prefs.server_host.clone();
                         let port = self.prefs.server_port;
+                        self.her_state.text_suggestions_enabled = self.prefs.text_suggestions_enabled;
                         let active_n_ctx = self
                             .chats
                             .get(self.active_chat_index())

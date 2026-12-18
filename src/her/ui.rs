@@ -175,6 +175,8 @@ pub struct HerUiState {
     pub chat_input: String,
     pub chat_streaming: bool,
     pub chat_abort: Option<tokio::task::AbortHandle>,
+    pub chat_cancel: Option<crate::server::StreamCancelHandle>,
+    pub text_suggestions_enabled: bool,
     pub current_focus: Option<String>,
 
     // Automated Long-Run Trainer (default 8h)
@@ -316,6 +318,8 @@ impl HerUiState {
             chat_input: String::new(),
             chat_streaming: false,
             chat_abort: None,
+            chat_cancel: None,
+            text_suggestions_enabled: true,
             current_focus: None,
             autotrain_hours: 8.0,
             autotrain_pace_secs: 10,
@@ -411,6 +415,9 @@ impl HerUiState {
         if let Some(h) = self.runner_abort.take() {
             h.abort();
         }
+        if let Some(c) = self.chat_cancel.take() {
+            c.cancel();
+        }
         if let Some(h) = self.chat_abort.take() {
             h.abort();
         }
@@ -427,6 +434,18 @@ impl HerUiState {
         self.bootstrap_running = false;
         self.autotrain_running = false;
         self.autotrain_paused = false;
+    }
+
+    pub fn stop_chat_stream(&mut self) {
+        if let Some(c) = self.chat_cancel.take() {
+            c.cancel();
+        }
+        if let Some(h) = self.chat_abort.take() {
+            h.abort();
+        }
+        self.chat_streaming = false;
+        self.preempt_flag.store(false, Ordering::Release);
+        self.paced_beats_queue.clear();
     }
 
     pub fn stop_idle_runner_only(&mut self) {
@@ -606,13 +625,10 @@ impl HerUiState {
                     ctx.request_repaint();
                 }
                 RunnerEvent::ChatDelta(tok) => {
-                    if !self.natural_pacing_enabled
-                        && let Some(last) = self.chat_messages.last_mut()
-                        && !last.is_user
-                    {
-                        last.text.push_str(&tok);
-                    } else if self.natural_pacing_enabled
-                        && let Some(last) = self.chat_messages.last_mut()
+                    if !self.chat_streaming {
+                        continue;
+                    }
+                    if let Some(last) = self.chat_messages.last_mut()
                         && !last.is_user
                     {
                         last.text.push_str(&tok);
@@ -624,6 +640,9 @@ impl HerUiState {
                     state_vec,
                     reply_proj,
                 } => {
+                    if !self.chat_streaming {
+                        continue;
+                    }
                     if let Some(last) = self.chat_messages.last_mut()
                         && !last.is_user
                     {
@@ -648,6 +667,7 @@ impl HerUiState {
                     }
                     self.chat_streaming = false;
                     self.chat_abort = None;
+                    self.chat_cancel = None;
                     self.preempt_flag.store(false, Ordering::Release);
                     need_refresh = true;
                     ctx.request_repaint();
@@ -662,6 +682,7 @@ impl HerUiState {
                         }
                         self.chat_streaming = false;
                         self.chat_abort = None;
+                        self.chat_cancel = None;
                         self.preempt_flag.store(false, Ordering::Release);
                     }
                     self.status_banner = Some(err);
@@ -1062,7 +1083,7 @@ fn render_header(
                 if let Some(new_id) = switch_to
                     && Some(new_id) != state.selected_persona_id
                 {
-                    if let Some(ref store) = state.store {
+                    if let Some(store) = state.store.clone() {
                         let _ = store.set_active_persona(new_id);
                     }
                     reset_persona_transient_state(state, new_id);
@@ -1789,14 +1810,49 @@ fn render_chat_column(
         }
 
         ui.add_space(8.0);
+        if state.text_suggestions_enabled && !state.chat_messages.is_empty() {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            pid.hash(&mut h);
+            state.chat_messages.len().hash(&mut h);
+            state
+                .chat_messages
+                .last()
+                .map(|m| m.text.len())
+                .unwrap_or(0)
+                .hash(&mut h);
+            let sig = h.finish() | 1;
+            let sample: String = state
+                .chat_messages
+                .iter()
+                .rev()
+                .take(8)
+                .map(|m| m.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            crate::text_suggest::feed_context_text(sig, &sample);
+        }
         let mut send = false;
         ui.horizontal(|ui| {
             let w = (ui.available_width() - 88.0).max(120.0);
-            let resp = ui.add_sized(
-                [w, 54.0],
-                egui::TextEdit::multiline(&mut state.chat_input)
-                    .hint_text("Talk to Her (Enter sends, Shift+Enter new line)..."),
-            );
+            let her_composer_id = ui.make_persistent_id(("her_chat_composer", pid));
+            let resp = ui
+                .allocate_ui(egui::vec2(w, 54.0), |ui| {
+                    crate::text_suggest::show_text_edit_with_suggestions(
+                        ui,
+                        &mut state.chat_input,
+                        |buf| {
+                            egui::TextEdit::multiline(buf)
+                                .desired_width(w)
+                                .desired_rows(2)
+                                .hint_text("Talk to Her (Enter sends, Shift+Enter new line)...")
+                        },
+                        her_composer_id,
+                        state.text_suggestions_enabled,
+                    )
+                })
+                .inner
+                .response;
             if resp.has_focus()
                 && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift)
                 && !state.chat_input.trim().is_empty()
@@ -1805,16 +1861,30 @@ fn render_chat_column(
             {
                 send = true;
             }
-            ui.add_enabled_ui(
-                !state.chat_input.trim().is_empty()
-                    && !state.chat_streaming
-                    && srv_status == ServerStatus::Ready,
-                |ui| {
-                    if theme::primary_blue_button_sized(ui, "Send", [76.0, 54.0]).clicked() {
-                        send = true;
-                    }
-                },
-            );
+            if state.chat_streaming {
+                if theme::tinted_outline_button_sized(
+                    ui,
+                    "Stop",
+                    p.accent_red_bg,
+                    p.accent_red,
+                    p.accent_red,
+                    [76.0, 54.0],
+                )
+                .on_hover_text("Stop generating reply immediately.")
+                .clicked()
+                {
+                    state.stop_chat_stream();
+                }
+            } else {
+                ui.add_enabled_ui(
+                    !state.chat_input.trim().is_empty() && srv_status == ServerStatus::Ready,
+                    |ui| {
+                        if theme::primary_blue_button_sized(ui, "Send", [76.0, 54.0]).clicked() {
+                            send = true;
+                        }
+                    },
+                );
+            }
         });
 
         if send {
@@ -1846,7 +1916,7 @@ fn render_chat_column(
                 reply_proj: Vec::new(),
                 ranked_delta: None,
             });
-            if let Some(ref store) = state.store {
+            if let Some(store) = state.store.clone() {
                 state.paced_beats_queue.clear();
                 let u_emb = store.embed(&user_text);
                 let u_words = user_text.split_whitespace().count();
@@ -1881,6 +1951,9 @@ fn render_chat_column(
                     interrupted_activity: interrupted,
                     friction_signals,
                 };
+                state.stop_chat_stream();
+                let cancel = crate::server::StreamCancelHandle::new();
+                state.chat_cancel = Some(cancel.clone());
                 state.chat_streaming = true;
                 let h = rt.spawn(stream_her_chat_turn(
                     store.clone(),
@@ -1891,6 +1964,7 @@ fn render_chat_column(
                     user_text,
                     state.current_focus.clone(),
                     ctx_meta,
+                    cancel,
                     state.runner_tx.clone(),
                 ));
                 state.chat_abort = Some(h.abort_handle());
@@ -2687,7 +2761,7 @@ fn render_soul_and_drives(ui: &mut egui::Ui, state: &mut HerUiState) {
                     .clicked()
                     {
                         state.shutdown_background();
-                        if let Some(ref store) = state.store {
+                        if let Some(store) = state.store.clone() {
                             let _ = store.delete_persona(persona.id);
                         }
                         state.selected_persona_id = None;
@@ -2843,7 +2917,7 @@ fn render_soul_and_drives(ui: &mut egui::Ui, state: &mut HerUiState) {
                             .add(egui::TextEdit::singleline(&mut g.attractor_keywords).desired_width(f32::INFINITY))
                             .changed()
                         {
-                            if let Some(ref store) = state.store {
+                            if let Some(store) = state.store.clone() {
                                 g.attractor_emb = store.embed(&g.attractor_keywords);
                             }
                             gauges_dirty = true;
