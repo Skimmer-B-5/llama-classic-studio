@@ -179,7 +179,6 @@ pub struct HerUiState {
     pub chat_streaming: bool,
     pub chat_abort: Option<tokio::task::AbortHandle>,
     pub chat_cancel: Option<crate::server::StreamCancelHandle>,
-    pub text_suggestions_enabled: bool,
     pub current_focus: Option<String>,
 
     // Automated Long-Run Trainer (default 8h)
@@ -326,7 +325,6 @@ impl HerUiState {
             chat_streaming: false,
             chat_abort: None,
             chat_cancel: None,
-            text_suggestions_enabled: true,
             current_focus: None,
             autotrain_hours: 8.0,
             autotrain_pace_secs: 10,
@@ -1896,49 +1894,34 @@ fn render_chat_column(
         }
 
         ui.add_space(8.0);
-        if state.text_suggestions_enabled && !state.chat_messages.is_empty() {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            pid.hash(&mut h);
-            state.chat_messages.len().hash(&mut h);
-            state
-                .chat_messages
-                .last()
-                .map(|m| m.text.len())
-                .unwrap_or(0)
-                .hash(&mut h);
-            let sig = h.finish() | 1;
-            let sample: String = state
-                .chat_messages
-                .iter()
-                .rev()
-                .take(8)
-                .map(|m| m.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-            crate::text_suggest::feed_context_text(sig, &sample);
-        }
         let mut send = false;
         ui.horizontal(|ui| {
             let w = (ui.available_width() - 88.0).max(120.0);
             let her_composer_id = ui.make_persistent_id(("her_chat_composer", pid));
-            let resp = ui
-                .allocate_ui(egui::vec2(w, 54.0), |ui| {
-                    crate::text_suggest::show_text_edit_with_suggestions(
-                        ui,
-                        &mut state.chat_input,
-                        |buf| {
-                            egui::TextEdit::multiline(buf)
-                                .desired_width(w)
-                                .desired_rows(2)
-                                .hint_text("Talk to Her (Enter sends, Shift+Enter new line)...")
-                        },
-                        her_composer_id,
-                        state.text_suggestions_enabled,
-                    )
-                })
-                .inner
-                .response;
+            // Allow typing or Ctrl+V paste without clicking the composer first
+            if !ui.ctx().memory(|m| m.focused().is_some()) {
+                let wants_focus = ui.ctx().input(|i| {
+                    i.key_pressed(egui::Key::Backspace)
+                        || i.events.iter().any(|ev| {
+                            matches!(ev, egui::Event::Paste(_))
+                                || (!i.modifiers.ctrl
+                                    && !i.modifiers.alt
+                                    && !i.modifiers.command
+                                    && matches!(ev, egui::Event::Text(_)))
+                        })
+                });
+                if wants_focus {
+                    ui.ctx().memory_mut(|m| m.request_focus(her_composer_id));
+                }
+            }
+            let resp = ui.add_sized(
+                [w, 54.0],
+                egui::TextEdit::multiline(&mut state.chat_input)
+                    .id(her_composer_id)
+                    .desired_width(w)
+                    .desired_rows(2)
+                    .hint_text("Talk to Her (Enter sends, Shift+Enter new line)..."),
+            );
             if resp.has_focus()
                 && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift)
                 && !state.chat_input.trim().is_empty()

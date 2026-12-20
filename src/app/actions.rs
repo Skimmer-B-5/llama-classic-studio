@@ -760,6 +760,12 @@ impl StudioApp {
                             ver.stop_reason = stop_reason;
                             saved_content = Some(ver.content.clone());
                         }
+                        if chat.inference_params.thinking_one_shot
+                            && chat.inference_params.reasoning_budget > 256
+                        {
+                            chat.inference_params.reasoning_budget = 256;
+                            chat.inference_params.thinking_one_shot = false;
+                        }
                         save_chat(chat);
                         let should_auto_title = (chat.auto_title
                             || looks_like_raw_snippet(&chat.title, &chat.messages))

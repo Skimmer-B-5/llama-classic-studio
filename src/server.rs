@@ -690,6 +690,26 @@ pub fn validate_structured_output(
     }
 }
 
+/// Computes the effective per-request thinking token budget so reasoning models
+/// never think longer than the generation itself (capped at <= 50% of `n_predict`).
+pub fn effective_reasoning_budget(inf: &InferenceParams) -> i32 {
+    if !inf.thinking_enabled || inf.reasoning_budget == 0 {
+        return 0;
+    }
+    let half_cap = if inf.n_predict >= 128 {
+        (inf.n_predict / 2).max(64)
+    } else if inf.n_predict > 0 {
+        (inf.n_predict / 2).max(16)
+    } else {
+        512
+    };
+    if inf.reasoning_budget < 0 {
+        half_cap
+    } else {
+        inf.reasoning_budget.min(half_cap)
+    }
+}
+
 pub fn build_chat_api_payload(
     chat: &ChatSession,
     messages: &[(Role, String, Vec<ChatAttachment>)],
@@ -793,7 +813,8 @@ pub fn build_chat_api_payload(
         if inf.seed >= 0 {
             obj.insert("seed".to_string(), json!(inf.seed));
         }
-        if !inf.thinking_enabled {
+        let eff_budget = effective_reasoning_budget(inf);
+        if eff_budget == 0 {
             obj.insert("reasoning_budget".to_string(), json!(0));
             obj.insert(
                 "chat_template_kwargs".to_string(),
@@ -804,9 +825,7 @@ pub fn build_chat_api_payload(
                 "chat_template_kwargs".to_string(),
                 json!({ "enable_thinking": true }),
             );
-            if inf.reasoning_budget >= 0 {
-                obj.insert("reasoning_budget".to_string(), json!(inf.reasoning_budget));
-            }
+            obj.insert("reasoning_budget".to_string(), json!(eff_budget));
         }
         if continue_last {
             obj.insert("continue_final_message".to_string(), json!(true));
@@ -1024,6 +1043,7 @@ fn stream_prepared_completion(
                 if !inf.antiprompt.is_empty() {
                     obj.insert("stop".to_string(), json!(inf.antiprompt));
                 }
+                obj.insert("reasoning_budget".to_string(), json!(effective_reasoning_budget(inf)));
             }
             (format!("http://{host}:{port}/completion"), b)
         } else {
@@ -1474,5 +1494,25 @@ mod tests {
                 .unwrap()
         });
         assert!(res);
+    }
+
+    #[test]
+    fn effective_reasoning_budget_caps_thinking_to_half_of_generation() {
+        let mut inf = InferenceParams::default();
+        inf.n_predict = 1024;
+        inf.thinking_enabled = true;
+        inf.reasoning_budget = 256;
+        assert_eq!(effective_reasoning_budget(&inf), 256);
+
+        // High budget or legacy -1 (unlimited) never exceeds 50% of n_predict
+        inf.reasoning_budget = 2048;
+        assert_eq!(effective_reasoning_budget(&inf), 512);
+        inf.reasoning_budget = -1;
+        assert_eq!(effective_reasoning_budget(&inf), 512);
+
+        // Disabled thinking always sends 0
+        inf.thinking_enabled = false;
+        inf.reasoning_budget = 512;
+        assert_eq!(effective_reasoning_budget(&inf), 0);
     }
 }
