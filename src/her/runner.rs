@@ -258,6 +258,8 @@ pub struct ChatTurnContextMeta {
     pub rolling_agreement_ratio: f32,
     pub interrupted_activity: Option<String>,
     pub friction_signals: FrictionSignals,
+    pub continue_assistant_prefix: Option<String>,
+    pub continue_assistant_db_id: Option<i64>,
 }
 
 impl Default for ChatTurnContextMeta {
@@ -271,6 +273,8 @@ impl Default for ChatTurnContextMeta {
             rolling_agreement_ratio: 0.5,
             interrupted_activity: None,
             friction_signals: FrictionSignals::default(),
+            continue_assistant_prefix: None,
+            continue_assistant_db_id: None,
         }
     }
 }
@@ -289,11 +293,17 @@ pub enum RunnerEvent {
         score: f32,
         candidate_count: usize,
     },
+    ChatReasoningDelta(String),
     ChatDelta(String),
     ChatDone {
         tps: Option<f32>,
+        ttft_secs: Option<f32>,
+        gen_secs: f32,
+        stop_reason: Option<String>,
         prompt_tokens: Option<u32>,
         completion_tokens: Option<u32>,
+        user_db_id: Option<i64>,
+        assistant_db_id: Option<i64>,
         state_vec: Vec<f32>,
         reply_proj: Vec<f32>,
     },
@@ -767,8 +777,333 @@ pub(crate) async fn llm_gbnf_call<T: for<'de> Deserialize<'de>>(
     .await
 }
 
+/// Boundary-safe streaming splitter for `<think>...</think>` tags across SSE chunks.
+pub(crate) struct StreamingThinkSplitter {
+    in_think: bool,
+    pending: String,
+}
+
+impl StreamingThinkSplitter {
+    pub(crate) fn new() -> Self {
+        Self {
+            in_think: false,
+            pending: String::new(),
+        }
+    }
+
+    /// Feeds a chunk and invokes `on_think` / `on_text` with safe emitted slices.
+    pub(crate) fn push(
+        &mut self,
+        chunk: &str,
+        mut on_think: impl FnMut(&str),
+        mut on_text: impl FnMut(&str),
+    ) {
+        self.pending.push_str(chunk);
+        loop {
+            let tag = if self.in_think { "</think>" } else { "<think>" };
+            if let Some(pos) = self.pending.find(tag) {
+                if pos > 0 {
+                    let before = self.pending[..pos].to_string();
+                    if self.in_think {
+                        on_think(&before);
+                    } else {
+                        on_text(&before);
+                    }
+                }
+                self.pending.drain(..pos + tag.len());
+                self.in_think = !self.in_think;
+                continue;
+            }
+            // Hold back only the longest trailing suffix that could be a partial match of `tag`.
+            let max_hold = tag.len().saturating_sub(1).min(self.pending.len());
+            let mut hold = 0usize;
+            for k in (1..=max_hold).rev() {
+                if self.pending.is_char_boundary(self.pending.len() - k)
+                    && tag.starts_with(&self.pending[self.pending.len() - k..])
+                {
+                    hold = k;
+                    break;
+                }
+            }
+            let emit_len = self.pending.len() - hold;
+            if emit_len > 0 {
+                let emit = self.pending[..emit_len].to_string();
+                self.pending.drain(..emit_len);
+                if self.in_think {
+                    on_think(&emit);
+                } else {
+                    on_text(&emit);
+                }
+            }
+            break;
+        }
+    }
+
+    pub(crate) fn finish(
+        &mut self,
+        mut on_think: impl FnMut(&str),
+        mut on_text: impl FnMut(&str),
+    ) {
+        if !self.pending.is_empty() {
+            let rem = std::mem::take(&mut self.pending);
+            if self.in_think {
+                on_think(&rem);
+            } else {
+                on_text(&rem);
+            }
+        }
+    }
+}
+
+/// Splits `<think>...</think>` AND un-tagged `"Thinking Process:"` / `"Thought Process:"`
+/// preambles cleanly away from the final user-facing answer so reasoning never leaks into memories.
+pub(crate) fn separate_thinking_and_answer(
+    raw: &str,
+    explicit_reasoning: Option<&str>,
+) -> (Option<String>, String) {
+    let (mut think_opt, mut answer) = extract_think_blocks(raw, explicit_reasoning);
+    let trimmed = answer.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    let starts_untagged = lower.starts_with("thinking process:")
+        || lower.starts_with("thought process:")
+        || lower.starts_with("reasoning process:");
+
+    if starts_untagged {
+        // Prefer explicit final-answer separators first, then `QUERY:` sections.
+        let answer_markers = [
+            "\n\nfinal answer:",
+            "\nfinal answer:",
+            "\n\nresponse:",
+            "\nresponse:",
+            "\n\nanswer:",
+            "\nanswer:",
+        ];
+        let mut split_at: Option<(usize, usize)> = None;
+        for m in answer_markers {
+            if let Some(pos) = lower.find(m) {
+                split_at = Some((pos, m.len()));
+                break;
+            }
+        }
+        if let Some((pos, mlen)) = split_at {
+            let thought_part = trimmed[..pos].trim();
+            let ans_part = trimmed[pos + mlen..].trim();
+            if !thought_part.is_empty() {
+                think_opt = Some(match think_opt {
+                    Some(prev) if !prev.trim().is_empty() => format!("{prev}\n{thought_part}"),
+                    _ => thought_part.to_string(),
+                });
+            }
+            answer = ans_part.to_string();
+        } else if let Some(qpos) = lower.find("\n\nquery:").or_else(|| lower.find("\nquery:")) {
+            let thought_part = trimmed[..qpos].trim();
+            let ans_part = trimmed[qpos..].trim();
+            if !thought_part.is_empty() {
+                think_opt = Some(match think_opt {
+                    Some(prev) if !prev.trim().is_empty() => format!("{prev}\n{thought_part}"),
+                    _ => thought_part.to_string(),
+                });
+            }
+            answer = ans_part.to_string();
+        } else {
+            // Pure un-tagged thinking trace with no final answer emitted.
+            think_opt = Some(match think_opt {
+                Some(prev) if !prev.trim().is_empty() => format!("{prev}\n{trimmed}"),
+                _ => trimmed.to_string(),
+            });
+            answer = String::new();
+        }
+    }
+
+    (think_opt, answer.trim().to_string())
+}
+
+/// Streaming version of `structured_llm_json` that forwards any `reasoning_content` / `<think>`
+/// tokens live to `on_think` while keeping JSON parsing and retry semantics intact.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn structured_llm_json_live<T: for<'de> Deserialize<'de>>(
+    client: &Client,
+    host: &str,
+    port: u16,
+    system_prompt: &str,
+    user_prompt: &str,
+    grammar: &str,
+    temperature: f32,
+    max_tokens: u32,
+    open_ch: char,
+    close_ch: char,
+    mut on_think: impl FnMut(&str) + Send,
+) -> Result<T, String> {
+    let url = format!("http://{host}:{port}/v1/chat/completions");
+    let effective_max = if open_ch == '[' {
+        max_tokens.max(360)
+    } else {
+        max_tokens.max(192)
+    };
+
+    let body1 = json!({
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_prompt }
+        ],
+        "stream": true,
+        "cache_prompt": true,
+        "temperature": temperature,
+        "max_tokens": effective_max,
+        "reasoning_budget": 0,
+        "chat_template_kwargs": { "enable_thinking": false },
+        "grammar": grammar,
+    });
+
+    let first_err = match stream_sse_collect(client, &url, &body1, &mut on_think, |_| {}).await {
+        Ok((think_opt, raw_ans)) => {
+            let candidate = if !raw_ans.trim().is_empty() {
+                raw_ans
+            } else {
+                think_opt.unwrap_or_default()
+            };
+            match parse_structured_json_text::<T>(&candidate, open_ch, close_ch) {
+                Ok(v) => return Ok(v),
+                Err(e) => e,
+            }
+        }
+        Err(e) => e,
+    };
+
+    let strict_sys = format!(
+        "{system_prompt}\nCRITICAL: Output ONLY valid raw JSON starting with `{open_ch}` and ending with `{close_ch}`. No prose, no markdown fences."
+    );
+    let mut body2 = json!({
+        "messages": [
+            { "role": "system", "content": strict_sys },
+            { "role": "user", "content": user_prompt }
+        ],
+        "stream": true,
+        "cache_prompt": false,
+        "temperature": temperature.min(0.65),
+        "max_tokens": (effective_max + 160).max(420),
+        "reasoning_budget": 0,
+        "chat_template_kwargs": { "enable_thinking": false },
+    });
+    if open_ch == '{'
+        && let Some(obj) = body2.as_object_mut()
+    {
+        obj.insert("response_format".to_string(), json!({ "type": "json_object" }));
+    }
+    let (think2, ans2) = stream_sse_collect(client, &url, &body2, &mut on_think, |_| {})
+        .await
+        .map_err(|e| format!("Cortex HTTP retry: {e} (prev: {first_err})"))?;
+    let candidate2 = if !ans2.trim().is_empty() {
+        ans2
+    } else {
+        think2.unwrap_or_default()
+    };
+    parse_structured_json_text::<T>(&candidate2, open_ch, close_ch)
+        .map_err(|e2| format!("Structured JSON fallback failed: {e2} | attempt1: {first_err}"))
+}
+
+async fn stream_sse_collect(
+    client: &Client,
+    url: &str,
+    body: &Value,
+    mut on_think: impl FnMut(&str) + Send,
+    mut on_text: impl FnMut(&str) + Send,
+) -> Result<(Option<String>, String), String> {
+    let mut resp = client
+        .post(url)
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| format!("Cortex HTTP: {e}"))?;
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let txt = resp.text().await.unwrap_or_default();
+        return Err(format!("llama-server {st}: {txt}"));
+    }
+    let mut line_buf = String::new();
+    let mut raw_content = String::new();
+    let mut explicit_reasoning = String::new();
+    let mut splitter = StreamingThinkSplitter::new();
+
+    while let Ok(Some(bytes)) = resp.chunk().await {
+        line_buf.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(nl) = line_buf.find('\n') {
+            let line = line_buf[..nl].trim().to_string();
+            line_buf.drain(..=nl);
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                break;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(data)
+                && let Some(delta_obj) = v
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c0| c0.get("delta"))
+            {
+                if let Some(rc) = delta_obj.get("reasoning_content").and_then(|s| s.as_str())
+                    && !rc.is_empty()
+                {
+                    explicit_reasoning.push_str(rc);
+                    on_think(rc);
+                }
+                if let Some(dc) = delta_obj.get("content").and_then(|s| s.as_str())
+                    && !dc.is_empty()
+                {
+                    raw_content.push_str(dc);
+                    splitter.push(dc, |t| on_think(t), |a| on_text(a));
+                }
+            }
+        }
+    }
+    splitter.finish(|t| on_think(t), |a| on_text(a));
+
+    let exp_opt = if explicit_reasoning.trim().is_empty() {
+        None
+    } else {
+        Some(explicit_reasoning.as_str())
+    };
+    Ok(separate_thinking_and_answer(&raw_content, exp_opt))
+}
+
+/// Streaming free-text generation forwarding `reasoning_content` / `<think>` tokens live.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn streaming_llm_call(
+    client: &Client,
+    host: &str,
+    port: u16,
+    system_prompt: &str,
+    user_prompt: &str,
+    allow_thinking: bool,
+    temperature: f32,
+    max_tokens: u32,
+    on_think: impl FnMut(&str) + Send,
+    on_text: impl FnMut(&str) + Send,
+) -> Result<(Option<String>, String), String> {
+    let url = format!("http://{host}:{port}/v1/chat/completions");
+    let mut body = json!({
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_prompt }
+        ],
+        "stream": true,
+        "cache_prompt": true,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "chat_template_kwargs": { "enable_thinking": allow_thinking },
+    });
+    if !allow_thinking
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("reasoning_budget".to_string(), json!(0));
+    }
+    stream_sse_collect(client, &url, &body, on_think, on_text).await
+}
+
 /// Unconstrained text generation allowing real chain-of-thought (`allow_thinking`) when desired,
-/// cleanly separating `<think>` / `reasoning_content` from final answer text.
+/// cleanly separating `<think>` / `reasoning_content` / `"Thinking Process:"` from final answer text.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn free_text_llm_call(
     client: &Client,
@@ -825,29 +1160,14 @@ pub(crate) async fn free_text_llm_call(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let (embedded_think, clean_answer) = extract_think_blocks(raw_content, None);
-    let combined_think = match (explicit_reasoning, embedded_think) {
-        (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
-    let final_answer = if clean_answer.trim().is_empty() {
-        combined_think
-            .clone()
-            .unwrap_or_default()
-            .trim()
-            .to_string()
-    } else {
-        clean_answer.trim().to_string()
-    };
-    Ok((combined_think, final_answer))
+    // Never leak raw thinking back into final_answer when clean_answer is empty.
+    Ok(separate_thinking_and_answer(raw_content, explicit_reasoning.as_deref()))
 }
 
-/// Lets Her freely think for herself about a topic, check what she wonders or doubts,
-/// and return `(thought_summary, search_queries, model_internal_check)`.
+/// Lets Her freely think for herself about a topic, streaming live reasoning tokens via `on_think`,
+/// checks what she wonders or doubts, and returns `(clean_thought_summary, search_queries, model_internal_check)`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn think_and_check_model_on_topic(
+pub(crate) async fn think_and_check_model_on_topic_live(
     client: &Client,
     host: &str,
     port: u16,
@@ -855,6 +1175,7 @@ pub(crate) async fn think_and_check_model_on_topic(
     mains: &[MainMemoryRow],
     topic: &str,
     recent_notes: &[String],
+    mut on_think: impl FnMut(&str) + Send,
 ) -> Result<(String, Vec<String>, String), String> {
     let sys = zone1_frozen_prefix(persona_name, mains);
     let notes_ctx = if recent_notes.is_empty() {
@@ -863,7 +1184,7 @@ pub(crate) async fn think_and_check_model_on_topic(
         recent_notes.join("\n")
     };
 
-    // 1) Genuine open self-thinking ("let it think itself")
+    // 1) Genuine open self-thinking ("let it think itself"), streaming thinking live
     let think_prompt = format!(
         "Topic you are examining: {topic}\nRecent personal notes:\n{notes_ctx}\n\n\
          Think genuinely for yourself right now:\n\
@@ -871,8 +1192,10 @@ pub(crate) async fn think_and_check_model_on_topic(
          2. List 2 specific questions or web search queries you want to investigate live to deepen understanding.\n\
          Format the queries on separate lines starting with `QUERY: `."
     );
-    let (thought_trace, answer) =
-        free_text_llm_call(client, host, port, &sys, &think_prompt, true, 0.78, 360).await?;
+    on_think(&format!("\n--- Reflecting on: {topic} ---\n"));
+    let (_, answer) =
+        streaming_llm_call(client, host, port, &sys, &think_prompt, true, 0.78, 360, &mut on_think, |_| {})
+            .await?;
 
     let mut queries = Vec::new();
     for line in answer.lines() {
@@ -895,15 +1218,10 @@ pub(crate) async fn think_and_check_model_on_topic(
         queries.truncate(3);
     }
 
-    let full_thought = match thought_trace {
-        Some(t) if !t.trim().is_empty() => {
-            let t_clip: String = t.chars().take(260).collect();
-            format!("{} | Reasoning: {}", answer.trim(), t_clip.trim())
-        }
-        _ => answer.trim().to_string(),
-    };
+    // Keep stored thought crisp — reasoning streams into the dedicated Live Thinking window, not DB notes.
+    let full_thought = answer.trim().to_string();
 
-    // 2) Check into the loaded LLM's internal parametric knowledge too ("let it check into the model itself too")
+    // 2) Check into the loaded LLM's internal parametric knowledge too
     let internal_prompt = format!(
         "Internal Knowledge Check for topic: '{topic}'.\n\
          Before trusting external web hits blindly, search your own internal trained weights carefully:\n\
@@ -911,12 +1229,27 @@ pub(crate) async fn think_and_check_model_on_topic(
          - Note 1 uncertainty or empirical claim you MUST verify on the live web.\n\
          Keep the total response under 110 words."
     );
+    on_think(&format!("\n--- Model knowledge check: {topic} ---\n"));
     let (_, model_internal) =
-        free_text_llm_call(client, host, port, &sys, &internal_prompt, false, 0.35, 220)
+        streaming_llm_call(client, host, port, &sys, &internal_prompt, false, 0.35, 220, &mut on_think, |_| {})
             .await
-            .unwrap_or((None, format!("(internal model check skipped for {topic})")));
+            .unwrap_or((None, String::new()));
 
-    Ok((full_thought, queries, model_internal))
+    Ok((full_thought, queries, model_internal.trim().to_string()))
+}
+
+#[allow(clippy::too_many_arguments, dead_code)]
+pub(crate) async fn think_and_check_model_on_topic(
+    client: &Client,
+    host: &str,
+    port: u16,
+    persona_name: &str,
+    mains: &[MainMemoryRow],
+    topic: &str,
+    recent_notes: &[String],
+) -> Result<(String, Vec<String>, String), String> {
+    think_and_check_model_on_topic_live(client, host, port, persona_name, mains, topic, recent_notes, |_| {})
+        .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2321,7 +2654,14 @@ pub async fn stream_her_chat_turn(
         }
     }
     tail.push_str("[/CONTEXT PACKET]\n\n");
-    tail.push_str(&user_text);
+    if let Some(ref prefix) = meta.continue_assistant_prefix {
+        tail.push_str("\n[CONTINUE_INSTRUCTION: Continue your previous reply seamlessly from exactly where it ended. Do not repeat earlier words or add meta commentary.]\n");
+        if !prefix.trim().is_empty() {
+            tail.push_str(&format!("[ENDING_OF_PREVIOUS_REPLY]\n{}\n[/ENDING_OF_PREVIOUS_REPLY]\n", prefix.chars().rev().take(220).collect::<String>().chars().rev().collect::<String>()));
+        }
+    } else {
+        tail.push_str(&user_text);
+    }
 
     messages.push(json!({ "role": "user", "content": tail }));
 
@@ -2364,7 +2704,11 @@ pub async fn stream_her_chat_turn(
 
     let mut line_buf = String::new();
     let mut full_reply = String::new();
+    let mut full_reasoning = String::new();
+    let mut splitter = StreamingThinkSplitter::new();
     let mut toks = 0usize;
+    let mut ttft_secs: Option<f32> = None;
+    let mut stop_reason: Option<String> = None;
     let mut prompt_tokens: Option<u32> = None;
     let mut completion_tokens: Option<u32> = None;
     let mut reported_tps: Option<f32> = None;
@@ -2422,18 +2766,44 @@ pub async fn stream_her_chat_turn(
                         completion_tokens = Some(ce as u32);
                     }
                 }
-                if let Some(delta) = v
-                    .get("choices")
-                    .and_then(|c| c.get(0))
-                    .and_then(|c0| c0.get("delta"))
-                    .and_then(|d| d.get("content"))
-                    .and_then(|s| s.as_str())
-                    && !delta.is_empty()
-                {
-                    toks += 1;
-                    full_reply.push_str(delta);
-                    if !cancel.is_cancelled() {
-                        let _ = tx.send(RunnerEvent::ChatDelta(delta.to_string()));
+                if let Some(c0) = v.get("choices").and_then(|c| c.get(0)) {
+                    if let Some(fr) = c0.get("finish_reason").and_then(|s| s.as_str())
+                        && !fr.is_empty()
+                    {
+                        stop_reason = Some(fr.to_string());
+                    }
+                    if let Some(delta_obj) = c0.get("delta") {
+                        if let Some(rc) = delta_obj.get("reasoning_content").and_then(|s| s.as_str())
+                            && !rc.is_empty()
+                        {
+                            if ttft_secs.is_none() {
+                                ttft_secs = Some(started.elapsed().as_secs_f32());
+                            }
+                            toks += 1;
+                            full_reasoning.push_str(rc);
+                            if !cancel.is_cancelled() {
+                                let _ = tx.send(RunnerEvent::ChatReasoningDelta(rc.to_string()));
+                            }
+                        }
+                        if let Some(dc) = delta_obj.get("content").and_then(|s| s.as_str())
+                            && !dc.is_empty()
+                        {
+                            if ttft_secs.is_none() {
+                                ttft_secs = Some(started.elapsed().as_secs_f32());
+                            }
+                            toks += 1;
+                            full_reply.push_str(dc);
+                            let mut think_out = String::new();
+                            let mut text_out = String::new();
+                            splitter.push(dc, |t| think_out.push_str(t), |a| text_out.push_str(a));
+                            if !think_out.is_empty() && !cancel.is_cancelled() {
+                                full_reasoning.push_str(&think_out);
+                                let _ = tx.send(RunnerEvent::ChatReasoningDelta(think_out));
+                            }
+                            if !text_out.is_empty() && !cancel.is_cancelled() {
+                                let _ = tx.send(RunnerEvent::ChatDelta(text_out));
+                            }
+                        }
                     }
                 }
             }
@@ -2442,28 +2812,60 @@ pub async fn stream_her_chat_turn(
     if cancel.is_cancelled() {
         return;
     }
+    {
+        let mut think_out = String::new();
+        let mut text_out = String::new();
+        splitter.finish(|t| think_out.push_str(t), |a| text_out.push_str(a));
+        if !think_out.is_empty() {
+            full_reasoning.push_str(&think_out);
+            let _ = tx.send(RunnerEvent::ChatReasoningDelta(think_out));
+        }
+        if !text_out.is_empty() {
+            let _ = tx.send(RunnerEvent::ChatDelta(text_out));
+        }
+    }
 
     let elapsed = started.elapsed().as_secs_f32().max(0.01);
-    let (_, clean_reply) = extract_think_blocks(&full_reply, None);
-    let stored_reply = if clean_reply.trim().is_empty() {
-        full_reply.trim().to_string()
+    let exp_opt = if full_reasoning.trim().is_empty() {
+        None
+    } else {
+        Some(full_reasoning.as_str())
+    };
+    let (_, clean_reply) = separate_thinking_and_answer(&full_reply, exp_opt);
+    let stored_reply = if let Some(ref prefix) = meta.continue_assistant_prefix {
+        format!("{}{}", prefix.trim_end(), clean_reply)
+    } else if clean_reply.trim().is_empty() {
+        String::new()
     } else {
         clean_reply.trim().to_string()
     };
 
     // Persist chat exchange into additional_memory + turn_ledger for atomic Regenerate Rollback
-    let mut rollback = TurnRollbackPayload {
-        created_additional_ids: Vec::new(),
-        created_address_ids: Vec::new(),
-        created_vault_paths: Vec::new(),
-    };
-    if let Ok(u_row) = store.add_additional_memory(persona_id, "chat", "User Turn", &user_text, false, 0.4) {
-        rollback.created_additional_ids.push(u_row.id);
+    let mut user_db_id: Option<i64> = None;
+    let mut assistant_db_id: Option<i64> = None;
+    if let Some(ref _prefix) = meta.continue_assistant_prefix {
+        if let Some(aid) = meta.continue_assistant_db_id {
+            let _ = store.update_additional_memory_content(aid, &stored_reply);
+            assistant_db_id = Some(aid);
+        } else if let Ok(a_row) = store.add_additional_memory(persona_id, "chat", "Her Reply", &stored_reply, false, 0.5) {
+            assistant_db_id = Some(a_row.id);
+        }
+    } else {
+        let mut rollback = TurnRollbackPayload {
+            created_additional_ids: Vec::new(),
+            created_address_ids: Vec::new(),
+            created_vault_paths: Vec::new(),
+        };
+        if let Ok(u_row) = store.add_additional_memory(persona_id, "chat", "User Turn", &user_text, false, 0.4) {
+            user_db_id = Some(u_row.id);
+            rollback.created_additional_ids.push(u_row.id);
+        }
+        if let Ok(a_row) = store.add_additional_memory(persona_id, "chat", "Her Reply", &stored_reply, false, 0.5) {
+            assistant_db_id = Some(a_row.id);
+            rollback.created_additional_ids.push(a_row.id);
+        }
+        let _ = store.push_turn_ledger(persona_id, &rollback);
     }
-    if let Ok(a_row) = store.add_additional_memory(persona_id, "chat", "Her Reply", &stored_reply, false, 0.5) {
-        rollback.created_additional_ids.push(a_row.id);
-    }
-    let _ = store.push_turn_ledger(persona_id, &rollback);
 
     // Flip `user_knows = 1` on previously unseen findings surfaced in this turn
     if !stored_reply.trim().is_empty() {
@@ -2484,8 +2886,13 @@ pub async fn stream_her_chat_turn(
     let (_, reply_proj) = store.embed_and_project(&stored_reply);
     let _ = tx.send(RunnerEvent::ChatDone {
         tps: final_tps,
+        ttft_secs,
+        gen_secs: elapsed,
+        stop_reason: stop_reason.or_else(|| Some("stop".to_string())),
         prompt_tokens: final_in,
         completion_tokens: final_out,
+        user_db_id,
+        assistant_db_id,
         state_vec: state_vec.to_vec(),
         reply_proj,
     });
@@ -2601,6 +3008,37 @@ mod tests {
         assert!(after_meh < after_glad, "Meh must decrease ContactUser probability");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_think_splitter_handles_split_tags() {
+        let mut s = StreamingThinkSplitter::new();
+        let mut think = String::new();
+        let mut ans = String::new();
+        for piece in ["Hello ", "<thi", "nk>step 1", " step 2</th", "ink> world!"] {
+            s.push(piece, |t| think.push_str(t), |a| ans.push_str(a));
+        }
+        s.finish(|t| think.push_str(t), |a| ans.push_str(a));
+        assert_eq!(think, "step 1 step 2");
+        assert_eq!(ans, "Hello  world!");
+    }
+
+    #[test]
+    fn separate_thinking_and_answer_strips_untagged_thinking_process() {
+        let pure_trace = "Thinking Process: 1. **Analyze the Request:** Role: Ada Lovelace. Consider tone.";
+        let (t1, a1) = separate_thinking_and_answer(pure_trace, None);
+        assert!(t1.as_deref().unwrap_or("").contains("Analyze the Request"));
+        assert!(a1.is_empty(), "Pure Thinking Process must never leak into saved answer");
+
+        let mixed = "Thinking Process: 1. Plan carefully.\n\nQUERY: analytical engine notes\nQUERY: Babbage letters";
+        let (t2, a2) = separate_thinking_and_answer(mixed, None);
+        assert!(t2.as_deref().unwrap_or("").contains("Plan carefully"));
+        assert!(a2.starts_with("QUERY: analytical engine notes"));
+
+        let explicit_final = "Thinking Process: check facts.\n\nFinal Answer: That premise misses the mechanism.";
+        let (t3, a3) = separate_thinking_and_answer(explicit_final, None);
+        assert_eq!(t3.as_deref(), Some("Thinking Process: check facts."));
+        assert_eq!(a3, "That premise misses the mechanism.");
     }
 }
 

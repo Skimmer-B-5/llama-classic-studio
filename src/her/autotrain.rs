@@ -17,7 +17,7 @@ use crate::her::nn::SplitMix64;
 use crate::her::policy::{build_state_vec, MacroDrive};
 use crate::her::runner::{
     build_llm_client, run_autonomous_step_internal, set_shared_activity, structured_llm_json,
-    think_and_check_model_on_topic, zone1_frozen_prefix, HerActivityState, ImpressionDistill,
+    think_and_check_model_on_topic_live, zone1_frozen_prefix, HerActivityState, ImpressionDistill,
     SharedActivityState, IMPRESSION_GBNF,
 };
 use crate::her::tools;
@@ -83,6 +83,8 @@ pub struct FinishedIdentityResult {
 
 #[derive(Debug, Clone)]
 pub enum AutoTrainEvent {
+    ThinkingClear,
+    ThinkingDelta(String),
     Progress(AutoTrainProgress),
     Completed {
         result: FinishedIdentityResult,
@@ -450,7 +452,9 @@ async fn study_topic_with_self_thought_and_model(
     progress.current_phase = format!("Thinking independently & checking model knowledge on '{topic}'...");
     let _ = tx.send(AutoTrainEvent::Progress(progress.clone()));
 
-    let (thought, queries, model_internal) = think_and_check_model_on_topic(
+    let _ = tx.send(AutoTrainEvent::ThinkingClear);
+    let tx_think = tx.clone();
+    let (thought, queries, model_internal) = think_and_check_model_on_topic_live(
         llm_client,
         host,
         port,
@@ -458,6 +462,9 @@ async fn study_topic_with_self_thought_and_model(
         &mains,
         &topic,
         &recent_titles,
+        move |chunk| {
+            let _ = tx_think.send(AutoTrainEvent::ThinkingDelta(chunk.to_string()));
+        },
     )
     .await?;
 

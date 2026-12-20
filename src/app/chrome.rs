@@ -1477,26 +1477,21 @@ impl StudioApp {
         }
 
         let Some(cur_pos) = ptr_pos else {
+            // Keep repainting so dragging slightly outside viewport never stalls autoscroll.
+            ctx.request_repaint();
             return;
         };
         let dy = cur_pos.y - self.middle_scroll.origin.y;
         let dx = cur_pos.x - self.middle_scroll.origin.x;
-        if dy.abs() > 5.0 || dx.abs() > 5.0 {
+        if dy.abs() > 4.0 || dx.abs() > 4.0 {
             self.middle_scroll.dragged = true;
         }
 
-        let deadzone = 6.0;
-        let scroll_y = if dy.abs() > deadzone {
-            let dist = dy.abs() - deadzone;
-            let speed = (dist * 10.0 + dist * dist * 0.05).min(2800.0);
-            let dir = if dy < 0.0 { 1.0 } else { -1.0 };
-            dir * speed * dt
-        } else {
-            0.0
-        };
-        let scroll_x = if dx.abs() > deadzone * 2.0 {
-            let dist = dx.abs() - deadzone * 2.0;
-            let speed = (dist * 6.0).min(1200.0);
+        let scroll_y = compute_middle_scroll_delta(dy, dt);
+        let deadzone_x = 10.0;
+        let scroll_x = if dx.abs() > deadzone_x {
+            let dist = dx.abs() - deadzone_x;
+            let speed = (dist * 12.0 + dist * dist * 0.06).min(2400.0);
             let dir = if dx < 0.0 { 1.0 } else { -1.0 };
             dir * speed * dt
         } else {
@@ -1505,7 +1500,7 @@ impl StudioApp {
 
         if scroll_y != 0.0 || scroll_x != 0.0 {
             if self.nav == NavTab::Chat {
-                self.chat_ui.middle_scroll_delta_y = scroll_y;
+                self.chat_ui.middle_scroll_delta_y += scroll_y;
                 if scroll_x != 0.0 {
                     ctx.input_mut(|i| {
                         i.smooth_scroll_delta.x += scroll_x;
@@ -1519,10 +1514,11 @@ impl StudioApp {
                 });
             }
             ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
-            ctx.request_repaint();
         } else {
             ctx.set_cursor_icon(egui::CursorIcon::AllScroll);
         }
+        // Always drive smooth continuous updates while autoscroll mode is active.
+        ctx.request_repaint();
 
         // Draw subtle directional autoscroll origin reticle
         let layer = egui::LayerId::new(egui::Order::Foreground, reticle_id);
@@ -1922,5 +1918,33 @@ impl StudioApp {
         if let Some(q) = send_question {
             self.spawn_overlord_query(q);
         }
+    }
+}
+
+/// Browser-like responsive middle-mouse autoscroll step (pixels to scroll this frame).
+pub fn compute_middle_scroll_delta(dy: f32, dt: f32) -> f32 {
+    let deadzone = 4.0;
+    if dy.abs() <= deadzone {
+        return 0.0;
+    }
+    let dist = dy.abs() - deadzone;
+    let speed = (dist * 18.0 + dist * dist * 0.14).min(5200.0);
+    let dir = if dy < 0.0 { 1.0 } else { -1.0 };
+    dir * speed * dt.clamp(0.001, 0.05)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn middle_scroll_delta_responsive_and_capped() {
+        assert_eq!(compute_middle_scroll_delta(3.5, 0.016), 0.0);
+        let up_small = compute_middle_scroll_delta(-20.0, 0.016);
+        let down_med = compute_middle_scroll_delta(60.0, 0.016);
+        assert!(up_small > 4.0, "small offset should scroll crisply upward: {up_small}");
+        assert!(down_med < -up_small * 3.0, "larger offset should accelerate smoothly");
+        let capped = compute_middle_scroll_delta(-5000.0, 0.016);
+        assert!((capped - 5200.0 * 0.016).abs() < 0.01);
     }
 }

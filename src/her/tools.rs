@@ -222,10 +222,10 @@ def search_multi(query: str) -> str:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--query", default="")
-    ap.add_argument("--url", default="")
+    ap.add_argument("--query", nargs="?", const="", default="")
+    ap.add_argument("--url", nargs="?", const="", default="")
     args = ap.parse_args()
-    query, url = args.query.strip(), args.url.strip()
+    query, url = (args.query or "").strip(), (args.url or "").strip()
     if not query and not url and not sys.stdin.isatty():
         try:
             payload = json.loads(sys.stdin.read() or "{}")
@@ -445,6 +445,58 @@ fn resolve_command_executable(raw_cmd: &str) -> String {
     }
 }
 
+/// Substitutes `{query}` / `{url}` into a custom script's argument template while
+/// omitting optional `--url` / `--query` flag pairs when their value is empty.
+pub fn build_custom_script_args(args_template: &str, query: &str, url: Option<&str>) -> Vec<String> {
+    let q_str = query.trim();
+    let u_str = url.unwrap_or("").trim();
+    let raw_tokens = split_args_preserving_quotes(args_template);
+    let mut out = Vec::with_capacity(raw_tokens.len());
+    let mut i = 0;
+    while i < raw_tokens.len() {
+        let tok = &raw_tokens[i];
+        let low = tok.to_ascii_lowercase();
+        if let Some(next) = raw_tokens.get(i + 1) {
+            if (low == "--url" || low == "-u")
+                && next.contains("{url}")
+                && next.replace("{url}", "").trim().is_empty()
+                && u_str.is_empty()
+            {
+                i += 2;
+                continue;
+            }
+            if (low == "--query" || low == "-q")
+                && next.contains("{query}")
+                && next.replace("{query}", "").trim().is_empty()
+                && q_str.is_empty()
+            {
+                i += 2;
+                continue;
+            }
+        }
+        if low.starts_with("--url=")
+            && tok[6..].contains("{url}")
+            && tok[6..].replace("{url}", "").trim().is_empty()
+            && u_str.is_empty()
+        {
+            i += 1;
+            continue;
+        }
+        if low.starts_with("--query=")
+            && tok[8..].contains("{query}")
+            && tok[8..].replace("{query}", "").trim().is_empty()
+            && q_str.is_empty()
+        {
+            i += 1;
+            continue;
+        }
+        let replaced = tok.replace("{query}", query).replace("{url}", url.unwrap_or(""));
+        out.push(replaced);
+        i += 1;
+    }
+    out
+}
+
 /// Executes a custom CLI/Python/Node/PowerShell script tool with timeout & capped output.
 pub async fn run_custom_script(
     tool: &CustomScriptTool,
@@ -456,11 +508,15 @@ pub async fn run_custom_script(
     let url_str = url.unwrap_or("").to_string();
 
     tokio::task::spawn_blocking(move || {
-        let substituted = tool
-            .args_template
-            .replace("{query}", &query)
-            .replace("{url}", &url_str);
-        let parsed_args = split_args_preserving_quotes(&substituted);
+        let parsed_args = build_custom_script_args(
+            &tool.args_template,
+            &query,
+            if url_str.is_empty() {
+                None
+            } else {
+                Some(url_str.as_str())
+            },
+        );
         let exe = resolve_command_executable(&tool.command);
         let mut cmd = Command::new(&exe);
         cmd.args(&parsed_args)
@@ -658,7 +714,7 @@ fn run_mcp_stdio_session(
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": { "name": "orchord-her", "version": "2.7.0" }
+                "clientInfo": { "name": "orchord-her", "version": "2.8.0" }
             }
         });
         stdin
@@ -800,7 +856,7 @@ async fn run_mcp_http_session(
         "params": {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": { "name": "orchord-her", "version": "2.7.0" }
+            "clientInfo": { "name": "orchord-her", "version": "2.8.0" }
         }
     });
     let (sid, _) = post_mcp_http(client, cfg, None, &init).await?;
@@ -1230,5 +1286,36 @@ for line in sys.stdin:
         };
         let out = run_custom_script(&tool, "resonance", None).await.unwrap();
         assert_eq!(out, "Q=resonance");
+    }
+
+    #[test]
+    fn custom_script_args_omit_empty_url_and_query() {
+        let tpl = r#""C:\scripts\orchord_web_tool.py" --query "{query}" --url "{url}""#;
+        assert_eq!(
+            build_custom_script_args(tpl, "Ada Lovelace", None),
+            vec![r"C:\scripts\orchord_web_tool.py", "--query", "Ada Lovelace"]
+        );
+        assert_eq!(
+            build_custom_script_args(tpl, "", Some("https://example.org")),
+            vec![
+                r"C:\scripts\orchord_web_tool.py",
+                "--url",
+                "https://example.org"
+            ]
+        );
+        assert_eq!(
+            build_custom_script_args(tpl, "notes", Some("https://example.org")),
+            vec![
+                r"C:\scripts\orchord_web_tool.py",
+                "--query",
+                "notes",
+                "--url",
+                "https://example.org"
+            ]
+        );
+        assert_eq!(
+            build_custom_script_args(r#"tool.py --query="{query}" --url="{url}""#, "abc", Some("  ")),
+            vec!["tool.py", "--query=abc"]
+        );
     }
 }

@@ -805,7 +805,10 @@ fn render_chat_messages(
         .stick_to_bottom(true)
         .show_viewport(ui, |ui, viewport| {
             if state.middle_scroll_delta_y.abs() > 0.001 {
-                ui.scroll_with_delta(vec2(0.0, state.middle_scroll_delta_y));
+                ui.scroll_with_delta_animation(
+                    vec2(0.0, state.middle_scroll_delta_y),
+                    egui::style::ScrollAnimation::none(),
+                );
                 state.middle_scroll_delta_y = 0.0;
             }
             ui.set_width(scroll_avail_w);
