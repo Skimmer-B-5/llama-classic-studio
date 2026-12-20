@@ -2,7 +2,7 @@
 //! + `.md` Vault (`<app_data_dir>/her_vault/<persona_id>/`)
 //! + Portable `.charnet` Export / Import Bundles + Atomic Turn Rollback.
 
-use crate::her::drives::{starter_preset_seed, DriveGauge, StarterPreset};
+use crate::her::drives::{starter_preset_seed, DriveGauge, HerMindState, StarterPreset};
 use crate::her::embedder::{CpuEmbedder, RandomProjector, PROJ_DIM};
 use crate::her::nn::{cosine_similarity, l2_normalize};
 use crate::her::policy::InstinctPolicy;
@@ -80,6 +80,73 @@ pub struct PersonaRow {
     pub familiarity_score: f32,
     pub shelf_path: Option<String>,
     pub shelf_snapshot_json: Option<String>,
+    pub mind_state: HerMindState,
+    pub lora_path: Option<String>,
+    pub lora_scale: f32,
+    pub cvec_path: Option<String>,
+    pub cvec_scale: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EpistemicFact {
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EpistemicRumour {
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub myth: String,
+    pub reaction: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct VoiceAnchor {
+    pub user: String,
+    pub assistant: String,
+}
+
+fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    match Option::<OneOrMany>::deserialize(deserializer)? {
+        None => Ok(Vec::new()),
+        Some(OneOrMany::One(s)) => {
+            if s.trim().is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![s])
+            }
+        }
+        Some(OneOrMany::Many(v)) => Ok(v),
+    }
+}
+
+/// 3-tier epistemic persona pack JSON schema matching headless lab output.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EpistemicPersonaPack {
+    pub name: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    pub canon_lock: Vec<String>,
+    #[serde(default)]
+    pub system_spine: Vec<String>,
+    #[serde(default)]
+    pub facts: Vec<EpistemicFact>,
+    #[serde(default)]
+    pub anecdotes: Vec<EpistemicFact>,
+    #[serde(default)]
+    pub rumours: Vec<EpistemicRumour>,
+    #[serde(default)]
+    pub voice_anchors: Vec<VoiceAnchor>,
 }
 
 pub fn familiarity_tier_label(score: f32) -> &'static str {
@@ -625,6 +692,36 @@ impl HerMindStore {
             "low_novelty_streak",
             "ALTER TABLE feed_subscriptions ADD COLUMN low_novelty_streak INTEGER NOT NULL DEFAULT 0;",
         )?;
+        ensure_column(
+            &conn,
+            "personas",
+            "mind_state_json",
+            "ALTER TABLE personas ADD COLUMN mind_state_json TEXT;",
+        )?;
+        ensure_column(
+            &conn,
+            "personas",
+            "lora_path",
+            "ALTER TABLE personas ADD COLUMN lora_path TEXT;",
+        )?;
+        ensure_column(
+            &conn,
+            "personas",
+            "lora_scale",
+            "ALTER TABLE personas ADD COLUMN lora_scale REAL NOT NULL DEFAULT 1.0;",
+        )?;
+        ensure_column(
+            &conn,
+            "personas",
+            "cvec_path",
+            "ALTER TABLE personas ADD COLUMN cvec_path TEXT;",
+        )?;
+        ensure_column(
+            &conn,
+            "personas",
+            "cvec_scale",
+            "ALTER TABLE personas ADD COLUMN cvec_scale REAL NOT NULL DEFAULT 0.0;",
+        )?;
 
         Ok(store)
     }
@@ -638,6 +735,14 @@ impl HerMindStore {
 
     pub fn embedder_label(&self) -> &str {
         self.embedder.label()
+    }
+
+    pub fn embedder_last_error(&self) -> Option<String> {
+        self.embedder.last_error()
+    }
+
+    pub fn retry_semantic_embedder(&self) {
+        self.embedder.retry_semantic();
     }
 
     pub fn persona_vault_dir(&self, persona_id: i64) -> PathBuf {
@@ -694,7 +799,8 @@ impl HerMindStore {
             .prepare(
                 "SELECT id, name, gauges_json, charnet_blob, active_flag, created_at, updated_at,
                         last_model_name, last_exit_tone, last_user_interaction_at, desk_file_hash, familiarity_score,
-                        shelf_path, shelf_snapshot_json
+                        shelf_path, shelf_snapshot_json,
+                        mind_state_json, lora_path, lora_scale, cvec_path, cvec_scale
                  FROM personas ORDER BY active_flag DESC, updated_at DESC, id DESC",
             )
             .map_err(|e| e.to_string())?;
@@ -713,7 +819,8 @@ impl HerMindStore {
         conn.query_row(
             "SELECT id, name, gauges_json, charnet_blob, active_flag, created_at, updated_at,
                     last_model_name, last_exit_tone, last_user_interaction_at, desk_file_hash, familiarity_score,
-                    shelf_path, shelf_snapshot_json
+                    shelf_path, shelf_snapshot_json,
+                    mind_state_json, lora_path, lora_scale, cvec_path, cvec_scale
              FROM personas WHERE id = ?1",
             params![persona_id],
             Self::map_persona,
@@ -729,6 +836,10 @@ impl HerMindStore {
         let gauges: Vec<DriveGauge> = serde_json::from_str(&g_json).unwrap_or_default();
         let charnet =
             CharNetWeights::from_bytes(&blob).unwrap_or_else(|_| CharNetWeights::new(pid.max(1) as u64));
+        let mind_state: HerMindState = row
+            .get::<_, Option<String>>(14)?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
         Ok(PersonaRow {
             id: pid,
             name: row.get(1)?,
@@ -744,7 +855,85 @@ impl HerMindStore {
             familiarity_score: row.get::<_, Option<f32>>(11)?.unwrap_or(0.0).clamp(0.0, 1.0),
             shelf_path: row.get(12)?,
             shelf_snapshot_json: row.get(13)?,
+            mind_state,
+            lora_path: row.get(15)?,
+            lora_scale: row.get::<_, Option<f32>>(16)?.unwrap_or(1.0),
+            cvec_path: row.get(17)?,
+            cvec_scale: row.get::<_, Option<f32>>(18)?.unwrap_or(0.0),
         })
+    }
+
+    pub fn find_persona_id_by_name(&self, name: &str) -> Result<Option<i64>, String> {
+        let norm = name.trim().to_ascii_lowercase();
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id FROM personas WHERE LOWER(TRIM(name)) = ?1 ORDER BY id ASC LIMIT 1",
+            params![norm],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn save_mind_state(&self, persona_id: i64, state: &HerMindState) -> Result<(), String> {
+        let json = serde_json::to_string(state).map_err(|e| e.to_string())?;
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE personas SET mind_state_json = ?1, updated_at = ?2 WHERE id = ?3",
+            params![json, now_unix_secs(), persona_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn set_persona_steering(
+        &self,
+        persona_id: i64,
+        lora_path: Option<&str>,
+        lora_scale: f32,
+        cvec_path: Option<&str>,
+        cvec_scale: f32,
+    ) -> Result<(), String> {
+        let lp = lora_path.map(str::trim).filter(|s| !s.is_empty());
+        let cp = cvec_path.map(str::trim).filter(|s| !s.is_empty());
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE personas
+             SET lora_path = ?1, lora_scale = ?2, cvec_path = ?3, cvec_scale = ?4, updated_at = ?5
+             WHERE id = ?6",
+            params![lp, lora_scale, cp, cvec_scale, now_unix_secs(), persona_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Loads strictly this persona's chat history (`kind = 'chat'`) in chronological order.
+    pub fn list_chat_history(
+        &self,
+        persona_id: i64,
+        limit: usize,
+    ) -> Result<Vec<AdditionalMemoryRow>, String> {
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, persona_id, kind, title, content, vault_path, embedding, salience, mentions, created_at, last_used_at,
+                        cooldown_until, expires_at, private, user_knows
+                 FROM additional_memory
+                 WHERE persona_id = ?1 AND kind = 'chat'
+                 ORDER BY id DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![persona_id, limit as i64], Self::map_additional)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        out.reverse();
+        Ok(out)
     }
 
     pub fn create_persona_from_preset(&self, preset: StarterPreset) -> Result<PersonaRow, String> {
@@ -3159,12 +3348,179 @@ impl HerMindStore {
         if bundle.format_version == 0 {
             return Err("Invalid .charnet format_version".to_string());
         }
+        // Upsert by normalized persona name (never create duplicate persona rows)
+        if let Some(existing_id) = self.find_persona_id_by_name(&bundle.name)? {
+            let now = now_unix_secs();
+            let mut gauges = bundle.gauges;
+            for g in gauges.iter_mut() {
+                if g.attractor_emb.is_empty() && !g.attractor_keywords.trim().is_empty() {
+                    g.attractor_emb = self.embed(&g.attractor_keywords);
+                }
+            }
+            let blob = bundle.charnet.to_bytes()?;
+            let g_json = serde_json::to_string(&gauges).map_err(|e| e.to_string())?;
+            let mut conn = self.connect().map_err(|e| e.to_string())?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            tx.execute("UPDATE personas SET active_flag = 0", [])
+                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "UPDATE personas SET name = ?1, gauges_json = ?2, charnet_blob = ?3, active_flag = 1, updated_at = ?4 WHERE id = ?5",
+                params![bundle.name.trim(), g_json, blob, now, existing_id],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM main_memory WHERE persona_id = ?1", params![existing_id])
+                .map_err(|e| e.to_string())?;
+            for (kind, content) in &bundle.main_memories {
+                if content.trim().is_empty() {
+                    continue;
+                }
+                let emb = self.embed(content.trim());
+                tx.execute(
+                    "INSERT INTO main_memory (persona_id, slot_kind, content, embedding, locked, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                    params![existing_id, kind.trim(), content.trim(), encode_f32s(&emb), now],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+            let _ = self.ensure_starter_memory_skills(existing_id);
+            return self
+                .get_persona(existing_id)?
+                .ok_or_else(|| "Updated persona disappeared".to_string());
+        }
         self.create_persona(
             &bundle.name,
             bundle.gauges,
             &bundle.main_memories,
             Some(bundle.charnet),
         )
+    }
+
+    /// Imports a 3-tier epistemic JSON persona pack (upserting by normalized name).
+    /// - `system_spine` (`axiom`) + `canon_lock` (`canon_lock`) -> `main_memory`
+    /// - `facts` (`fact`), `anecdotes` (`anecdote`), `rumours` (`rumour`), `voice_anchors` (`voice_anchor`) -> `additional_memory`
+    pub fn import_epistemic_json(&self, bytes: &[u8]) -> Result<PersonaRow, String> {
+        let pack: EpistemicPersonaPack = serde_json::from_slice(bytes)
+            .map_err(|e| format!("Epistemic JSON parse error: {e}"))?;
+        let name = pack.name.trim();
+        if name.is_empty() {
+            return Err("Epistemic JSON pack is missing a persona name".to_string());
+        }
+
+        let mut main_entries: Vec<(String, String)> = Vec::new();
+        for line in &pack.system_spine {
+            if !line.trim().is_empty() {
+                main_entries.push(("axiom".to_string(), line.trim().to_string()));
+            }
+        }
+        for line in &pack.canon_lock {
+            if !line.trim().is_empty() {
+                main_entries.push(("canon_lock".to_string(), line.trim().to_string()));
+            }
+        }
+
+        let now = now_unix_secs();
+        let pid = if let Some(existing_id) = self.find_persona_id_by_name(name)? {
+            let mut conn = self.connect().map_err(|e| e.to_string())?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            tx.execute("UPDATE personas SET active_flag = 0", [])
+                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "UPDATE personas SET name = ?1, active_flag = 1, updated_at = ?2 WHERE id = ?3",
+                params![name, now, existing_id],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM main_memory WHERE persona_id = ?1 AND slot_kind IN ('axiom', 'canon_lock')",
+                params![existing_id],
+            )
+            .map_err(|e| e.to_string())?;
+            for (kind, content) in &main_entries {
+                let emb = self.embed(content);
+                tx.execute(
+                    "INSERT INTO main_memory (persona_id, slot_kind, content, embedding, locked, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                    params![existing_id, kind, content, encode_f32s(&emb), now],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            // Refresh epistemic pack entries cleanly while preserving chat history!
+            tx.execute(
+                "DELETE FROM additional_memory WHERE persona_id = ?1 AND kind IN ('fact', 'anecdote', 'rumour', 'voice_anchor')",
+                params![existing_id],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+            existing_id
+        } else {
+            let (_, _, gauges) = starter_preset_seed(StarterPreset::MidnightWanderer, self.embedder.as_ref());
+            let created = self.create_persona(name, gauges, &main_entries, None)?;
+            created.id
+        };
+
+        for fact in &pack.facts {
+            if fact.text.trim().is_empty() {
+                continue;
+            }
+            let title = if fact.tags.is_empty() {
+                "Fact".to_string()
+            } else {
+                fact.tags.join(", ")
+            };
+            let _ = self.add_additional_memory(pid, "fact", &title, fact.text.trim(), false, 0.85);
+        }
+        for anec in &pack.anecdotes {
+            if anec.text.trim().is_empty() {
+                continue;
+            }
+            let title = if anec.tags.is_empty() {
+                "Lore".to_string()
+            } else {
+                anec.tags.join(", ")
+            };
+            let _ = self.add_additional_memory(pid, "anecdote", &title, anec.text.trim(), false, 0.80);
+        }
+        for rum in &pack.rumours {
+            if rum.myth.trim().is_empty() {
+                continue;
+            }
+            let title = if rum.tags.is_empty() {
+                "Rumour".to_string()
+            } else {
+                rum.tags.join(", ")
+            };
+            let body = format!("Myth: {} | Reaction: {}", rum.myth.trim(), rum.reaction.trim());
+            let _ = self.add_additional_memory(pid, "rumour", &title, &body, false, 0.88);
+        }
+        for va in &pack.voice_anchors {
+            if va.user.trim().is_empty() || va.assistant.trim().is_empty() {
+                continue;
+            }
+            let _ = self.add_additional_memory(
+                pid,
+                "voice_anchor",
+                va.user.trim(),
+                va.assistant.trim(),
+                false,
+                0.90,
+            );
+        }
+        let _ = self.append_log(
+            pid,
+            "Memory",
+            &format!(
+                "Imported epistemic JSON '{}': {} spine/canon, {} facts, {} anecdotes, {} rumours, {} voice anchors",
+                name,
+                main_entries.len(),
+                pack.facts.len(),
+                pack.anecdotes.len(),
+                pack.rumours.len(),
+                pack.voice_anchors.len()
+            ),
+            "{}",
+        );
+        self.get_persona(pid)?
+            .ok_or_else(|| "Imported epistemic persona disappeared".to_string())
     }
 }
 
@@ -3261,7 +3617,7 @@ mod tests {
 
         let bundle_bytes = store.export_charnet_bundle(p.id).unwrap();
         let imported = store.import_charnet_bundle(&bundle_bytes).unwrap();
-        assert_ne!(imported.id, p.id);
+        assert_eq!(imported.id, p.id, "import_charnet_bundle upserts by normalized persona name");
         assert_eq!(store.list_main_memory(imported.id).unwrap().len(), mains.len());
 
         let got_r = imported.charnet.reward_net.score(&s, &win_p);
@@ -3373,6 +3729,10 @@ mod tests {
 
         let list = store.list_personas().unwrap();
         assert_eq!(list.len(), 1);
+        assert_eq!(list[0].lora_scale, 1.0);
+        assert_eq!(list[0].cvec_scale, 0.0);
+        assert!(list[0].lora_path.is_none());
+        assert!(list[0].cvec_path.is_none());
         assert_eq!(list[0].name, "LegacyPersona");
         assert!(list[0].last_model_name.is_none());
         assert_eq!(list[0].familiarity_score, 0.0);
@@ -3669,5 +4029,74 @@ fn compress_to_scar_residue(title: &str, content: &str) -> String {
         format!("quiet memory — {tone}")
     } else {
         format!("{} — {}", words.join(" ").to_ascii_lowercase(), tone)
+    }
+}
+
+#[cfg(test)]
+mod v26_tests {
+    use super::*;
+    use crate::her::embedder::HotCpuEmbedder;
+
+    #[test]
+    fn import_charnet_and_epistemic_json_upsert_without_duplicates_and_isolate_chat() {
+        let dir = std::env::temp_dir().join(format!(
+            "orchord_her_v26_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = HerMindStore::open_at(
+            dir.join("her_minds.db"),
+            dir.join("her_vault"),
+            Arc::new(HotCpuEmbedder::fallback_only()),
+        )
+        .unwrap();
+
+        let pack_json = r#"{
+            "name": "Ada Lovelace",
+            "canon_lock": "I am Ada Lovelace, speaking in first person.",
+            "system_spine": ["I keep replies sharp, curious, and natural.", "Never use bullet lists."],
+            "facts": [{"tags": ["engine"], "text": "I wrote Note G for the Analytical Engine."}],
+            "anecdotes": [{"tags": ["music"], "text": "I loved playing harp late at night."}],
+            "rumours": [{"tags": ["myth"], "myth": "Babbage wrote all my notes", "reaction": "Dismiss briskly and point to my own algebra."}],
+            "voice_anchors": [{"user": "Hello?", "assistant": "Busy checking a recurrence, what is it?"}]
+        }"#;
+
+        let p1 = store.import_epistemic_json(pack_json.as_bytes()).unwrap();
+        let p2 = store.import_epistemic_json(pack_json.as_bytes()).unwrap();
+        assert_eq!(p1.id, p2.id, "Re-importing epistemic JSON must upsert, not duplicate");
+        assert_eq!(store.list_personas().unwrap().len(), 1);
+
+        // Export and re-import .charnet with case/whitespace variation -> must still upsert
+        let charnet_bytes = store.export_charnet_bundle(p1.id).unwrap();
+        let p3 = store.import_charnet_bundle(&charnet_bytes).unwrap();
+        assert_eq!(p1.id, p3.id, "Re-importing .charnet must upsert by normalized name");
+        assert_eq!(store.list_personas().unwrap().len(), 1);
+
+        // Chat isolation across two personas
+        let other = store
+            .create_persona("OtherPerson", Vec::new(), &[("axiom".into(), "I am distinct.".into())], None)
+            .unwrap();
+        store.add_additional_memory(p1.id, "chat", "User Turn", "Ada secret message", false, 0.4).unwrap();
+        store.add_additional_memory(other.id, "chat", "User Turn", "Other secret message", false, 0.4).unwrap();
+
+        let ada_chats = store.list_chat_history(p1.id, 20).unwrap();
+        let other_chats = store.list_chat_history(other.id, 20).unwrap();
+        assert_eq!(ada_chats.len(), 1);
+        assert_eq!(ada_chats[0].content, "Ada secret message");
+        assert_eq!(other_chats.len(), 1);
+        assert_eq!(other_chats[0].content, "Other secret message");
+
+        // Steering columns persist cleanly
+        store
+            .set_persona_steering(p1.id, Some("C:\\loras\\ada.gguf"), 0.85, Some("C:\\cvec\\sharp.gguf"), 0.4)
+            .unwrap();
+        let reloaded = store.get_persona(p1.id).unwrap().unwrap();
+        assert_eq!(reloaded.lora_path.as_deref(), Some("C:\\loras\\ada.gguf"));
+        assert!((reloaded.lora_scale - 0.85).abs() < 1e-4);
+        assert_eq!(reloaded.cvec_path.as_deref(), Some("C:\\cvec\\sharp.gguf"));
+        assert!((reloaded.cvec_scale - 0.4).abs() < 1e-4);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

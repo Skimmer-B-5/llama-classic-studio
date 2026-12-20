@@ -80,7 +80,23 @@ impl EffortTier {
     }
 }
 
+/// Fast-path single-pass live chat router: NEVER auto-fires multi-hop `Investigate` loops
+/// on normal conversational messages. Triggers live lookup only on explicit URLs, explicit
+/// search cues, or when the user enables the manual live lookup toggle.
+pub fn choose_live_chat_effort(
+    has_explicit_url: bool,
+    has_explicit_lookup_cue: bool,
+    manual_lookup_enabled: bool,
+) -> EffortTier {
+    if has_explicit_url || has_explicit_lookup_cue || manual_lookup_enabled {
+        EffortTier::Investigate
+    } else {
+        EffortTier::Snap
+    }
+}
+
 /// Pure-CPU classifier routing every turn before `llama.cpp` allocates tokens.
+#[allow(dead_code)]
 pub fn choose_effort_tier(
     state_vec: &[f32; STATE_DIM],
     user_msg: &str,
@@ -512,5 +528,13 @@ mod tests {
             choose_effort_tier(&s, "Wait", None, 0.72, false),
             EffortTier::Investigate
         );
+    }
+
+    #[test]
+    fn live_chat_routing_stays_single_pass_unless_explicit_lookup() {
+        assert_eq!(choose_live_chat_effort(false, false, false), EffortTier::Snap);
+        assert_eq!(choose_live_chat_effort(true, false, false), EffortTier::Investigate);
+        assert_eq!(choose_live_chat_effort(false, true, false), EffortTier::Investigate);
+        assert_eq!(choose_live_chat_effort(false, false, true), EffortTier::Investigate);
     }
 }

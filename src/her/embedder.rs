@@ -1,9 +1,10 @@
-//! CPU 384-Dim Embeddings (`fastembed` AllMiniLML6V2Q on CPU with silent FallbackHashEmbedder)
+//! CPU 384-Dim Embeddings (`fastembed` AllMiniLML6V2Q on CPU with explicit cache dir,
+//! exact error retention, retry support, and FallbackHashEmbedder fallback)
 //! + Fixed-Seed `RandomProjector` (`384 -> 64`).
 
 use crate::her::nn::{l2_normalize, SplitMix64};
 use parking_lot::RwLock;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const EMBED_DIM: usize = 384;
@@ -12,6 +13,10 @@ pub const PROJ_DIM: usize = 64;
 pub trait CpuEmbedder: Send + Sync {
     fn embed(&self, text: &str) -> Vec<f32>;
     fn label(&self) -> &str;
+    fn last_error(&self) -> Option<String> {
+        None
+    }
+    fn retry_semantic(&self) {}
 }
 
 /// Normalized 384-dim character 3-gram + whole-word FNV-1a hash fallback (instant, offline).
@@ -62,8 +67,17 @@ pub struct FastCpuEmbedder {
 
 impl FastCpuEmbedder {
     pub fn try_new(cache_dir: &Path) -> Result<Self, String> {
+        std::fs::create_dir_all(cache_dir).map_err(|e| {
+            format!(
+                "fastembed cache_dir '{}' create failed: {e}",
+                cache_dir.display()
+            )
+        })?;
         if !has_onnxruntime_dylib(cache_dir) {
-            return Err("onnxruntime.dll not found".to_string());
+            return Err(format!(
+                "onnxruntime.dll not found (searched ORT_DYLIB_PATH, exe dir, '{}', PATH)",
+                cache_dir.parent().unwrap_or(cache_dir).display()
+            ));
         }
         let cache = cache_dir.to_path_buf();
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
@@ -77,8 +91,14 @@ impl FastCpuEmbedder {
             Ok(Ok(model)) => Ok(Self {
                 model: parking_lot::Mutex::new(model),
             }),
-            Ok(Err(e)) => Err(format!("fastembed init error: {e}")),
-            Err(_) => Err("fastembed ONNX init panicked".to_string()),
+            Ok(Err(e)) => Err(format!(
+                "fastembed init error (cache={}): {e}",
+                cache_dir.display()
+            )),
+            Err(_) => Err(format!(
+                "fastembed ONNX init panicked (cache={})",
+                cache_dir.display()
+            )),
         }
     }
 }
@@ -132,33 +152,48 @@ fn has_onnxruntime_dylib(cache_dir: &Path) -> bool {
 }
 
 /// Non-blocking CPU embedder that starts immediately with `FallbackHashEmbedder`
-/// and silently upgrades in the background to `AllMiniLML6V2Q` if available.
+/// and upgrades in the background to `AllMiniLML6V2Q` using `<app_data_dir>/fastembed_cache/`.
+/// Retains exact init errors instead of failing silently.
 #[derive(Clone)]
 pub struct HotCpuEmbedder {
     inner: Arc<RwLock<Box<dyn CpuEmbedder>>>,
     label: Arc<RwLock<&'static str>>,
+    last_error: Arc<RwLock<Option<String>>>,
+    cache_dir: PathBuf,
 }
 
 impl HotCpuEmbedder {
     pub fn spawn(cache_dir: &Path, enable_onnx: bool) -> Self {
+        let _ = std::fs::create_dir_all(cache_dir);
         let holder = Self {
             inner: Arc::new(RwLock::new(Box::new(FallbackHashEmbedder))),
             label: Arc::new(RwLock::new("FallbackHash (384d CPU)")),
+            last_error: Arc::new(RwLock::new(None)),
+            cache_dir: cache_dir.to_path_buf(),
         };
-        if enable_onnx && has_onnxruntime_dylib(cache_dir) {
-            let slot = Arc::clone(&holder.inner);
-            let lbl = Arc::clone(&holder.label);
-            let dir = cache_dir.to_path_buf();
-            let _ = std::thread::Builder::new()
-                .name("her-fastembed".to_string())
-                .spawn(move || {
-                    if let Ok(fe) = FastCpuEmbedder::try_new(&dir) {
-                        *slot.write() = Box::new(fe);
-                        *lbl.write() = "AllMiniLML6V2Q (CPU INT8)";
-                    }
-                });
+        if enable_onnx {
+            holder.spawn_init_attempt();
         }
         holder
+    }
+
+    pub fn spawn_init_attempt(&self) {
+        let slot = Arc::clone(&self.inner);
+        let lbl = Arc::clone(&self.label);
+        let err_slot = Arc::clone(&self.last_error);
+        let dir = self.cache_dir.clone();
+        let _ = std::thread::Builder::new()
+            .name("her-fastembed".to_string())
+            .spawn(move || match FastCpuEmbedder::try_new(&dir) {
+                Ok(fe) => {
+                    *slot.write() = Box::new(fe);
+                    *lbl.write() = "AllMiniLML6V2Q (CPU INT8)";
+                    *err_slot.write() = None;
+                }
+                Err(err) => {
+                    *err_slot.write() = Some(err);
+                }
+            });
     }
 
     #[cfg(test)]
@@ -166,6 +201,8 @@ impl HotCpuEmbedder {
         Self {
             inner: Arc::new(RwLock::new(Box::new(FallbackHashEmbedder))),
             label: Arc::new(RwLock::new("FallbackHash (384d CPU)")),
+            last_error: Arc::new(RwLock::new(None)),
+            cache_dir: std::env::temp_dir().join("orchord_fastembed_test_cache"),
         }
     }
 }
@@ -176,9 +213,16 @@ impl CpuEmbedder for HotCpuEmbedder {
     }
 
     fn label(&self) -> &str {
-        // Static &'static str label safe to match UI expectations
         let current = *self.label.read();
         current
+    }
+
+    fn last_error(&self) -> Option<String> {
+        self.last_error.read().clone()
+    }
+
+    fn retry_semantic(&self) {
+        self.spawn_init_attempt();
     }
 }
 

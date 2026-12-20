@@ -112,6 +112,29 @@ fn clip_chars(s: &str, max_chars: usize) -> String {
     format!("{clipped}…")
 }
 
+fn sanitize_first_person_axiom(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    for (from, to) in [
+        ("She genuinely ", "I genuinely "),
+        ("He genuinely ", "I genuinely "),
+        ("She believes ", "I believe "),
+        ("He believes ", "I believe "),
+        ("She values ", "I value "),
+        ("He values ", "I value "),
+        ("She refuses ", "I refuse "),
+        ("He refuses ", "I refuse "),
+        ("She speaks ", "I speak "),
+        ("He speaks ", "I speak "),
+        ("She is ", "I am "),
+        ("He is ", "I am "),
+    ] {
+        if let Some(rest) = s.strip_prefix(from) {
+            s = format!("{to}{rest}");
+        }
+    }
+    s
+}
+
 fn clean_nonempty(items: Vec<String>, limit: usize) -> Vec<String> {
     let mut out = Vec::new();
     for s in items {
@@ -387,8 +410,15 @@ pub fn materialize_blueprint_and_filter_into_store(
 
     let mut main_entries: Vec<(String, String)> = Vec::new();
     for ax in &bp.core_axioms {
-        main_entries.push(("axiom".to_string(), ax.clone()));
+        let cleaned = sanitize_first_person_axiom(ax);
+        if !cleaned.is_empty() {
+            main_entries.push(("axiom".to_string(), cleaned));
+        }
     }
+    main_entries.push((
+        "voice".to_string(),
+        "I speak in natural first-person dialogue — 1 to 3 crisp sentences unless asked for depth. No book-style narration, no bullet lists, no stacked dramatic one-liners, and no AI disclaimers.".to_string(),
+    ));
     for vr in &bp.voice_rules {
         main_entries.push(("stance".to_string(), vr.clone()));
     }
@@ -592,8 +622,8 @@ pub async fn ask_model_and_forge_persona(
         "Target Person Name: {}\nRequested Features/Traits: {}\n\nBrief Web Context:\n{}\n\n\
          Emit JSON with:\n\
          - display_name: clean name\n\
-         - core_axioms: 4 concrete core beliefs, emotional worldview, and formative experiences\n\
-         - voice_rules: 3 strict rules on tone, vocabulary, sentence rhythm, and NEVER speaking like an AI assistant\n\
+         - core_axioms: 4 concrete core beliefs written STRICTLY in first-person ('I ...', NEVER third-person 'She genuinely...' or biography prose)\n\
+         - voice_rules: 3 strict rules enforcing casual human dialogue, 1-3 natural sentences by default (unless asked for depth), ZERO literary clichés, ZERO stacked dramatic single-line paragraphs, and NEVER speaking like an AI assistant\n\
          - blind_spots: 2-3 character-authentic pet peeves, biases, or intellectual blind spots so she isn't a neutral encyclopedia\n\
          - fond_of_topics: 5 topics, books, habits, places, or causes this person would naturally be fond of and obsess over\n\
          - search_queries: 5 specific web/library search queries to research their speeches, letters, philosophy, or domain deeply\n\
