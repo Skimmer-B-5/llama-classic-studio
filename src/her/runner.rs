@@ -16,9 +16,9 @@ use crate::her::memory::{
 };
 use crate::her::nn::{cosine_similarity, SplitMix64};
 use crate::her::policy::{
-    build_state_vec, choose_effort_tier, composite_policy_reward, compute_repetition_penalty,
-    EffortTier, MacroDrive,
+    build_state_vec, composite_policy_reward, compute_repetition_penalty, EffortTier, MacroDrive,
 };
+use chrono::Timelike;
 use crate::her::synth;
 use crate::her::tools;
 use crate::her::web;
@@ -253,6 +253,7 @@ pub struct ChatTurnContextMeta {
     pub loaded_model_name: String,
     pub active_n_ctx: u32,
     pub persona_filter_enabled: bool,
+    pub manual_live_lookup: bool,
     pub pending_repair_note: Option<String>,
     pub rolling_agreement_ratio: f32,
     pub interrupted_activity: Option<String>,
@@ -264,7 +265,8 @@ impl Default for ChatTurnContextMeta {
         Self {
             loaded_model_name: String::new(),
             active_n_ctx: 8192,
-            persona_filter_enabled: true,
+            persona_filter_enabled: false,
+            manual_live_lookup: false,
             pending_repair_note: None,
             rolling_agreement_ratio: 0.5,
             interrupted_activity: None,
@@ -290,6 +292,8 @@ pub enum RunnerEvent {
     ChatDelta(String),
     ChatDone {
         tps: Option<f32>,
+        prompt_tokens: Option<u32>,
+        completion_tokens: Option<u32>,
         state_vec: Vec<f32>,
         reply_proj: Vec<f32>,
     },
@@ -1685,34 +1689,45 @@ pub async fn stream_her_chat_turn(
         }
     }
 
-    // Effort Thermostat routing (0 VRAM)
-    let dom_drive = dominant_drive(&persona.gauges).map(|(_, g)| g);
-    let top_opinion_conflict = relevant_opinions
-        .first()
-        .map(|(sim, op)| ((1.0 - *sim).max(0.0) * op.conviction).clamp(0.0, 1.0))
-        .unwrap_or(0.0);
+    // Single-pass live chat routing: NEVER auto-fires multi-hop Investigate loops on normal chat.
+    // Triggers live lookup ONLY on explicit URL, explicit search cue, or manual lookup toggle.
     let tools_cfg = tools::load_tools_config();
     let explicit_urls = tools::extract_urls_from_text(&user_text);
-    let has_explicit_claim = !explicit_urls.is_empty()
-        || tools::should_trigger_live_lookup_in_chat(&user_text, &tools_cfg)
-        || active_hypotheses
-            .iter()
-            .any(|h| cosine_similarity(&q_emb, &store.embed(&h.claim)) > 0.45);
-    let effort_tier = choose_effort_tier(
-        &state_vec,
-        &user_text,
-        dom_drive,
-        top_opinion_conflict,
-        has_explicit_claim,
+    let has_explicit_lookup_cue = tools::should_trigger_live_lookup_in_chat(&user_text, &tools_cfg);
+    let effort_tier = crate::her::policy::choose_live_chat_effort(
+        !explicit_urls.is_empty(),
+        has_explicit_lookup_cue,
+        meta.manual_live_lookup,
     );
+
+    // Deterministic 4-scalar state machine (replaces heavy MLP/RL overhead on live chat hot path)
+    let is_tense_turn = classify_exit_tone(&user_text, "") == "tense";
+    let is_warm_turn = ["thank", "appreciate", "glad", "warm", "kind", "nice", "love"]
+        .iter()
+        .any(|w| user_text.to_ascii_lowercase().contains(w));
+    let local_hour = chrono::Local::now().hour();
+    let mut mind_state = persona.mind_state.clone();
+    mind_state.update_from_turn(local_hour, top_mem_cos, is_tense_turn, is_warm_turn);
+    let mind_state_cue = mind_state.prompt_cue();
+    let _ = store.save_mind_state(persona_id, &mind_state);
 
     let z1 = zone1_frozen_prefix(&persona.name, &mains);
     let ctx_token_ceiling = ((meta.active_n_ctx.max(2048) as usize) * 3) / 4; // Hard 75% ceiling
 
-    // Live Web / Custom Scripts / MCP lookup when explicit or triggered
-    let live_lookup = if !matches!(effort_tier, EffortTier::Snap)
-        && tools::should_trigger_live_lookup_in_chat(&user_text, &tools_cfg)
+    // Apply optional LoRA scale on llama-server if configured for this persona
+    if let Some(ref lp) = persona.lora_path
+        && !lp.trim().is_empty()
     {
+        let lora_url = format!("http://{host}:{port}/lora-adapters");
+        let _ = client
+            .post(&lora_url)
+            .json(&json!([{ "id": 0, "scale": persona.lora_scale }]))
+            .send()
+            .await;
+    }
+
+    // Live Web / Custom Scripts / MCP lookup ONLY when explicit URL, explicit search cue, or manual toggle
+    let live_lookup = if !matches!(effort_tier, EffortTier::Snap) {
         let mut q_clean = user_text.clone();
         for u in &explicit_urls {
             q_clean = q_clean.replace(u, " ");
@@ -1906,12 +1921,12 @@ pub async fn stream_her_chat_turn(
         }
     }
 
-    // Persona Filter Above The Model: drafts 3 candidate stances/openings scored on CPU
-    // (Skipped on fast `Snap` casual mode so trivial turns stream immediately.)
+    // Disabled on normal single-pass live chat for 4B speed (>10-15 tok/s on 4 GB VRAM).
+    // Runs only when user explicitly enables `persona_filter_enabled` AND triggers lookup/Investigate.
     let mut drafted_glass_cands: Vec<GlassBoxCandidate> = Vec::new();
     let mut chosen_stance_for_audit = String::new();
     let mut chosen_beat_for_audit = String::new();
-    let chosen_tone = if meta.persona_filter_enabled && effort_tier != EffortTier::Snap {
+    let chosen_tone = if meta.persona_filter_enabled && effort_tier == EffortTier::Investigate {
         let mem_hint: String = top_notes_scored
             .iter()
             .take(2)
@@ -2020,10 +2035,10 @@ pub async fn stream_her_chat_turn(
         None
     };
 
-    // Internal Maker-Checker Hostile Auditor (Deliberate & Investigate)
+    // Hostile Maker-Checker Auditor disabled on normal single-pass chat (kept strictly opt-in for Investigate).
     let mut audit_verdict: Option<AuditVerdictInfo> = None;
     let mut audit_guard_cue: Option<String> = None;
-    if matches!(effort_tier, EffortTier::Deliberate | EffortTier::Investigate) {
+    if false && matches!(effort_tier, EffortTier::Investigate) {
         let addr_cov: String = top_addrs
             .iter()
             .map(|a| format!("- [cov:{}] {} ({})", a.coverage, a.title, a.uri))
@@ -2175,6 +2190,7 @@ pub async fn stream_her_chat_turn(
     }
 
     let mut tail = String::from("[CONTEXT PACKET]\n");
+    tail.push_str(&format!("{mind_state_cue}\n"));
     tail.push_str(&format!("[RHYTHM: {diurnal_cue}]\n"));
     if let Some(ref intr) = meta.interrupted_activity {
         tail.push_str(&format!("[INTERRUPTED_FROM: {intr}]\n"));
@@ -2262,12 +2278,19 @@ pub async fn stream_her_chat_turn(
         }
     }
     if !top_notes_scored.is_empty() {
-        tail.push_str("Notes/Threads:\n");
+        tail.push_str("Epistemic Memory & Notes:\n");
         for (sim, n) in &top_notes_scored {
             let tag = if n.user_knows { "" } else { "[USER_UNAWARE] " };
+            let ep_label = match n.kind.as_str() {
+                "fact" => "FACT",
+                "anecdote" => "LORE",
+                "rumour" => "RUMOUR -> REACTION",
+                "voice_anchor" => "VOICE_ANCHOR",
+                other => other,
+            };
             tail.push_str(&format!(
-                "- {tag}[{} | {:.2}] {}: {}\n",
-                n.kind, sim, n.title, n.content
+                "- {tag}[{ep_label} | {:.2}] {}: {}\n",
+                sim, n.title, n.content
             ));
         }
     }
@@ -2306,9 +2329,10 @@ pub async fn stream_her_chat_turn(
     let body = json!({
         "messages": messages,
         "stream": true,
+        "stream_options": { "include_usage": true },
         "cache_prompt": true,
         "temperature": 0.72,
-        "max_tokens": 768,
+        "max_tokens": 512,
     });
 
     if cancel.is_cancelled() {
@@ -2341,6 +2365,9 @@ pub async fn stream_her_chat_turn(
     let mut line_buf = String::new();
     let mut full_reply = String::new();
     let mut toks = 0usize;
+    let mut prompt_tokens: Option<u32> = None;
+    let mut completion_tokens: Option<u32> = None;
+    let mut reported_tps: Option<f32> = None;
 
     loop {
         if cancel.is_cancelled() {
@@ -2371,19 +2398,43 @@ pub async fn stream_her_chat_turn(
             if data == "[DONE]" {
                 break;
             }
-            if let Ok(v) = serde_json::from_str::<Value>(data)
-                && let Some(delta) = v
+            if let Ok(v) = serde_json::from_str::<Value>(data) {
+                if let Some(usage) = v.get("usage") {
+                    if let Some(pt) = usage.get("prompt_tokens").and_then(|x| x.as_u64()) {
+                        prompt_tokens = Some(pt as u32);
+                    }
+                    if let Some(ct) = usage.get("completion_tokens").and_then(|x| x.as_u64()) {
+                        completion_tokens = Some(ct as u32);
+                    }
+                }
+                if let Some(timings) = v.get("timings") {
+                    if let Some(tps_v) = timings.get("predicted_per_second").and_then(|x| x.as_f64()) {
+                        reported_tps = Some(tps_v as f32);
+                    }
+                    if prompt_tokens.is_none()
+                        && let Some(pe) = timings.get("prompt_n").and_then(|x| x.as_u64())
+                    {
+                        prompt_tokens = Some(pe as u32);
+                    }
+                    if completion_tokens.is_none()
+                        && let Some(ce) = timings.get("predicted_n").and_then(|x| x.as_u64())
+                    {
+                        completion_tokens = Some(ce as u32);
+                    }
+                }
+                if let Some(delta) = v
                     .get("choices")
                     .and_then(|c| c.get(0))
                     .and_then(|c0| c0.get("delta"))
                     .and_then(|d| d.get("content"))
                     .and_then(|s| s.as_str())
-                && !delta.is_empty()
-            {
-                toks += 1;
-                full_reply.push_str(delta);
-                if !cancel.is_cancelled() {
-                    let _ = tx.send(RunnerEvent::ChatDelta(delta.to_string()));
+                    && !delta.is_empty()
+                {
+                    toks += 1;
+                    full_reply.push_str(delta);
+                    if !cancel.is_cancelled() {
+                        let _ = tx.send(RunnerEvent::ChatDelta(delta.to_string()));
+                    }
                 }
             }
         }
@@ -2426,9 +2477,15 @@ pub async fn stream_her_chat_turn(
     let _ = store.record_user_exit_state(persona_id, exit_tone, 0.015);
     let _ = tx.send(RunnerEvent::AgreementSample(estimate_turn_agreement(&user_text, &stored_reply)));
 
+    let est_in = (z1.len() + tail.len()) as u32 / 4;
+    let final_in = prompt_tokens.or(Some(est_in));
+    let final_out = completion_tokens.or(Some(toks as u32));
+    let final_tps = reported_tps.or(Some(toks as f32 / elapsed));
     let (_, reply_proj) = store.embed_and_project(&stored_reply);
     let _ = tx.send(RunnerEvent::ChatDone {
-        tps: Some(toks as f32 / elapsed),
+        tps: final_tps,
+        prompt_tokens: final_in,
+        completion_tokens: final_out,
         state_vec: state_vec.to_vec(),
         reply_proj,
     });

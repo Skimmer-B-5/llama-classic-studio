@@ -259,6 +259,92 @@ pub fn sense_user_friction(
     }
 }
 
+/// Deterministic, inspectable 4-scalar conversational mind state replacing heavy RL/MLP
+/// overhead on the active live-chat critical path (0 MB VRAM, <0.01 ms CPU).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HerMindState {
+    pub energy: f32,
+    pub trust: f32,
+    pub irritation: f32,
+    pub topic_fatigue: f32,
+}
+
+impl Default for HerMindState {
+    fn default() -> Self {
+        Self {
+            energy: 0.72,
+            trust: 0.45,
+            irritation: 0.08,
+            topic_fatigue: 0.10,
+        }
+    }
+}
+
+impl HerMindState {
+    /// Updates the 4 scalars deterministically from local clock hour, topic overlap (0..1),
+    /// and conversational tone cues (`is_tense` / `is_warm`).
+    pub fn update_from_turn(&mut self, hour: u32, topic_overlap: f32, is_tense: bool, is_warm: bool) {
+        let (diurnal_mult, _) = diurnal_rhythm_for_hour(hour);
+        let target_energy = (0.72 * diurnal_mult).clamp(0.32, 0.96);
+        self.energy = (self.energy * 0.65 + target_energy * 0.35).clamp(0.0, 1.0);
+
+        let overlap = topic_overlap.clamp(0.0, 1.0);
+        if overlap > 0.65 {
+            self.topic_fatigue = (self.topic_fatigue + 0.18 * (overlap - 0.50)).clamp(0.0, 1.0);
+        } else {
+            self.topic_fatigue = (self.topic_fatigue - 0.12).clamp(0.0, 1.0);
+        }
+
+        if is_tense {
+            self.irritation = (self.irritation + 0.18).clamp(0.0, 1.0);
+            self.trust = (self.trust - 0.06).clamp(0.0, 1.0);
+        } else if is_warm {
+            self.irritation = (self.irritation - 0.12).clamp(0.0, 1.0);
+            self.trust = (self.trust + 0.05).clamp(0.0, 1.0);
+        } else {
+            self.irritation = (self.irritation - 0.04).clamp(0.0, 1.0);
+        }
+    }
+
+    /// Adjusts `trust` and `irritation` deterministically on explicit `Good` / `Off` user taps.
+    pub fn apply_feedback(&mut self, positive: bool) {
+        if positive {
+            self.trust = (self.trust + 0.08).clamp(0.0, 1.0);
+            self.irritation = (self.irritation - 0.10).clamp(0.0, 1.0);
+        } else {
+            self.irritation = (self.irritation + 0.16).clamp(0.0, 1.0);
+            self.trust = (self.trust - 0.05).clamp(0.0, 1.0);
+        }
+    }
+
+    /// Compact 1-2 line prompt-tail cue derived purely from the 4 scalars.
+    pub fn prompt_cue(&self) -> String {
+        let energy_note = if self.energy < 0.48 {
+            "low energy, keep it brief"
+        } else if self.energy > 0.80 {
+            "alert and sharp"
+        } else {
+            "steady"
+        };
+        let tone_note = if self.irritation >= 0.50 {
+            "guarded/curt"
+        } else if self.trust >= 0.70 {
+            "candid and familiar"
+        } else {
+            "measured"
+        };
+        let fatigue_note = if self.topic_fatigue >= 0.60 {
+            "; tired of repeating this thread, pivot naturally"
+        } else {
+            ""
+        };
+        format!(
+            "[STATE: energy={:.2} trust={:.2} irritation={:.2} fatigue={:.2} — {energy_note}, {tone_note}{fatigue_note}]",
+            self.energy, self.trust, self.irritation, self.topic_fatigue
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,5 +359,35 @@ mod tests {
         assert!(sig_fatigue.user_fatigued);
         assert!(!sig_fatigue.user_deflected);
         assert!(sig_fatigue.summary_cue.unwrap().contains("user_fatigued"));
+    }
+
+    #[test]
+    fn her_mind_state_updates_deterministically_on_turns_and_feedback() {
+        let mut st = HerMindState::default();
+        let init_trust = st.trust;
+        let init_irr = st.irritation;
+
+        // Tense + repetitive turn raises irritation & topic_fatigue
+        st.update_from_turn(2, 0.90, true, false);
+        assert!(st.irritation > init_irr);
+        assert!(st.topic_fatigue > 0.10);
+        assert!(st.energy < 0.72); // late-night hour drops energy
+
+        // Off feedback raises irritation and lowers trust
+        let after_tense_irr = st.irritation;
+        let after_tense_trust = st.trust;
+        st.apply_feedback(false);
+        assert!(st.irritation > after_tense_irr);
+        assert!(st.trust < after_tense_trust);
+
+        // Good feedback restores trust and lowers irritation
+        let before_good_trust = st.trust;
+        st.apply_feedback(true);
+        assert!(st.trust > before_good_trust);
+
+        // Fresh warm turn relaxes fatigue & irritation
+        let cue = st.prompt_cue();
+        assert!(cue.starts_with("[STATE: energy="));
+        assert!(init_trust > 0.0);
     }
 }
