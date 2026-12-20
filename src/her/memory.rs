@@ -1396,6 +1396,30 @@ impl HerMindStore {
         .map_err(|e| e.to_string())
     }
 
+    pub fn update_additional_memory_content(&self, id: i64, new_content: &str) -> Result<(), String> {
+        let trimmed = new_content.trim();
+        let now = now_unix_secs();
+        let title = self
+            .get_additional_memory(id)?
+            .map(|r| r.title)
+            .unwrap_or_default();
+        let emb = self.embed(&format!("{title}\n{trimmed}"));
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE additional_memory SET content = ?1, embedding = ?2, last_used_at = ?3 WHERE id = ?4",
+            params![trimmed, encode_f32s(&emb), now, id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_additional_memory(&self, id: i64) -> Result<(), String> {
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM additional_memory WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn list_additional_memories(
         &self,
         persona_id: i64,

@@ -13,7 +13,7 @@ use crate::her::drives::DriveGauge;
 use crate::her::memory::{HerMindStore, PersonaRow, now_unix_secs};
 use crate::her::nn::SplitMix64;
 use crate::her::policy::{MacroDrive, build_state_vec};
-use crate::her::runner::{build_llm_client, structured_llm_json};
+use crate::her::runner::{build_llm_client, structured_llm_json_live};
 use crate::her::web;
 use serde::{Deserialize, Serialize};
 
@@ -517,12 +517,24 @@ pub fn materialize_blueprint_and_filter_into_store(
 /// Calls the loaded local LLM to generate a strict raw `PersonaFilterProfile` JSON matching:
 /// `{ persona_name, workflow_rules (5-7), subtask_exemplars (15 friction points), tool_patterns (4-6) }`
 /// completely open to ANY persona requested by the user.
+#[allow(dead_code)]
 pub async fn generate_persona_filter_profile(
     host: &str,
     port: u16,
     req: &ForgeRequest,
     bp: &PersonaBlueprint,
     grounding_block: &str,
+) -> Result<PersonaFilterProfile, String> {
+    generate_persona_filter_profile_live(host, port, req, bp, grounding_block, |_| {}).await
+}
+
+pub async fn generate_persona_filter_profile_live(
+    host: &str,
+    port: u16,
+    req: &ForgeRequest,
+    bp: &PersonaBlueprint,
+    grounding_block: &str,
+    on_think: impl FnMut(&str) + Send,
 ) -> Result<PersonaFilterProfile, String> {
     let target = if !req.person_name.trim().is_empty() && !req.features.trim().is_empty() {
         format!("{} ({})", req.person_name.trim(), req.features.trim())
@@ -567,7 +579,7 @@ pub async fn generate_persona_filter_profile(
     );
 
     let llm_client = build_llm_client(140);
-    structured_llm_json(
+    structured_llm_json_live(
         &llm_client,
         host,
         port,
@@ -578,6 +590,7 @@ pub async fn generate_persona_filter_profile(
         2400,
         '{',
         '}',
+        on_think,
     )
     .await
 }
@@ -585,11 +598,23 @@ pub async fn generate_persona_filter_profile(
 /// Asks the loaded local LLM + optional quick web grounding who the requested person is,
 /// what they are genuinely fond of, how they speak, their workflow rules, tool habits, and
 /// 15 contrastive subtask exemplars, then creates the persona + trained filter in SQLite.
+#[allow(dead_code)]
 pub async fn ask_model_and_forge_persona(
     store: &HerMindStore,
     host: &str,
     port: u16,
     req: ForgeRequest,
+) -> Result<ForgedPersonaOutcome, String> {
+    ask_model_and_forge_persona_live(store, host, port, req, |_| {}).await
+}
+
+/// Live streaming variant forwarding forge phase updates and any model reasoning tokens via `on_think`.
+pub async fn ask_model_and_forge_persona_live(
+    store: &HerMindStore,
+    host: &str,
+    port: u16,
+    req: ForgeRequest,
+    mut on_think: impl FnMut(&str) + Send,
 ) -> Result<ForgedPersonaOutcome, String> {
     let name_trim = req.person_name.trim();
     let feat_trim = req.features.trim();
@@ -597,9 +622,13 @@ pub async fn ask_model_and_forge_persona(
         return Err("Enter a person name or personality features first.".to_string());
     }
 
+    on_think(&format!("--- Forging persona: {} ---\n", if name_trim.is_empty() { "(custom features)" } else { name_trim }));
     let web_client = web::build_client();
     let pre_hits = if !name_trim.is_empty() {
-        web::search_web(&web_client, name_trim, 3).await.unwrap_or_default()
+        on_think(&format!("Pre-grounding live web sources for '{name_trim}'...\n"));
+        let hits = web::search_web(&web_client, name_trim, 3).await.unwrap_or_default();
+        on_think(&format!("Found {} pre-grounding link(s).\n", hits.len()));
+        hits
     } else {
         Vec::new()
     };
@@ -635,7 +664,8 @@ pub async fn ask_model_and_forge_persona(
     );
 
     let llm_client = build_llm_client(85);
-    let bp: PersonaBlueprint = structured_llm_json(
+    on_think("Asking loaded model for blueprint, axioms, voice rules, and study plan...\n");
+    let bp: PersonaBlueprint = structured_llm_json_live(
         &llm_client,
         host,
         port,
@@ -646,13 +676,19 @@ pub async fn ask_model_and_forge_persona(
         760,
         '{',
         '}',
+        &mut on_think,
     )
     .await?;
 
-    let profile = match generate_persona_filter_profile(host, port, &req, &bp, &grounding_block).await {
+    on_think(&format!("\nBuilding contrastive voice filter profile for '{}'...\n", bp.display_name));
+    let profile = match generate_persona_filter_profile_live(host, port, &req, &bp, &grounding_block, &mut on_think).await {
         Ok(p) if !p.subtask_exemplars.is_empty() => p,
-        _ => synthesize_fallback_filter_profile(&bp),
+        _ => {
+            on_think("(Using compact fallback filter profile)\n");
+            synthesize_fallback_filter_profile(&bp)
+        }
     };
+    on_think("Saving identity into SQLite and calibrating filter...\n");
 
     materialize_blueprint_and_filter_into_store(store, &req, bp, profile, &pre_hits)
 }

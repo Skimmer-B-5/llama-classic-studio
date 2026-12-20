@@ -1,6 +1,6 @@
 [package]
 name = "orchord"
-version = "2.7.0"
+version = "2.8.0"
 edition = "2024"
 description = "Orchord — native Rust local LLM studio powered by llama.cpp with multi-theme editorial typography, Hugging Face GGUF discovery, and long-story continuity"
 

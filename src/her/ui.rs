@@ -17,7 +17,7 @@ use crate::her::autotrain::{
 };
 use crate::her::drives::{tick_gauges, DriveGauge, StarterPreset, UserFrictionTracker};
 use crate::her::forge::{
-    ask_model_and_forge_persona, ensure_margaret_thatcher_seeded_once,
+    ask_model_and_forge_persona_live, ensure_margaret_thatcher_seeded_once,
     seed_margaret_thatcher_test_persona, ForgeRequest, ForgedPersonaOutcome,
 };
 use crate::her::memory::{
@@ -30,8 +30,9 @@ use crate::her::policy::{build_state_vec, composite_policy_reward, MacroDrive, P
 use crate::her::reward_net::STATE_DIM;
 use crate::her::runner::{
     build_llm_client, classify_exit_tone, rolling_agreement_ratio, run_one_step_async,
-    spawn_autonomous_runner, split_message_for_pacing, stream_her_chat_turn, AutonomousLogEntry,
-    ChatTurnContextMeta, GlassBoxSnapshot, HerActivityState, RunnerEvent, SharedActivityState,
+    separate_thinking_and_answer, spawn_autonomous_runner, split_message_for_pacing,
+    stream_her_chat_turn, zone1_frozen_prefix, AutonomousLogEntry, ChatTurnContextMeta,
+    GlassBoxSnapshot, HerActivityState, RunnerEvent, SharedActivityState,
 };
 use crate::her::synth;
 use crate::her::tools::{
@@ -39,7 +40,7 @@ use crate::her::tools::{
 };
 use crate::her::web;
 use crate::markdown::render_message_body_styled;
-use crate::server::{extract_think_blocks, ServerStatus};
+use crate::server::ServerStatus;
 use crate::theme;
 use crate::types::OutputRenderMode;
 use egui::{
@@ -120,6 +121,8 @@ pub enum ToolsUiEvent {
 
 #[derive(Debug, Clone)]
 pub enum ForgeUiEvent {
+    ThinkingClear,
+    ThinkingDelta(String),
     Completed {
         outcome: ForgedPersonaOutcome,
         auto_start: bool,
@@ -127,18 +130,78 @@ pub enum ForgeUiEvent {
     Error(String),
 }
 
-#[derive(Debug, Clone)]
-pub struct HerChatMsg {
-    pub is_user: bool,
-    pub is_unsolicited: bool,
+#[derive(Debug, Clone, Default)]
+pub struct HerMsgVersion {
     pub text: String,
+    pub reasoning: String,
     pub tps: Option<f32>,
+    pub ttft_secs: Option<f32>,
+    pub gen_secs: Option<f32>,
     pub prompt_tokens: Option<u32>,
     pub completion_tokens: Option<u32>,
+    pub stop_reason: Option<String>,
     pub filter_badge: Option<String>,
     pub state_vec: Vec<f32>,
     pub reply_proj: Vec<f32>,
     pub ranked_delta: Option<f32>,
+    pub db_id: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HerChatMsg {
+    pub is_user: bool,
+    pub is_unsolicited: bool,
+    pub versions: Vec<HerMsgVersion>,
+    pub active_version: usize,
+}
+
+impl HerChatMsg {
+    pub fn single(is_user: bool, is_unsolicited: bool, text: String, db_id: Option<i64>) -> Self {
+        Self {
+            is_user,
+            is_unsolicited,
+            versions: vec![HerMsgVersion {
+                text,
+                db_id,
+                ..Default::default()
+            }],
+            active_version: 0,
+        }
+    }
+
+    pub fn cur(&self) -> &HerMsgVersion {
+        self.versions
+            .get(self.active_version)
+            .unwrap_or(&self.versions[0])
+    }
+
+    pub fn cur_mut(&mut self) -> &mut HerMsgVersion {
+        let idx = self.active_version.min(self.versions.len().saturating_sub(1));
+        &mut self.versions[idx]
+    }
+
+    pub fn text(&self) -> &str {
+        &self.cur().text
+    }
+}
+
+fn append_capped_thinking(buf: &mut String, chunk: &str) {
+    buf.push_str(chunk);
+    const MAX_CHARS: usize = 12_000;
+    if buf.len() > MAX_CHARS {
+        let mut cut = buf.len() - MAX_CHARS;
+        while cut < buf.len() && !buf.is_char_boundary(cut) {
+            cut += 1;
+        }
+        buf.drain(..cut);
+    }
+}
+
+pub(crate) fn format_her_ctx_fill(used: usize, capacity: u32, estimated: bool) -> String {
+    let cap = capacity.max(1) as usize;
+    let pct = ((used as f64 / cap as f64) * 100.0).min(999.9);
+    let prefix = if estimated { "~" } else { "" };
+    format!("{prefix}{used} / {cap} ({pct:.1}%)")
 }
 
 pub struct HerUiState {
@@ -177,6 +240,12 @@ pub struct HerUiState {
     pub chat_messages: Vec<HerChatMsg>,
     pub chat_input: String,
     pub chat_streaming: bool,
+    pub streaming_msg_idx: Option<usize>,
+    pub editing_msg_idx: Option<usize>,
+    pub editing_msg_draft: String,
+    pub expanded_think_msgs: HashSet<usize>,
+    pub show_system_prompt: bool,
+    pub live_thinking_buf: String,
     pub chat_abort: Option<tokio::task::AbortHandle>,
     pub chat_cancel: Option<crate::server::StreamCancelHandle>,
     pub current_focus: Option<String>,
@@ -323,6 +392,12 @@ impl HerUiState {
             chat_messages: Vec::new(),
             chat_input: String::new(),
             chat_streaming: false,
+            streaming_msg_idx: None,
+            editing_msg_idx: None,
+            editing_msg_draft: String::new(),
+            expanded_think_msgs: HashSet::new(),
+            show_system_prompt: false,
+            live_thinking_buf: String::new(),
             chat_abort: None,
             chat_cancel: None,
             current_focus: None,
@@ -391,7 +466,7 @@ impl HerUiState {
             glass_box: None,
             pending_repair_note: None,
             agreement_samples: Vec::new(),
-            natural_pacing_enabled: true,
+            natural_pacing_enabled: false,
             paced_beats_queue: Vec::new(),
             live_activity_label: "idle".to_string(),
             friction_tracker: UserFrictionTracker::default(),
@@ -443,6 +518,7 @@ impl HerUiState {
         }
         self.loop_running = false;
         self.chat_streaming = false;
+        self.streaming_msg_idx = None;
         self.bootstrap_running = false;
         self.autotrain_running = false;
         self.autotrain_paused = false;
@@ -456,6 +532,7 @@ impl HerUiState {
             h.abort();
         }
         self.chat_streaming = false;
+        self.streaming_msg_idx = None;
         self.preempt_flag.store(false, Ordering::Release);
         self.paced_beats_queue.clear();
     }
@@ -588,14 +665,13 @@ impl HerUiState {
                     self.chat_messages.push(HerChatMsg {
                         is_user: false,
                         is_unsolicited: true,
-                        text: msg,
-                        tps: None,
-                        prompt_tokens: None,
-                        completion_tokens: None,
-                        filter_badge: None,
-                        state_vec: sv,
-                        reply_proj: proj,
-                        ranked_delta: None,
+                        versions: vec![HerMsgVersion {
+                            text: msg,
+                            state_vec: sv,
+                            reply_proj: proj,
+                            ..Default::default()
+                        }],
+                        active_version: 0,
                     });
                     need_refresh = true;
                     ctx.request_repaint();
@@ -628,13 +704,32 @@ impl HerUiState {
                     score,
                     candidate_count,
                 } => {
-                    if let Some(last) = self.chat_messages.last_mut()
-                        && !last.is_user
+                    let target_idx = self
+                        .streaming_msg_idx
+                        .or_else(|| self.chat_messages.len().checked_sub(1));
+                    if let Some(ti) = target_idx
+                        && let Some(msg) = self.chat_messages.get_mut(ti)
+                        && !msg.is_user
                     {
-                        last.filter_badge = Some(format!(
+                        msg.cur_mut().filter_badge = Some(format!(
                             "Filter: {} ({} drafts, {:+.2})",
                             chosen_stance, candidate_count, score
                         ));
+                    }
+                    ctx.request_repaint();
+                }
+                RunnerEvent::ChatReasoningDelta(tok) => {
+                    if !self.chat_streaming {
+                        continue;
+                    }
+                    let target_idx = self
+                        .streaming_msg_idx
+                        .or_else(|| self.chat_messages.len().checked_sub(1));
+                    if let Some(ti) = target_idx
+                        && let Some(msg) = self.chat_messages.get_mut(ti)
+                        && !msg.is_user
+                    {
+                        msg.cur_mut().reasoning.push_str(&tok);
                     }
                     ctx.request_repaint();
                 }
@@ -642,48 +737,77 @@ impl HerUiState {
                     if !self.chat_streaming {
                         continue;
                     }
-                    if let Some(last) = self.chat_messages.last_mut()
-                        && !last.is_user
+                    let target_idx = self
+                        .streaming_msg_idx
+                        .or_else(|| self.chat_messages.len().checked_sub(1));
+                    if let Some(ti) = target_idx
+                        && let Some(msg) = self.chat_messages.get_mut(ti)
+                        && !msg.is_user
                     {
-                        last.text.push_str(&tok);
+                        msg.cur_mut().text.push_str(&tok);
                     }
                     ctx.request_repaint();
                 }
                 RunnerEvent::ChatDone {
                     tps,
+                    ttft_secs,
+                    gen_secs,
+                    stop_reason,
                     prompt_tokens,
                     completion_tokens,
+                    user_db_id,
+                    assistant_db_id,
                     state_vec,
                     reply_proj,
                 } => {
                     if !self.chat_streaming {
                         continue;
                     }
-                    if let Some(last) = self.chat_messages.last_mut()
-                        && !last.is_user
-                    {
-                        last.tps = tps;
-                        last.prompt_tokens = prompt_tokens;
-                        last.completion_tokens = completion_tokens;
-                        last.state_vec = state_vec;
-                        last.reply_proj = reply_proj;
-                        if self.natural_pacing_enabled {
-                            let beats = split_message_for_pacing(&last.text);
-                            if beats.len() >= 2 {
-                                last.text = beats[0].clone();
-                                let now_i = std::time::Instant::now();
-                                self.paced_beats_queue.clear();
-                                for (idx, chunk) in beats.into_iter().skip(1).enumerate() {
-                                    self.paced_beats_queue.push(PacedBeat {
-                                        deliver_at: now_i
-                                            + std::time::Duration::from_millis(550 * (idx as u64 + 1)),
-                                        chunk,
-                                    });
+                    let target_idx = self
+                        .streaming_msg_idx
+                        .or_else(|| self.chat_messages.len().checked_sub(1));
+                    if let Some(ti) = target_idx {
+                        if let Some(uid) = user_db_id
+                            && ti > 0
+                            && let Some(um) = self.chat_messages.get_mut(ti - 1)
+                            && um.is_user
+                        {
+                            um.cur_mut().db_id = Some(uid);
+                        }
+                        if let Some(msg) = self.chat_messages.get_mut(ti)
+                            && !msg.is_user
+                        {
+                            let v = msg.cur_mut();
+                            v.tps = tps;
+                            v.ttft_secs = ttft_secs;
+                            v.gen_secs = Some(gen_secs);
+                            v.stop_reason = stop_reason;
+                            v.prompt_tokens = prompt_tokens;
+                            v.completion_tokens = completion_tokens;
+                            if let Some(aid) = assistant_db_id {
+                                v.db_id = Some(aid);
+                            }
+                            v.state_vec = state_vec;
+                            v.reply_proj = reply_proj;
+                            if self.natural_pacing_enabled {
+                                let beats = split_message_for_pacing(&v.text);
+                                if beats.len() >= 2 {
+                                    v.text = beats[0].clone();
+                                    let now_i = std::time::Instant::now();
+                                    self.paced_beats_queue.clear();
+                                    for (idx, chunk) in beats.into_iter().skip(1).enumerate() {
+                                        self.paced_beats_queue.push(PacedBeat {
+                                            deliver_at: now_i
+                                                + std::time::Duration::from_millis(550 * (idx as u64 + 1)),
+                                            chunk,
+                                        });
+                                    }
                                 }
                             }
                         }
                     }
                     self.chat_streaming = false;
+                    self.streaming_msg_idx = None;
                     self.chat_abort = None;
                     self.chat_cancel = None;
                     self.preempt_flag.store(false, Ordering::Release);
@@ -692,13 +816,18 @@ impl HerUiState {
                 }
                 RunnerEvent::Error(err) => {
                     if self.chat_streaming {
-                        if let Some(last) = self.chat_messages.last_mut()
-                            && !last.is_user
-                            && last.text.is_empty()
+                        let target_idx = self
+                            .streaming_msg_idx
+                            .or_else(|| self.chat_messages.len().checked_sub(1));
+                        if let Some(ti) = target_idx
+                            && let Some(msg) = self.chat_messages.get_mut(ti)
+                            && !msg.is_user
+                            && msg.text().is_empty()
                         {
-                            last.text = format!("[Model message error: {err}]");
+                            msg.cur_mut().text = format!("[Model message error: {err}]");
                         }
                         self.chat_streaming = false;
+                        self.streaming_msg_idx = None;
                         self.chat_abort = None;
                         self.chat_cancel = None;
                         self.preempt_flag.store(false, Ordering::Release);
@@ -746,6 +875,14 @@ impl HerUiState {
 
         while let Ok(ev) = self.autotrain_rx.try_recv() {
             match ev {
+                AutoTrainEvent::ThinkingClear => {
+                    self.live_thinking_buf.clear();
+                    ctx.request_repaint();
+                }
+                AutoTrainEvent::ThinkingDelta(chunk) => {
+                    append_capped_thinking(&mut self.live_thinking_buf, &chunk);
+                    ctx.request_repaint();
+                }
                 AutoTrainEvent::Progress(p) => {
                     if p.cycles_completed != self.autotrain_progress.cycles_completed
                         || p.urls_read != self.autotrain_progress.urls_read
@@ -845,6 +982,14 @@ impl HerUiState {
 
         while let Ok(fev) = self.forge_rx.try_recv() {
             match fev {
+                ForgeUiEvent::ThinkingClear => {
+                    self.live_thinking_buf.clear();
+                    ctx.request_repaint();
+                }
+                ForgeUiEvent::ThinkingDelta(chunk) => {
+                    append_capped_thinking(&mut self.live_thinking_buf, &chunk);
+                    ctx.request_repaint();
+                }
                 ForgeUiEvent::Completed {
                     outcome,
                     auto_start,
@@ -971,10 +1116,11 @@ pub fn render_her_view(
                 if let Some(last) = state.chat_messages.last_mut()
                     && !last.is_user
                 {
-                    if !last.text.is_empty() {
-                        last.text.push_str("\n\n");
+                    let v = last.cur_mut();
+                    if !v.text.is_empty() {
+                        v.text.push_str("\n\n");
                     }
-                    last.text.push_str(&beat.chunk);
+                    v.text.push_str(&beat.chunk);
                 }
             } else {
                 break;
@@ -1397,10 +1543,11 @@ fn render_live_and_chat(
                         if let Some(last) = state.chat_messages.last_mut()
                             && !last.is_user
                         {
-                            if !last.text.is_empty() {
-                                last.text.push_str("\n\n");
+                            let v = last.cur_mut();
+                            if !v.text.is_empty() {
+                                v.text.push_str("\n\n");
                             }
-                            last.text.push_str(&beat.chunk);
+                            v.text.push_str(&beat.chunk);
                         }
                     }
                 }
@@ -1431,7 +1578,7 @@ fn render_live_and_chat(
                     if let Some(last_u) = state.chat_messages.last()
                         && last_u.is_user
                     {
-                        let retry_text = last_u.text.clone();
+                        let retry_text = last_u.text().to_string();
                         state.chat_messages.pop();
                         state.chat_input = retry_text;
                     }
@@ -1650,11 +1797,83 @@ fn render_chat_column(
                 )
                 .on_hover_text("Deterministic 4-scalar mind state: Energy · Trust · Irritation · Topic Fatigue.");
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let lbl = if state.show_system_prompt {
+                    "Hide Prompt"
+                } else {
+                    "System Prompt"
+                };
+                if theme::outline_button_sized(ui, lbl, [104.0, 22.0])
+                    .on_hover_text("Inspect or copy the persistent Zone 1 system prompt compiled from model knowledge and pre-grounding.")
+                    .clicked()
+                {
+                    state.show_system_prompt = !state.show_system_prompt;
+                }
+            });
         });
+
+        if state.show_system_prompt
+            && let Some(pr) = state.active_persona()
+        {
+            let sys_prompt = zone1_frozen_prefix(&pr.name, &state.main_memories);
+            ui.add_space(4.0);
+            Frame::new()
+                .fill(p.bg_input)
+                .stroke(Stroke::new(1.0, p.border_subtle))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.set_max_width((inner_col_w - 16.0).max(160.0));
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Persistent Zone 1 System Prompt")
+                                .font(theme::display_font(11.5))
+                                .color(p.accent_blue_pill_fg),
+                        );
+                        if theme::outline_button_sized(ui, "Copy", [52.0, 20.0])
+                            .on_hover_text("Copy the persistent persona system prompt to clipboard.")
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(sys_prompt.clone());
+                            state.status_banner = Some("Copied persistent system prompt.".into());
+                        }
+                    });
+                    ScrollArea::vertical()
+                        .id_salt(("her_sys_prompt_scroll", pid))
+                        .max_height(110.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&sys_prompt)
+                                        .font(theme::stats_font(10.5))
+                                        .color(p.text_secondary),
+                                )
+                                .wrap(),
+                            );
+                        });
+                });
+        }
         ui.add_space(6.0);
 
-        let chat_h = (ui.available_height() - 78.0).max(200.0);
+        // Reserve room cleanly for composer (54), quick action row (26), and metrics strip (36).
+        let reserve_h = if state.show_system_prompt { 150.0 } else { 142.0 };
+        let chat_h = (ui.available_height() - reserve_h).max(160.0);
         let mut online_feedback: Option<(usize, f32)> = None;
+        let mut delete_idx: Option<usize> = None;
+        let mut save_edit: Option<(usize, String)> = None;
+        let mut regen_idx: Option<usize> = None;
+        let mut continue_idx: Option<usize> = None;
+        let mut switch_ver: Option<(usize, isize)> = None;
+        let mut toggle_think: Option<usize> = None;
+        let mut cancel_edit = false;
+        let mut start_edit: Option<(usize, String)> = None;
+        let mut copy_msg: Option<String> = None;
+        let total_msgs = state.chat_messages.len();
+        let persona_label = state
+            .active_persona()
+            .map(|pr| pr.name.clone())
+            .unwrap_or_else(|| "Her".to_string());
+
         ScrollArea::vertical()
             .id_salt(("her_chat_feed", pid))
             .max_height(chat_h)
@@ -1668,7 +1887,14 @@ fn render_chat_column(
                             .color(p.text_muted),
                     );
                 }
+                let chat_streaming_now = state.chat_streaming;
+                let streaming_idx_now = state.streaming_msg_idx;
+                let show_filter_pill = state.show_filter_debug_pill;
                 for (i, msg) in state.chat_messages.iter().enumerate() {
+                    let cur = msg.cur();
+                    let is_this_streaming =
+                        chat_streaming_now && streaming_idx_now == Some(i);
+                    let is_editing = state.editing_msg_idx == Some(i);
                     let frame = if msg.is_user {
                         Frame::new()
                             .fill(p.bg_panel)
@@ -1679,16 +1905,14 @@ fn render_chat_column(
                         theme::ai_surface_frame()
                     };
                     frame.show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.set_max_width((inner_col_w - 22.0).max(180.0));
+                        ui.horizontal_wrapped(|ui| {
                             let who = if msg.is_user {
                                 "You"
                             } else if msg.is_unsolicited {
                                 "Her (Reached Out)"
                             } else {
-                                state
-                                    .active_persona()
-                                    .map(|pr| pr.name.as_str())
-                                    .unwrap_or("Her")
+                                persona_label.as_str()
                             };
                             ui.label(
                                 RichText::new(who)
@@ -1701,13 +1925,13 @@ fn render_chat_column(
                             );
                             if !msg.is_user {
                                 let mut parts = Vec::new();
-                                if let Some(pt) = msg.prompt_tokens {
+                                if let Some(pt) = cur.prompt_tokens {
                                     parts.push(format!("{pt} in"));
                                 }
-                                if let Some(ct) = msg.completion_tokens {
+                                if let Some(ct) = cur.completion_tokens {
                                     parts.push(format!("{ct} out"));
                                 }
-                                if let Some(tps) = msg.tps {
+                                if let Some(tps) = cur.tps {
                                     parts.push(format!("{tps:.1} tok/s"));
                                 }
                                 if !parts.is_empty() {
@@ -1721,8 +1945,8 @@ fn render_chat_column(
                                     );
                                 }
                             }
-                            if state.show_filter_debug_pill
-                                && let Some(ref fbadge) = msg.filter_badge
+                            if show_filter_pill
+                                && let Some(ref fbadge) = cur.filter_badge
                             {
                                 theme::pill_badge(
                                     ui,
@@ -1731,7 +1955,33 @@ fn render_chat_column(
                                     p.accent_purple_fg,
                                 );
                             }
-                            if !msg.is_user && (!msg.reply_proj.is_empty() || msg.is_unsolicited) {
+                            if msg.versions.len() > 1 {
+                                let prev_on = msg.active_version > 0 && !is_this_streaming;
+                                ui.add_enabled_ui(prev_on, |ui| {
+                                    if theme::outline_button_sized(ui, "<", [22.0, 20.0])
+                                        .on_hover_text("Previous version")
+                                        .clicked()
+                                    {
+                                        switch_ver = Some((i, -1));
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(format!("{}/{}", msg.active_version + 1, msg.versions.len()))
+                                        .font(theme::stats_font(10.5))
+                                        .color(p.text_muted),
+                                );
+                                let next_on =
+                                    msg.active_version + 1 < msg.versions.len() && !is_this_streaming;
+                                ui.add_enabled_ui(next_on, |ui| {
+                                    if theme::outline_button_sized(ui, ">", [22.0, 20.0])
+                                        .on_hover_text("Next version")
+                                        .clicked()
+                                    {
+                                        switch_ver = Some((i, 1));
+                                    }
+                                });
+                            }
+                            if !msg.is_user && (!cur.reply_proj.is_empty() || msg.is_unsolicited) {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let (pos_lbl, neg_lbl) = if msg.is_unsolicited {
                                         ("Glad", "Meh")
@@ -1753,7 +2003,7 @@ fn render_chat_column(
                                     if theme::green_outline_button(ui, pos_lbl).clicked() {
                                         online_feedback = Some((i, 1.0));
                                     }
-                                    if let Some(r) = msg.ranked_delta {
+                                    if let Some(r) = cur.ranked_delta {
                                         let badge_txt = match (msg.is_unsolicited, r > 0.0) {
                                             (true, true) => "Rated Glad",
                                             (true, false) => "Rated Meh",
@@ -1770,24 +2020,231 @@ fn render_chat_column(
                                 });
                             }
                         });
-                        let (_, stripped) = extract_think_blocks(&msg.text, None);
-                        let shown = if stripped.trim().is_empty() {
-                            &msg.text
-                        } else {
-                            &stripped
-                        };
-                        render_message_body_styled(
-                            ui,
-                            shown,
-                            OutputRenderMode::Markdown,
-                            false,
-                            &format!("her_chat_m_{i}"),
-                            !msg.is_user,
+
+                        // Live collapsible Thinking block inside assistant bubbles
+                        let (embedded_think, stripped) = separate_thinking_and_answer(
+                            &cur.text,
+                            if cur.reasoning.trim().is_empty() {
+                                None
+                            } else {
+                                Some(cur.reasoning.as_str())
+                            },
                         );
+                        if !msg.is_user
+                            && (embedded_think.is_some()
+                                || (is_this_streaming && stripped.trim().is_empty()))
+                        {
+                            let think_txt = embedded_think.unwrap_or_default();
+                            let auto_open = is_this_streaming && stripped.trim().is_empty();
+                            let is_open =
+                                auto_open || state.expanded_think_msgs.contains(&i);
+                            ui.add_space(3.0);
+                            Frame::new()
+                                .fill(p.bg_input)
+                                .stroke(Stroke::new(1.0, p.border_subtle))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(6.0)
+                                .show(ui, |ui| {
+                                    ui.set_max_width((inner_col_w - 38.0).max(160.0));
+                                    let hdr = if is_this_streaming && stripped.trim().is_empty() {
+                                        format!(
+                                            "{} Thinking... ({} chars)",
+                                            if is_open { "v" } else { ">" },
+                                            think_txt.len()
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} Thinking ({} chars)",
+                                            if is_open { "v" } else { ">" },
+                                            think_txt.len()
+                                        )
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(hdr)
+                                                    .font(theme::stats_font(10.5))
+                                                    .color(p.accent_blue_pill_fg),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        toggle_think = Some(i);
+                                    }
+                                    if is_open {
+                                        ScrollArea::vertical()
+                                            .id_salt(("her_msg_think", pid, i))
+                                            .max_height(130.0)
+                                            .stick_to_bottom(is_this_streaming)
+                                            .show(ui, |ui| {
+                                                let shown_t = if think_txt.trim().is_empty() {
+                                                    "Waiting for first thought token..."
+                                                } else {
+                                                    think_txt.trim()
+                                                };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(shown_t)
+                                                            .font(theme::stats_font(10.5))
+                                                            .color(p.text_muted),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            });
+                                    }
+                                });
+                        }
+
+                        if is_editing {
+                            ui.add_space(4.0);
+                            let edit_w = (inner_col_w - 30.0).max(160.0);
+                            ui.add(
+                                egui::TextEdit::multiline(&mut state.editing_msg_draft)
+                                    .desired_width(edit_w)
+                                    .desired_rows(3),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if theme::primary_blue_button(ui, "Save").clicked() {
+                                    save_edit = Some((i, state.editing_msg_draft.clone()));
+                                }
+                                if theme::outline_button_sized(ui, "Cancel", [62.0, 22.0]).clicked() {
+                                    cancel_edit = true;
+                                }
+                            });
+                        } else {
+                            let shown = if !stripped.trim().is_empty() {
+                                stripped.as_str()
+                            } else if is_this_streaming {
+                                ""
+                            } else {
+                                cur.text.as_str()
+                            };
+                            if !shown.is_empty() {
+                                render_message_body_styled(
+                                    ui,
+                                    shown,
+                                    OutputRenderMode::Markdown,
+                                    false,
+                                    &format!("her_chat_m_{i}_{}", msg.active_version),
+                                    !msg.is_user,
+                                );
+                            } else if is_this_streaming && cur.reasoning.trim().is_empty() {
+                                ui.label(
+                                    RichText::new("Generating...")
+                                        .font(theme::stats_font(11.0))
+                                        .color(p.text_muted),
+                                );
+                            }
+                        }
+
+                        // Main-chat parity per-message action row
+                        if !is_editing && !is_this_streaming {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if theme::outline_button_sized(ui, "Copy", [44.0, 20.0])
+                                    .on_hover_text("Copy message text to clipboard.")
+                                    .clicked()
+                                {
+                                    copy_msg = Some(cur.text.clone());
+                                }
+                                if theme::outline_button_sized(ui, "Edit", [40.0, 20.0])
+                                    .on_hover_text("Edit this message inline and update SQLite chat memory.")
+                                    .clicked()
+                                {
+                                    start_edit = Some((i, cur.text.clone()));
+                                }
+                                if !msg.is_user && !chat_streaming_now && srv_status == ServerStatus::Ready {
+                                    if theme::outline_button_sized(ui, "Regenerate", [78.0, 20.0])
+                                        .on_hover_text("Generate a new version of this reply while preserving previous versions (< 1/2 >).")
+                                        .clicked()
+                                    {
+                                        regen_idx = Some(i);
+                                    }
+                                    if i + 1 == total_msgs
+                                        && theme::outline_button_sized(ui, "Continue", [64.0, 20.0])
+                                            .on_hover_text("Continue generating seamlessly from the end of this reply.")
+                                            .clicked()
+                                    {
+                                        continue_idx = Some(i);
+                                    }
+                                }
+                                if !chat_streaming_now
+                                    && theme::tinted_outline_button_sized(
+                                        ui,
+                                        "Delete",
+                                        p.accent_red_bg,
+                                        p.accent_red,
+                                        p.accent_red,
+                                        [50.0, 20.0],
+                                    )
+                                    .on_hover_text("Remove this message from the chat view and SQLite memory.")
+                                    .clicked()
+                                {
+                                    delete_idx = Some(i);
+                                }
+                            });
+                        }
                     });
                     ui.add_space(6.0);
                 }
             });
+
+        if let Some(ti) = toggle_think {
+            if state.expanded_think_msgs.contains(&ti) {
+                state.expanded_think_msgs.remove(&ti);
+            } else {
+                state.expanded_think_msgs.insert(ti);
+            }
+        }
+        if cancel_edit {
+            state.editing_msg_idx = None;
+            state.editing_msg_draft.clear();
+        }
+        if let Some((ei, txt)) = start_edit {
+            state.editing_msg_idx = Some(ei);
+            state.editing_msg_draft = txt;
+        }
+        if let Some(txt) = copy_msg {
+            ui.ctx().copy_text(txt);
+            state.status_banner = Some("Copied message.".into());
+        }
+
+        if let Some((idx, dir)) = switch_ver
+            && let Some(msg) = state.chat_messages.get_mut(idx)
+        {
+            let next = (msg.active_version as isize + dir)
+                .clamp(0, msg.versions.len().saturating_sub(1) as isize) as usize;
+            msg.active_version = next;
+        }
+
+        if let Some((idx, new_txt)) = save_edit
+            && let Some(msg) = state.chat_messages.get_mut(idx)
+        {
+            let clean = new_txt.trim().to_string();
+            let db_id = msg.cur().db_id;
+            msg.cur_mut().text = clean.clone();
+            if let (Some(store), Some(id)) = (&state.store, db_id) {
+                let _ = store.update_additional_memory_content(id, &clean);
+            }
+            state.editing_msg_idx = None;
+            state.editing_msg_draft.clear();
+            state.status_banner = Some("Updated message.".into());
+        }
+
+        if let Some(idx) = delete_idx
+            && idx < state.chat_messages.len()
+        {
+            let db_id = state.chat_messages[idx].cur().db_id;
+            if let (Some(store), Some(id)) = (&state.store, db_id) {
+                let _ = store.delete_additional_memory(id);
+            }
+            state.chat_messages.remove(idx);
+            state.editing_msg_idx = None;
+            state.status_banner = Some("Deleted message.".into());
+        }
 
         if let Some((idx, delta)) = online_feedback
             && let (Some(store), Some(mut persona)) =
@@ -1797,21 +2254,24 @@ fn render_chat_column(
                 state
                     .chat_messages
                     .get(idx - 1)
-                    .map(|m| m.text.clone())
+                    .map(|m| m.text().to_string())
                     .unwrap_or_default()
             } else {
                 String::new()
             };
             if let Some(msg) = state.chat_messages.get_mut(idx)
-                && msg.state_vec.len() == STATE_DIM
+                && msg.cur().state_vec.len() == STATE_DIM
             {
                 let mut sv = [0.0_f32; STATE_DIM];
-                sv.copy_from_slice(&msg.state_vec);
+                sv.copy_from_slice(&msg.cur().state_vec);
+                let msg_text = msg.cur().text.clone();
+                let reply_proj = msg.cur().reply_proj.clone();
+                let is_unsol = msg.is_unsolicited;
                 let mut rng = SplitMix64::new(now_unix_secs() as u64 ^ (pid as u64));
                 let ai_anchor = String::from(
                     "As an AI language model, here are several balanced objective points to consider.",
                 );
-                let src_tag = if msg.is_unsolicited {
+                let src_tag = if is_unsol {
                     if delta > 0.0 { "human_init_glad" } else { "human_init_meh" }
                 } else if delta > 0.0 {
                     "human_chat_good"
@@ -1823,7 +2283,7 @@ fn render_chat_column(
                         store,
                         pid,
                         &sv,
-                        &msg.text,
+                        &msg_text,
                         &[ai_anchor],
                         MacroDrive::ContactUser as usize,
                         src_tag,
@@ -1840,14 +2300,14 @@ fn render_chat_column(
                         pid,
                         &sv,
                         &target_anchor,
-                        &[msg.text.clone()],
+                        &[msg_text.clone()],
                         MacroDrive::ContactUser as usize,
                         src_tag,
                         &mut rng,
                     );
-                    let fk = if msg.is_unsolicited { "meh" } else { "off" };
-                    let _ = store.record_failure_case(pid, &prev_user_ctx, &msg.text, fk);
-                    if !msg.is_unsolicited {
+                    let fk = if is_unsol { "meh" } else { "off" };
+                    let _ = store.record_failure_case(pid, &prev_user_ctx, &msg_text, fk);
+                    if !is_unsol {
                         state.pending_repair_note = Some(
                             "Previous reply felt off-tone/cliché — stay grounded in lived voice and avoid generic helper phrasing.".to_string(),
                         );
@@ -1855,9 +2315,9 @@ fn render_chat_column(
                 }
                 persona.mind_state.apply_feedback(delta > 0.0);
                 let _ = store.save_mind_state(pid, &persona.mind_state);
-                if msg.is_unsolicited {
-                    let r_bt = if !msg.reply_proj.is_empty() {
-                        persona.charnet.reward_net.score(&sv, &msg.reply_proj)
+                if is_unsol {
+                    let r_bt = if !reply_proj.is_empty() {
+                        persona.charnet.reward_net.score(&sv, &reply_proj)
                     } else {
                         0.0
                     };
@@ -1871,14 +2331,14 @@ fn render_chat_column(
                     );
                     let _ = store.save_persona_state(pid, None, &persona.gauges, &persona.charnet);
                 }
-                msg.ranked_delta = Some(delta);
+                msg.cur_mut().ranked_delta = Some(delta);
                 let rollback_alert = store
                     .record_feedback_and_check_rollback(pid, delta > 0.0)
                     .ok()
                     .flatten();
                 state.status_banner = Some(if let Some(alert) = rollback_alert {
                     alert
-                } else if msg.is_unsolicited {
+                } else if is_unsol {
                     if delta > 0.0 {
                         "Glad (+): reinforced unsolicited initiation drive & filter".to_string()
                     } else {
@@ -1893,7 +2353,48 @@ fn render_chat_column(
             }
         }
 
-        ui.add_space(8.0);
+        // Bottom quick actions when idle + last msg is assistant
+        ui.add_space(4.0);
+        if !state.chat_streaming
+            && srv_status == ServerStatus::Ready
+            && state.chat_messages.last().is_some_and(|m| !m.is_user)
+        {
+            let last_i = state.chat_messages.len() - 1;
+            ui.horizontal_wrapped(|ui| {
+                if theme::outline_button_sized(ui, "Regenerate", [84.0, 22.0])
+                    .on_hover_text("Roll back the last reply in SQLite and generate a fresh version (< 1/2 >).")
+                    .clicked()
+                {
+                    regen_idx = Some(last_i);
+                }
+                if theme::outline_button_sized(ui, "Continue", [72.0, 22.0])
+                    .on_hover_text("Continue generating seamlessly from the end of the last reply.")
+                    .clicked()
+                {
+                    continue_idx = Some(last_i);
+                }
+                if theme::outline_button_sized(ui, "Undo & Retry", [88.0, 22.0])
+                    .on_hover_text("Remove the last turn from memory and restore your message to the input box.")
+                    .clicked()
+                    && let Some(ref store) = state.store
+                {
+                    let _ = store.rollback_last_turn(pid);
+                    if state.chat_messages.last().is_some_and(|m| !m.is_user) {
+                        state.chat_messages.pop();
+                    }
+                    if let Some(last_u) = state.chat_messages.last()
+                        && last_u.is_user
+                    {
+                        let retry_text = last_u.text().to_string();
+                        state.chat_messages.pop();
+                        state.chat_input = retry_text;
+                    }
+                    state.refresh_selected();
+                }
+            });
+            ui.add_space(4.0);
+        }
+
         let mut send = false;
         ui.horizontal(|ui| {
             let w = (ui.available_width() - 88.0).max(120.0);
@@ -1956,93 +2457,216 @@ fn render_chat_column(
             }
         });
 
-        if send {
+        // Bottom metrics strip matching Main Chat (ttft, gen t, tok/s, stop reason, tokens, ctx fill)
+        ui.add_space(4.0);
+        let last_ai = state
+            .chat_messages
+            .iter()
+            .rev()
+            .find(|m| !m.is_user)
+            .map(|m| m.cur());
+        let z1_len = state
+            .active_persona()
+            .map(|pr| zone1_frozen_prefix(&pr.name, &state.main_memories).len())
+            .unwrap_or(0);
+        let est_total_toks = (z1_len
+            + state
+                .chat_messages
+                .iter()
+                .map(|m| m.text().len() + 16)
+                .sum::<usize>())
+            .div_ceil(4);
+        let (ctx_used, is_est) = match last_ai.and_then(|v| {
+            v.prompt_tokens
+                .map(|pt| pt as usize + v.completion_tokens.unwrap_or(0) as usize)
+        }) {
+            Some(exact) => (exact, false),
+            None => (est_total_toks, true),
+        };
+        let metric_items = [
+            (
+                "ttft:",
+                last_ai
+                    .and_then(|v| v.ttft_secs)
+                    .map(|s| format!("{s:.2}s"))
+                    .unwrap_or_else(|| "-".into()),
+            ),
+            (
+                "gen t:",
+                last_ai
+                    .and_then(|v| v.gen_secs)
+                    .map(|s| format!("{s:.2}s"))
+                    .unwrap_or_else(|| "-".into()),
+            ),
+            (
+                "speed:",
+                last_ai
+                    .and_then(|v| v.tps)
+                    .map(|s| format!("{s:.2} tok/s"))
+                    .unwrap_or_else(|| "-".into()),
+            ),
+            (
+                "stop:",
+                last_ai
+                    .and_then(|v| v.stop_reason.clone())
+                    .unwrap_or_else(|| "-".into()),
+            ),
+            (
+                "in / out:",
+                format!(
+                    "{} / {}",
+                    last_ai
+                        .and_then(|v| v.prompt_tokens)
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                    last_ai
+                        .and_then(|v| v.completion_tokens)
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                ),
+            ),
+            (
+                "ctx filled:",
+                format_her_ctx_fill(ctx_used, active_n_ctx.max(2048), is_est),
+            ),
+        ];
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            for (k, v) in metric_items {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.label(
+                        RichText::new(k)
+                            .font(theme::stats_font(10.0))
+                            .color(p.text_muted),
+                    );
+                    ui.label(
+                        RichText::new(v)
+                            .font(theme::stats_font(10.5))
+                            .color(p.text_secondary),
+                    );
+                });
+            }
+        });
+
+        // Dispatch Regenerate / Continue / Send cleanly
+        let mut launch: Option<(usize, Vec<(bool, String)>, String, Option<String>, Option<i64>)> =
+            None;
+
+        if let Some(idx) = regen_idx
+            && let Some(store) = state.store.clone()
+        {
+            if let Some((u_idx, u_txt)) = state.chat_messages[..idx]
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, m)| m.is_user)
+                .map(|(ui_, m)| (ui_, m.text().to_string()))
+            {
+                let hist: Vec<(bool, String)> = state.chat_messages[..u_idx]
+                    .iter()
+                    .map(|m| (m.is_user, m.text().to_string()))
+                    .collect();
+                if idx + 1 == state.chat_messages.len() {
+                    let _ = store.rollback_last_turn(pid);
+                }
+                if let Some(msg) = state.chat_messages.get_mut(idx) {
+                    msg.versions.push(HerMsgVersion::default());
+                    msg.active_version = msg.versions.len() - 1;
+                }
+                launch = Some((idx, hist, u_txt, None, None));
+            }
+        } else if let Some(idx) = continue_idx
+            && let Some(msg) = state.chat_messages.get(idx)
+        {
+            let prefix = msg.text().to_string();
+            let db_id = msg.cur().db_id;
+            let hist: Vec<(bool, String)> = state.chat_messages[..=idx]
+                .iter()
+                .map(|m| (m.is_user, m.text().to_string()))
+                .collect();
+            launch = Some((idx, hist, String::new(), Some(prefix), db_id));
+        } else if send {
             let user_text = state.chat_input.trim().to_string();
             state.chat_input.clear();
-            state.preempt_flag.store(true, Ordering::Release);
             let hist: Vec<(bool, String)> = state
                 .chat_messages
                 .iter()
-                .map(|m| (m.is_user, m.text.clone()))
+                .map(|m| (m.is_user, m.text().to_string()))
                 .collect();
-            state.chat_messages.push(HerChatMsg {
-                is_user: true,
-                is_unsolicited: false,
-                text: user_text.clone(),
-                tps: None,
-                prompt_tokens: None,
-                completion_tokens: None,
-                filter_badge: None,
-                state_vec: Vec::new(),
-                reply_proj: Vec::new(),
-                ranked_delta: None,
-            });
-            state.chat_messages.push(HerChatMsg {
-                is_user: false,
-                is_unsolicited: false,
-                text: String::new(),
-                tps: None,
-                prompt_tokens: None,
-                completion_tokens: None,
-                filter_badge: None,
-                state_vec: Vec::new(),
-                reply_proj: Vec::new(),
-                ranked_delta: None,
-            });
-            if let Some(store) = state.store.clone() {
-                state.paced_beats_queue.clear();
+            state
+                .chat_messages
+                .push(HerChatMsg::single(true, false, user_text.clone(), None));
+            state
+                .chat_messages
+                .push(HerChatMsg::single(false, false, String::new(), None));
+            let ai_idx = state.chat_messages.len() - 1;
+            launch = Some((ai_idx, hist, user_text, None, None));
+        }
+
+        if let Some((ai_idx, hist, user_text, continue_prefix, continue_db_id)) = launch
+            && let Some(store) = state.store.clone()
+        {
+            state.preempt_flag.store(true, Ordering::Release);
+            state.paced_beats_queue.clear();
+            let friction_signals = if continue_prefix.is_none() && !user_text.is_empty() {
                 let u_emb = store.embed(&user_text);
                 let u_words = user_text.split_whitespace().count();
                 let prev_reply = state
                     .chat_messages
                     .iter()
                     .rev()
-                    .find(|m| !m.is_user && !m.text.is_empty())
-                    .map(|m| m.text.as_str())
+                    .find(|m| !m.is_user && !m.text().is_empty())
+                    .map(|m| m.text())
                     .unwrap_or("");
                 let is_tense = classify_exit_tone(&user_text, prev_reply) == "tense";
-                let friction_signals = state.friction_tracker.observe_turn(
+                state.friction_tracker.observe_turn(
                     now_unix_secs(),
                     u_words,
                     &u_emb,
                     is_tense,
-                );
-                let interrupted = {
-                    let act = state.shared_activity.lock();
-                    if act.is_busy() {
-                        Some(act.label())
-                    } else {
-                        None
-                    }
-                };
-                let ctx_meta = ChatTurnContextMeta {
-                    loaded_model_name: loaded_model_name.to_string(),
-                    active_n_ctx: active_n_ctx.max(2048),
-                    persona_filter_enabled: state.persona_filter_enabled,
-                    manual_live_lookup: state.manual_live_lookup,
-                    pending_repair_note: state.pending_repair_note.clone(),
-                    rolling_agreement_ratio: rolling_agreement_ratio(&state.agreement_samples),
-                    interrupted_activity: interrupted,
-                    friction_signals,
-                };
-                state.stop_chat_stream();
-                let cancel = crate::server::StreamCancelHandle::new();
-                state.chat_cancel = Some(cancel.clone());
-                state.chat_streaming = true;
-                let h = rt.spawn(stream_her_chat_turn(
-                    store.clone(),
-                    pid,
-                    host.to_string(),
-                    port,
-                    hist,
-                    user_text,
-                    state.current_focus.clone(),
-                    ctx_meta,
-                    cancel,
-                    state.runner_tx.clone(),
-                ));
-                state.chat_abort = Some(h.abort_handle());
-            }
+                )
+            } else {
+                Default::default()
+            };
+            let interrupted = {
+                let act = state.shared_activity.lock();
+                if act.is_busy() {
+                    Some(act.label())
+                } else {
+                    None
+                }
+            };
+            let ctx_meta = ChatTurnContextMeta {
+                loaded_model_name: loaded_model_name.to_string(),
+                active_n_ctx: active_n_ctx.max(2048),
+                persona_filter_enabled: state.persona_filter_enabled,
+                manual_live_lookup: state.manual_live_lookup && continue_prefix.is_none(),
+                pending_repair_note: state.pending_repair_note.clone(),
+                rolling_agreement_ratio: rolling_agreement_ratio(&state.agreement_samples),
+                interrupted_activity: interrupted,
+                friction_signals,
+                continue_assistant_prefix: continue_prefix,
+                continue_assistant_db_id: continue_db_id,
+            };
+            state.stop_chat_stream();
+            let cancel = crate::server::StreamCancelHandle::new();
+            state.chat_cancel = Some(cancel.clone());
+            state.chat_streaming = true;
+            state.streaming_msg_idx = Some(ai_idx);
+            let h = rt.spawn(stream_her_chat_turn(
+                store.clone(),
+                pid,
+                host.to_string(),
+                port,
+                hist,
+                user_text,
+                state.current_focus.clone(),
+                ctx_meta,
+                cancel,
+                state.runner_tx.clone(),
+            ));
+            state.chat_abort = Some(h.abort_handle());
         }
     });
 }
@@ -2123,6 +2747,7 @@ fn render_autotrain_and_coach(
                                 && let Some(store) = state.store.clone()
                             {
                                 state.forge_loading = true;
+                                state.live_thinking_buf.clear();
                                 state.status_banner = Some("Asking loaded model what this person loves & building plan...".into());
                                 let req = ForgeRequest {
                                     person_name: state.forge_name_input.clone(),
@@ -2131,7 +2756,19 @@ fn render_autotrain_and_coach(
                                 let h_s = host.to_string();
                                 let tx = state.forge_tx.clone();
                                 rt.spawn(async move {
-                                    match ask_model_and_forge_persona(&store, &h_s, port, req).await {
+                                    let _ = tx.send(ForgeUiEvent::ThinkingClear);
+                                    let tx_th = tx.clone();
+                                    match ask_model_and_forge_persona_live(
+                                        &store,
+                                        &h_s,
+                                        port,
+                                        req,
+                                        move |chunk| {
+                                            let _ = tx_th.send(ForgeUiEvent::ThinkingDelta(chunk.to_string()));
+                                        },
+                                    )
+                                    .await
+                                    {
                                         Ok(outcome) => {
                                             let _ = tx.send(ForgeUiEvent::Completed {
                                                 outcome,
@@ -2152,6 +2789,7 @@ fn render_autotrain_and_coach(
                                 && let Some(store) = state.store.clone()
                             {
                                 state.forge_loading = true;
+                                state.live_thinking_buf.clear();
                                 state.status_banner = Some("Analyzing person with model & preparing auto-training...".into());
                                 let req = ForgeRequest {
                                     person_name: state.forge_name_input.clone(),
@@ -2160,7 +2798,19 @@ fn render_autotrain_and_coach(
                                 let h_s = host.to_string();
                                 let tx = state.forge_tx.clone();
                                 rt.spawn(async move {
-                                    match ask_model_and_forge_persona(&store, &h_s, port, req).await {
+                                    let _ = tx.send(ForgeUiEvent::ThinkingClear);
+                                    let tx_th = tx.clone();
+                                    match ask_model_and_forge_persona_live(
+                                        &store,
+                                        &h_s,
+                                        port,
+                                        req,
+                                        move |chunk| {
+                                            let _ = tx_th.send(ForgeUiEvent::ThinkingDelta(chunk.to_string()));
+                                        },
+                                    )
+                                    .await
+                                    {
                                         Ok(outcome) => {
                                             let _ = tx.send(ForgeUiEvent::Completed {
                                                 outcome,
@@ -2465,16 +3115,24 @@ fn render_autotrain_and_coach(
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(10.0)
                         .show(ui, |ui| {
+                            let card_w = ui.available_width().max(160.0);
+                            ui.set_max_width(card_w);
                             ui.label(
                                 RichText::new("Finished Identity Ready!")
                                     .font(theme::display_font(14.0))
                                     .color(p.accent_green),
                             );
-                            ui.label(RichText::new(&fin.summary).color(p.text_primary));
-                            ui.label(
-                                RichText::new(format!("Soul File: {}", fin.identity_path))
-                                    .font(theme::stats_font(11.0))
-                                    .color(p.text_secondary),
+                            ui.add(
+                                egui::Label::new(RichText::new(&fin.summary).color(p.text_primary))
+                                    .wrap(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("Soul File: {}", fin.identity_path))
+                                        .font(theme::stats_font(11.0))
+                                        .color(p.text_secondary),
+                                )
+                                .wrap(),
                             );
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
@@ -2503,6 +3161,62 @@ fn render_autotrain_and_coach(
                             });
                         });
                 }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(if state.forge_loading || state.autotrain_running {
+                            "Live Thinking (streaming)"
+                        } else {
+                            "Live Thinking"
+                        })
+                        .font(theme::display_font(12.5))
+                        .color(p.accent_blue_pill_fg),
+                    );
+                    if !state.live_thinking_buf.is_empty()
+                        && theme::outline_button_sized(ui, "Clear", [52.0, 20.0])
+                            .on_hover_text("Clear the live thinking buffer.")
+                            .clicked()
+                    {
+                        state.live_thinking_buf.clear();
+                    }
+                });
+                Frame::new()
+                    .fill(p.bg_input)
+                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(8.0)
+                    .show(ui, |ui| {
+                        let box_w = ui.available_width().max(160.0);
+                        ui.set_max_width(box_w);
+                        ScrollArea::vertical()
+                            .id_salt("her_live_thinking_scroll")
+                            .max_height(155.0)
+                            .min_scrolled_height(90.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                ui.set_max_width((box_w - 12.0).max(120.0));
+                                if state.live_thinking_buf.trim().is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("Model thinking tokens from 'Become & Train' and each study cycle stream here live.")
+                                                .font(theme::stats_font(10.5))
+                                                .color(p.text_muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                } else {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&state.live_thinking_buf)
+                                                .font(theme::stats_font(10.5))
+                                                .color(p.text_secondary),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            });
+                    });
 
                 ui.add_space(8.0);
                 ui.label(
@@ -4193,18 +4907,12 @@ fn load_persona_chat_history(state: &mut HerUiState, persona_id: i64) {
     let rows = store.list_chat_history(persona_id, 60).unwrap_or_default();
     for r in rows {
         let is_user = r.title.eq_ignore_ascii_case("User Turn");
-        state.chat_messages.push(HerChatMsg {
+        state.chat_messages.push(HerChatMsg::single(
             is_user,
-            is_unsolicited: r.title.to_ascii_lowercase().contains("reached out"),
-            text: r.content,
-            tps: None,
-            prompt_tokens: None,
-            completion_tokens: None,
-            filter_badge: None,
-            state_vec: Vec::new(),
-            reply_proj: Vec::new(),
-            ranked_delta: None,
-        });
+            r.title.to_ascii_lowercase().contains("reached out"),
+            r.content,
+            Some(r.id),
+        ));
     }
 }
 
@@ -4213,6 +4921,10 @@ fn reset_persona_transient_state(state: &mut HerUiState, new_id: i64) {
     state.selected_persona_id = Some(new_id);
     state.activity_logs.clear();
     state.chat_messages.clear();
+    state.editing_msg_idx = None;
+    state.editing_msg_draft.clear();
+    state.expanded_think_msgs.clear();
+    state.live_thinking_buf.clear();
     state.glass_box = None;
     state.pending_repair_note = None;
     state.paced_beats_queue.clear();
@@ -4772,4 +5484,35 @@ fn render_web_and_tools_panel(
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_her_ctx_fill_reports_exact_and_estimated_pct() {
+        assert_eq!(format_her_ctx_fill(1024, 4096, false), "1024 / 4096 (25.0%)");
+        assert_eq!(format_her_ctx_fill(512, 2048, true), "~512 / 2048 (25.0%)");
+    }
+
+    #[test]
+    fn her_chat_msg_versions_switch_and_thinking_cap_preserves_utf8() {
+        let mut msg = HerChatMsg::single(false, false, "v1".into(), Some(7));
+        msg.versions.push(HerMsgVersion {
+            text: "v2".into(),
+            ..Default::default()
+        });
+        msg.active_version = 1;
+        assert_eq!(msg.text(), "v2");
+        msg.active_version = 0;
+        assert_eq!(msg.text(), "v1");
+        assert_eq!(msg.cur().db_id, Some(7));
+
+        let mut buf = String::new();
+        for _ in 0..700 {
+            append_capped_thinking(&mut buf, "thinking — step\n");
+        }
+        assert!(buf.len() <= 12_000);
+    }
 }
