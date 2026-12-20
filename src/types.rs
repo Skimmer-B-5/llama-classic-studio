@@ -331,6 +331,8 @@ pub struct InferenceParams {
     pub structured_output_spec: String,
     #[serde(default = "default_true")]
     pub thinking_enabled: bool,
+    #[serde(default)]
+    pub thinking_one_shot: bool,
 }
 
 fn default_true() -> bool {
@@ -355,7 +357,7 @@ impl Default for InferenceParams {
             frequency_penalty: 0.0,
             dry_multiplier: 0.0,
             seed: -1,
-            reasoning_budget: -1,
+            reasoning_budget: 256,
             input_prefix: "<|im_end|>\n<|im_start|>user\n".to_string(),
             input_suffix: "<|im_end|>\n<|im_start|>assistant\n".to_string(),
             pre_prompt: "Perform the task to the best of your ability.".to_string(),
@@ -365,6 +367,7 @@ impl Default for InferenceParams {
             structured_output_mode: StructuredOutputMode::None,
             structured_output_spec: String::new(),
             thinking_enabled: true,
+            thinking_one_shot: false,
         }
     }
 }
@@ -784,8 +787,6 @@ pub struct AppPreferences {
     pub chat_font_size: f32,
     #[serde(default = "default_chat_line_height_mult")]
     pub chat_line_height_mult: f32,
-    #[serde(default = "default_true")]
-    pub text_suggestions_enabled: bool,
 }
 
 fn default_chat_font_size() -> f32 {
@@ -833,7 +834,6 @@ impl Default for AppPreferences {
             claude_easter_egg_unlocked: false,
             chat_font_size: default_chat_font_size(),
             chat_line_height_mult: default_chat_line_height_mult(),
-            text_suggestions_enabled: true,
         }
     }
 }

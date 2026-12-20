@@ -463,7 +463,7 @@ pub fn render_settings_panel(
                                         &mut chat.inference_params.thinking_enabled,
                                         "Enable Thinking / Reasoning",
                                     )
-                                    .on_hover_text("Controls `<think>` reasoning traces on thinking models. Enable: model plans step-by-step before replying; Disable: faster direct responses.")
+                                    .on_hover_text("Controls `<think>` reasoning traces on thinking models. Enable: model plans briefly before replying; Disable: faster direct responses.")
                                     .changed()
                                 {
                                     dirty = true;
@@ -472,13 +472,84 @@ pub fn render_settings_panel(
                                     theme::param_key_pill(ui, "thinking");
                                 });
                             });
-                            dirty |= param_row_i32(
-                                ui,
-                                "Reasoning Budget",
-                                "reasoning_budget",
-                                &mut chat.inference_params.reasoning_budget,
-                                "Token budget allowed inside thinking blocks (-1 = unrestricted, 0 = instant skip). Increase: deeper internal reasoning; Decrease: faster, shorter thought steps.",
-                            );
+                            if chat.inference_params.thinking_enabled {
+                                let eff = crate::server::effective_reasoning_budget(&chat.inference_params);
+                                let intensity = match eff {
+                                    0 => "Off",
+                                    1..=160 => "Light",
+                                    161..=320 => "Balanced",
+                                    321..=640 => "Deep",
+                                    _ => "Intense",
+                                };
+                                let mut slider_val = chat.inference_params.reasoning_budget.clamp(0, 2048);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Thinking Budget")
+                                            .size(12.0)
+                                            .color(theme::p().text_secondary),
+                                    )
+                                    .on_hover_text("Controls how many tokens the model may spend inside `<think>` blocks. Always capped at <= 50% of Max Tokens so thinking never outweighs the answer.");
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{intensity} ({eff}t cap)"))
+                                                .font(theme::stats_font(11.0))
+                                                .color(theme::p().accent_blue_pill_fg),
+                                        );
+                                    });
+                                });
+                                ui.scope(|ui| {
+                                    let vis = ui.visuals_mut();
+                                    vis.widgets.inactive.bg_fill = egui::Color32::from_rgb(56, 66, 84);
+                                    vis.widgets.inactive.bg_stroke = Stroke::new(1.0, theme::p().border_strong);
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut slider_val, 0..=2048)
+                                                .step_by(64.0)
+                                                .show_value(false),
+                                        )
+                                        .on_hover_text("Drag left for concise thoughts, right for deeper planning. Values above 256 auto-enable One-Shot so intense thinking runs only once.")
+                                        .changed()
+                                    {
+                                        chat.inference_params.reasoning_budget = slider_val;
+                                        if slider_val > 256 {
+                                            chat.inference_params.thinking_one_shot = true;
+                                        }
+                                        dirty = true;
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for (val, lbl) in [
+                                        (0, "Off"),
+                                        (128, "128"),
+                                        (256, "256"),
+                                        (512, "512"),
+                                        (1024, "1024"),
+                                    ] {
+                                        let active = chat.inference_params.reasoning_budget == val;
+                                        if theme::segmented_button(ui, lbl, active)
+                                            .on_hover_text(format!("Set thinking token budget to {val} tokens."))
+                                            .clicked()
+                                        {
+                                            chat.inference_params.reasoning_budget = val;
+                                            if val > 256 {
+                                                chat.inference_params.thinking_one_shot = true;
+                                            }
+                                            dirty = true;
+                                        }
+                                    }
+                                });
+                                if ui
+                                    .checkbox(
+                                        &mut chat.inference_params.thinking_one_shot,
+                                        "Think intensely once (auto-reset to 256t)",
+                                    )
+                                    .on_hover_text("Uses a high thinking budget for the very next reply only, then resets back to 256 tokens automatically so follow-ups stay fast.")
+                                    .changed()
+                                {
+                                    dirty = true;
+                                }
+                            }
 
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {

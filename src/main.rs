@@ -14,7 +14,6 @@ mod stats;
 mod storage;
 mod summarizer;
 mod system_info;
-mod text_suggest;
 mod theme;
 mod types;
 mod ui_chat;
