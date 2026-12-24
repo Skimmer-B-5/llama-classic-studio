@@ -1562,6 +1562,7 @@ fn render_message_surface_and_body(
     let margin_horiz = (frame.inner_margin.left + frame.inner_margin.right) as f32;
     let mut double_tap_target: Option<String> = None;
     let mut body_rect = egui::Rect::NOTHING;
+    let mut think_rect: Option<egui::Rect> = None;
 
     let frame_resp = frame.show(ui, |ui| {
         let inner_w = (body_w - margin_horiz).max(80.0);
@@ -1640,39 +1641,68 @@ fn render_message_surface_and_body(
             if let Some(think_text) = thoughts {
                 let key = (chat_id.to_string(), msg_id);
                 let expanded = !state.collapsed_thinks.contains(&key);
-                Frame::new()
+                let char_count = think_text.chars().count();
+                let t_frame = Frame::new()
                     .fill(theme::p().bg_input)
                     .stroke(Stroke::new(1.0, theme::p().border))
                     .corner_radius(5.0)
                     .inner_margin(8.0)
                     .show(ui, |ui| {
-                        ui.set_max_width((inner_w - 16.0).max(60.0));
-                        ui.horizontal(|ui| {
-                            let chev = if expanded {
-                                Icon::ChevronDown
+                        let avail_hdr_w = (inner_w - 16.0).max(60.0);
+                        ui.set_max_width(avail_hdr_w);
+                        let (hdr_rect, hdr_resp) = ui.allocate_exact_size(
+                            vec2(avail_hdr_w, 20.0),
+                            egui::Sense::click(),
+                        );
+                        let hdr_resp = hdr_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(if expanded {
+                                "Click to minimize thinking trace"
                             } else {
-                                Icon::ChevronRight
-                            };
-                            ui.add(icons::svg_image(chev, 14.0, theme::p().text_muted));
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Thinking")
-                                            .size(11.5)
-                                            .color(theme::p().text_muted),
-                                    )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE),
-                                )
-                                .clicked()
-                            {
-                                if expanded {
-                                    state.collapsed_thinks.insert(key.clone());
+                                "Click to expand thinking trace"
+                            });
+                        if hdr_resp.hovered() {
+                            ui.painter().rect_filled(
+                                hdr_rect.expand2(vec2(4.0, 2.0)),
+                                4.0,
+                                theme::p().bg_hover,
+                            );
+                        }
+                        let mut hdr_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(hdr_rect)
+                                .layout(Layout::left_to_right(Align::Center)),
+                        );
+                        let chev = if expanded {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::ChevronRight
+                        };
+                        hdr_ui.add(icons::svg_image(chev, 14.0, theme::p().text_muted));
+                        hdr_ui.add_space(4.0);
+                        hdr_ui.label(
+                            RichText::new(format!("Thinking ({char_count} chars)"))
+                                .size(11.5)
+                                .color(if hdr_resp.hovered() {
+                                    theme::p().text_primary
                                 } else {
-                                    state.collapsed_thinks.remove(&key);
-                                }
-                            }
+                                    theme::p().text_muted
+                                }),
+                        );
+                        hdr_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(if expanded { "Minimize" } else { "Show" })
+                                    .size(10.5)
+                                    .color(theme::p().accent_blue_pill_fg),
+                            );
                         });
+                        if hdr_resp.clicked() {
+                            if expanded {
+                                state.collapsed_thinks.insert(key.clone());
+                            } else {
+                                state.collapsed_thinks.remove(&key);
+                            }
+                        }
                         let think_t = ui.ctx().animate_bool_with_time(
                             ui.make_persistent_id(("think_reveal_anim", chat_id, msg_id)),
                             expanded,
@@ -1700,6 +1730,7 @@ fn render_message_surface_and_body(
                             });
                         }
                     });
+                think_rect = Some(t_frame.response.rect);
                 ui.add_space(6.0);
             }
 
@@ -1761,12 +1792,15 @@ fn render_message_surface_and_body(
     });
 
     if !is_editing {
-        let bubble_dbl = frame_resp.response.interact(egui::Sense::click()).double_clicked()
+        // Do NOT call `frame_resp.response.interact(Sense::click())` here — registering a full-card
+        // click sense after `frame.show` steals single clicks from child buttons (like Thinking Minimize).
+        let bubble_dbl = double_tap_target.is_some()
             || ui.input(|i| {
                 i.pointer.button_double_clicked(egui::PointerButton::Primary)
-                    && i.pointer
-                        .interact_pos()
-                        .is_some_and(|p| body_rect.contains(p) || frame_resp.response.rect.contains(p))
+                    && i.pointer.interact_pos().is_some_and(|p| {
+                        !think_rect.is_some_and(|tr| tr.contains(p))
+                            && (body_rect.contains(p) || frame_resp.response.rect.contains(p))
+                    })
             });
         if bubble_dbl
             && let Some(content) = double_tap_target.or_else(|| msg.current().map(|v| v.content.clone()))
@@ -2986,5 +3020,80 @@ mod tests {
         assert_eq!(st.input_text, sample, "must type 1 char per key without duplicates or drops");
         assert!(ctx.memory(|m| m.focused().is_some()), "composer should retain focus");
         assert!(elapsed.as_millis() < 250, "28 keystrokes took too long: {elapsed:?}");
+    }
+
+    #[test]
+    fn thinking_header_click_collapses_and_expands_without_opening_editor() {
+        let ctx = egui::Context::default();
+        let mut st = ChatUiState::default();
+        let mut msg = ChatMessage {
+            id: 42,
+            role: Role::Assistant,
+            versions: vec![crate::types::MessageVersion {
+                content: "<think>1. Analyze prompt\n2. Plan tone</think>\nCrisp final answer.".into(),
+                reasoning: None,
+                attachments: Vec::new(),
+                tokens_per_sec: Some(18.0),
+                ttft_secs: Some(0.12),
+                gen_secs: Some(0.8),
+                stop_reason: Some("eosFound".into()),
+                created_at: 0,
+            }],
+            selected_version: 0,
+        };
+
+        // Frame 1: lay out expanded message + Thinking box
+        let mut act = ChatAction::None;
+        let mut out0 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = render_message_surface_and_body(
+                ui,
+                &mut msg,
+                "chat_1",
+                0,
+                1,
+                640.0,
+                false,
+                OutputRenderMode::Markdown,
+                false,
+                &mut st,
+                &mut act,
+            );
+        });
+        out0.textures_delta.clear();
+        assert!(!st.collapsed_thinks.contains(&("chat_1".to_string(), 42)));
+
+        // Click right on the Thinking header bar (near top-left inside bubble padding)
+        let click_pos = egui::pos2(80.0, 24.0);
+        for pressed in [true, false] {
+            let mut raw = egui::RawInput::default();
+            raw.events.push(egui::Event::PointerMoved(click_pos));
+            raw.events.push(egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let mut out = ctx.run_ui(raw, |ui| {
+                let _ = render_message_surface_and_body(
+                    ui,
+                    &mut msg,
+                    "chat_1",
+                    0,
+                    1,
+                    640.0,
+                    false,
+                    OutputRenderMode::Markdown,
+                    false,
+                    &mut st,
+                    &mut act,
+                );
+            });
+            out.textures_delta.clear();
+        }
+        assert!(
+            st.collapsed_thinks.contains(&("chat_1".to_string(), 42)),
+            "Single click on Thinking header must minimize the thinking block"
+        );
+        assert!(st.editing_msg.is_none(), "Minimizing Thinking must not open inline editor");
     }
 }

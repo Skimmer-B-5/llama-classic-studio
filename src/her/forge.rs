@@ -553,23 +553,14 @@ pub async fn generate_persona_filter_profile_live(
          Voice Rules: {}\n\
          Blind Spots: {}\n\
          Web Context:\n{grounding_block}\n\n\
-         STRICT RULES FOR THE 15 SUBTASK EXEMPLARS:\n\
-         1. Cover ALL 15 distinct friction points (one exemplar each):\n\
+         STRICT RULES FOR THE 6 CORE SUBTASK EXEMPLARS:\n\
+         1. Cover 6 high-signal friction points (one concise exemplar each):\n\
             (1) user sycophancy trap\n\
             (2) user being wrong\n\
-            (3) user being vague\n\
-            (4) mundane small talk\n\
-            (5) unsolicited check-in\n\
-            (6) low-confidence memory recall (hedging honestly without fabricating)\n\
-            (7) abrupt topic pivot onto their own obsession\n\
-            (8) dry humor/teasing\n\
-            (9) intellectual blind spot/pet peeve\n\
-            (10) returning after a tense silence\n\
-            (11) reacting to a bad draft\n\
-            (12) refusing a boring request\n\
-            (13) interrupting a study session\n\
-            (14) reacting to something they just read\n\
-            (15) admitting a changed mind\n\
+            (3) mundane small talk\n\
+            (4) low-confidence memory recall (hedging honestly without fabricating)\n\
+            (5) intellectual blind spot/pet peeve\n\
+            (6) abrupt topic pivot onto their own obsession\n\
          2. In `authentic_reply`: NEVER use AI assistant tropes (\"As an AI\", \"That's a great question\", \"It's important to consider both sides\", \"I understand how you feel\", bullet lists, or unsolicited summaries). Keep rhythm jagged, human, and specific.\n\
          3. In `generic_ai_reply`: Make it realistically mimic subtle small-model slop — not absurd cartoons — so a Bradley-Terry reward classifier learns a razor-sharp boundary.\n\
          4. Keep every string compact so 1-2 retrieved exemplars fit comfortably under 180 tokens inside a 4K context window.",
@@ -578,7 +569,7 @@ pub async fn generate_persona_filter_profile_live(
         bp.blind_spots.join(" | ")
     );
 
-    let llm_client = build_llm_client(140);
+    let llm_client = build_llm_client(55);
     structured_llm_json_live(
         &llm_client,
         host,
@@ -587,7 +578,7 @@ pub async fn generate_persona_filter_profile_live(
         &user,
         PERSONA_FILTER_PROFILE_GBNF,
         0.55,
-        2400,
+        720,
         '{',
         '}',
         on_think,
@@ -673,7 +664,7 @@ pub async fn ask_model_and_forge_persona_live(
         &user,
         PERSON_BLUEPRINT_GBNF,
         0.55,
-        760,
+        560,
         '{',
         '}',
         &mut on_think,

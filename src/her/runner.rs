@@ -260,6 +260,8 @@ pub struct ChatTurnContextMeta {
     pub friction_signals: FrictionSignals,
     pub continue_assistant_prefix: Option<String>,
     pub continue_assistant_db_id: Option<i64>,
+    pub thinking_enabled: bool,
+    pub thinking_budget: u32,
 }
 
 impl Default for ChatTurnContextMeta {
@@ -275,6 +277,8 @@ impl Default for ChatTurnContextMeta {
             friction_signals: FrictionSignals::default(),
             continue_assistant_prefix: None,
             continue_assistant_db_id: None,
+            thinking_enabled: false,
+            thinking_budget: 128,
         }
     }
 }
@@ -685,7 +689,10 @@ pub(crate) async fn structured_llm_json<T: for<'de> Deserialize<'de>>(
         "cache_prompt": true,
         "temperature": temperature,
         "max_tokens": effective_max,
+        "enable_thinking": false,
         "reasoning_budget": 0,
+        "reasoning_budget_tokens": 0,
+        "thinking_budget_tokens": 0,
         "chat_template_kwargs": { "enable_thinking": false },
         "grammar": grammar,
     });
@@ -723,7 +730,10 @@ pub(crate) async fn structured_llm_json<T: for<'de> Deserialize<'de>>(
         "cache_prompt": false,
         "temperature": temperature.min(0.65),
         "max_tokens": (effective_max + 160).max(420),
+        "enable_thinking": false,
         "reasoning_budget": 0,
+        "reasoning_budget_tokens": 0,
+        "thinking_budget_tokens": 0,
         "chat_template_kwargs": { "enable_thinking": false },
     });
     if open_ch == '{'
@@ -777,9 +787,12 @@ pub(crate) async fn llm_gbnf_call<T: for<'de> Deserialize<'de>>(
     .await
 }
 
-/// Boundary-safe streaming splitter for `<think>...</think>` tags across SSE chunks.
+/// Boundary-safe streaming splitter for `<think>...</think>`, orphan `</think>`, and un-tagged
+/// `"Thinking Process:"` / `"Thought Process:"` preambles across SSE chunks.
 pub(crate) struct StreamingThinkSplitter {
     in_think: bool,
+    in_untagged_think: bool,
+    checked_start: bool,
     pending: String,
 }
 
@@ -787,6 +800,8 @@ impl StreamingThinkSplitter {
     pub(crate) fn new() -> Self {
         Self {
             in_think: false,
+            in_untagged_think: false,
+            checked_start: false,
             pending: String::new(),
         }
     }
@@ -799,7 +814,99 @@ impl StreamingThinkSplitter {
         mut on_text: impl FnMut(&str),
     ) {
         self.pending.push_str(chunk);
+
+        if !self.checked_start {
+            let trimmed = self.pending.trim_start();
+            if trimmed.starts_with("<think>") {
+                self.checked_start = true;
+            } else if trimmed.len() >= 18 {
+                let low = trimmed.to_ascii_lowercase();
+                if low.starts_with("thinking process:")
+                    || low.starts_with("thought process:")
+                    || low.starts_with("reasoning process:")
+                {
+                    self.in_untagged_think = true;
+                }
+                self.checked_start = true;
+            } else {
+                let low = trimmed.to_ascii_lowercase();
+                let could_match = "thinking process:".starts_with(&low)
+                    || "thought process:".starts_with(&low)
+                    || "reasoning process:".starts_with(&low)
+                    || "<think>".starts_with(&low);
+                if could_match {
+                    return;
+                }
+                self.checked_start = true;
+            }
+        }
+
         loop {
+            if self.in_untagged_think {
+                let low = self.pending.to_ascii_lowercase();
+                let markers = [
+                    "</think>",
+                    "\n\nfinal answer:",
+                    "\nfinal answer:",
+                    "\n\nfinal response:",
+                    "\nfinal response:",
+                    "\n\nresponse:",
+                    "\nresponse:",
+                    "\n\nanswer:",
+                    "\nanswer:",
+                ];
+                let mut found: Option<(usize, usize)> = None;
+                for m in markers {
+                    if let Some(pos) = low.find(m) {
+                        found = Some((pos, m.len()));
+                        break;
+                    }
+                }
+                if let Some((pos, mlen)) = found {
+                    if pos > 0 {
+                        let before = self.pending[..pos].to_string();
+                        on_think(&before);
+                    }
+                    self.pending.drain(..pos + mlen);
+                    let ws_trim = self
+                        .pending
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .map(char::len_utf8)
+                        .sum::<usize>();
+                    if ws_trim > 0 {
+                        self.pending.drain(..ws_trim);
+                    }
+                    self.in_untagged_think = false;
+                    continue;
+                }
+                // Hold trailing suffix that could start `\n` / `</think>` marker
+                let hold = 18usize.min(self.pending.len());
+                let mut emit_len = self.pending.len() - hold;
+                while emit_len > 0 && !self.pending.is_char_boundary(emit_len) {
+                    emit_len -= 1;
+                }
+                if emit_len > 0 {
+                    let emit = self.pending[..emit_len].to_string();
+                    self.pending.drain(..emit_len);
+                    on_think(&emit);
+                }
+                break;
+            }
+
+            // Strip any orphan closing `</think>` if `<think>` was pre-opened in prompt template
+            if !self.in_think
+                && let Some(end_pos) = self.pending.find("</think>")
+                && self.pending.find("<think>").is_none_or(|s| end_pos < s)
+            {
+                if end_pos > 0 {
+                    let before = self.pending[..end_pos].to_string();
+                    on_think(&before);
+                }
+                self.pending.drain(..end_pos + 8);
+                continue;
+            }
+
             let tag = if self.in_think { "</think>" } else { "<think>" };
             if let Some(pos) = self.pending.find(tag) {
                 if pos > 0 {
@@ -814,15 +921,22 @@ impl StreamingThinkSplitter {
                 self.in_think = !self.in_think;
                 continue;
             }
-            // Hold back only the longest trailing suffix that could be a partial match of `tag`.
-            let max_hold = tag.len().saturating_sub(1).min(self.pending.len());
+            // Hold back only the longest trailing suffix that could be a partial match of `tag` or `</think>`.
+            let check_tags: &[&str] = if self.in_think {
+                &["</think>"]
+            } else {
+                &["<think>", "</think>"]
+            };
             let mut hold = 0usize;
-            for k in (1..=max_hold).rev() {
-                if self.pending.is_char_boundary(self.pending.len() - k)
-                    && tag.starts_with(&self.pending[self.pending.len() - k..])
-                {
-                    hold = k;
-                    break;
+            for ct in check_tags {
+                let max_hold = ct.len().saturating_sub(1).min(self.pending.len());
+                for k in (1..=max_hold).rev() {
+                    if self.pending.is_char_boundary(self.pending.len() - k)
+                        && ct.starts_with(&self.pending[self.pending.len() - k..])
+                    {
+                        hold = hold.max(k);
+                        break;
+                    }
                 }
             }
             let emit_len = self.pending.len() - hold;
@@ -846,7 +960,13 @@ impl StreamingThinkSplitter {
     ) {
         if !self.pending.is_empty() {
             let rem = std::mem::take(&mut self.pending);
-            if self.in_think {
+            let low = rem.trim_start().to_ascii_lowercase();
+            if self.in_think
+                || self.in_untagged_think
+                || low.starts_with("thinking process:")
+                || low.starts_with("thought process:")
+                || low.starts_with("reasoning process:")
+            {
                 on_think(&rem);
             } else {
                 on_text(&rem);
@@ -950,7 +1070,10 @@ pub(crate) async fn structured_llm_json_live<T: for<'de> Deserialize<'de>>(
         "cache_prompt": true,
         "temperature": temperature,
         "max_tokens": effective_max,
+        "enable_thinking": false,
         "reasoning_budget": 0,
+        "reasoning_budget_tokens": 0,
+        "thinking_budget_tokens": 0,
         "chat_template_kwargs": { "enable_thinking": false },
         "grammar": grammar,
     });
@@ -982,7 +1105,10 @@ pub(crate) async fn structured_llm_json_live<T: for<'de> Deserialize<'de>>(
         "cache_prompt": false,
         "temperature": temperature.min(0.65),
         "max_tokens": (effective_max + 160).max(420),
+        "enable_thinking": false,
         "reasoning_budget": 0,
+        "reasoning_budget_tokens": 0,
+        "thinking_budget_tokens": 0,
         "chat_template_kwargs": { "enable_thinking": false },
     });
     if open_ch == '{'
@@ -1092,12 +1218,24 @@ pub(crate) async fn streaming_llm_call(
         "cache_prompt": true,
         "temperature": temperature,
         "max_tokens": max_tokens,
+        "enable_thinking": allow_thinking,
         "chat_template_kwargs": { "enable_thinking": allow_thinking },
     });
-    if !allow_thinking
-        && let Some(obj) = body.as_object_mut()
-    {
-        obj.insert("reasoning_budget".to_string(), json!(0));
+    if let Some(obj) = body.as_object_mut() {
+        let b_toks = if allow_thinking {
+            (max_tokens / 3).clamp(64, 140)
+        } else {
+            0
+        };
+        obj.insert("reasoning_budget".to_string(), json!(b_toks));
+        obj.insert("reasoning_budget_tokens".to_string(), json!(b_toks));
+        obj.insert("thinking_budget_tokens".to_string(), json!(b_toks));
+        if allow_thinking {
+            obj.insert(
+                "reasoning_budget_message".to_string(),
+                json!("\nFinal answer:"),
+            );
+        }
     }
     stream_sse_collect(client, &url, &body, on_think, on_text).await
 }
@@ -1125,12 +1263,24 @@ pub(crate) async fn free_text_llm_call(
         "cache_prompt": true,
         "temperature": temperature,
         "max_tokens": max_tokens,
+        "enable_thinking": allow_thinking,
         "chat_template_kwargs": { "enable_thinking": allow_thinking },
     });
-    if !allow_thinking
-        && let Some(obj) = body.as_object_mut()
-    {
-        obj.insert("reasoning_budget".to_string(), json!(0));
+    if let Some(obj) = body.as_object_mut() {
+        let b_toks = if allow_thinking {
+            (max_tokens / 3).clamp(64, 140)
+        } else {
+            0
+        };
+        obj.insert("reasoning_budget".to_string(), json!(b_toks));
+        obj.insert("reasoning_budget_tokens".to_string(), json!(b_toks));
+        obj.insert("thinking_budget_tokens".to_string(), json!(b_toks));
+        if allow_thinking {
+            obj.insert(
+                "reasoning_budget_message".to_string(),
+                json!("\nFinal answer:"),
+            );
+        }
     }
 
     let resp = client
@@ -2111,10 +2261,10 @@ pub async fn stream_her_chat_turn(
         None
     };
 
-    // Interleaved Think-Tool-Verify Loop (Investigate only, max 3 hops, strict 75% context cap)
+    // Keep live chat strictly single-pass (orchestrate_live_lookup already gathered explicit URLs/search).
     let mut verify_hops: Vec<VerifyHopLog> = Vec::new();
     let mut verify_observations: Vec<String> = Vec::new();
-    if effort_tier == EffortTier::Investigate {
+    if false && effort_tier == EffortTier::Investigate {
         let base_prompt_chars = z1.len() + user_text.len() + 600;
         let web_c = web::build_client();
         for hop in 1..=3usize {
@@ -2666,14 +2816,34 @@ pub async fn stream_her_chat_turn(
     messages.push(json!({ "role": "user", "content": tail }));
 
     let url = format!("http://{host}:{port}/v1/chat/completions");
-    let body = json!({
+    let think_on = meta.thinking_enabled && meta.continue_assistant_prefix.is_none();
+    let think_cap = if think_on {
+        meta.thinking_budget.clamp(48, 256)
+    } else {
+        0
+    };
+    let max_out_toks = if think_on { 512 + think_cap } else { 512 };
+    let mut body = json!({
         "messages": messages,
         "stream": true,
         "stream_options": { "include_usage": true },
         "cache_prompt": true,
         "temperature": 0.72,
-        "max_tokens": 512,
+        "max_tokens": max_out_toks,
+        "enable_thinking": think_on,
+        "reasoning_budget": think_cap,
+        "reasoning_budget_tokens": think_cap,
+        "thinking_budget_tokens": think_cap,
+        "chat_template_kwargs": { "enable_thinking": think_on },
     });
+    if think_on
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert(
+            "reasoning_budget_message".to_string(),
+            json!("\nFinal answer:"),
+        );
+    }
 
     if cancel.is_cancelled() {
         return;
@@ -2702,9 +2872,15 @@ pub async fn stream_her_chat_turn(
         return;
     }
 
+    let max_think_guard_toks: usize = if think_on {
+        (think_cap as usize).saturating_add(32)
+    } else {
+        64
+    };
     let mut line_buf = String::new();
     let mut full_reply = String::new();
     let mut full_reasoning = String::new();
+    let mut visible_emitted_chars = 0usize;
     let mut splitter = StreamingThinkSplitter::new();
     let mut toks = 0usize;
     let mut ttft_secs: Option<f32> = None;
@@ -2712,8 +2888,9 @@ pub async fn stream_her_chat_turn(
     let mut prompt_tokens: Option<u32> = None;
     let mut completion_tokens: Option<u32> = None;
     let mut reported_tps: Option<f32> = None;
+    let mut broke_for_runaway_think = false;
 
-    loop {
+    'her_primary: loop {
         if cancel.is_cancelled() {
             return;
         }
@@ -2740,7 +2917,7 @@ pub async fn stream_her_chat_turn(
             };
             let data = data.trim();
             if data == "[DONE]" {
-                break;
+                break 'her_primary;
             }
             if let Ok(v) = serde_json::from_str::<Value>(data) {
                 if let Some(usage) = v.get("usage") {
@@ -2801,14 +2978,21 @@ pub async fn stream_her_chat_turn(
                                 let _ = tx.send(RunnerEvent::ChatReasoningDelta(think_out));
                             }
                             if !text_out.is_empty() && !cancel.is_cancelled() {
+                                visible_emitted_chars += text_out.trim().len();
                                 let _ = tx.send(RunnerEvent::ChatDelta(text_out));
                             }
+                        }
+                        // Circuit breaker: cut runaway thinking early if zero visible words were spoken past cap.
+                        if visible_emitted_chars == 0 && toks > max_think_guard_toks {
+                            broke_for_runaway_think = true;
+                            break 'her_primary;
                         }
                     }
                 }
             }
         }
     }
+    drop(resp);
     if cancel.is_cancelled() {
         return;
     }
@@ -2821,17 +3005,121 @@ pub async fn stream_her_chat_turn(
             let _ = tx.send(RunnerEvent::ChatReasoningDelta(think_out));
         }
         if !text_out.is_empty() {
+            visible_emitted_chars += text_out.trim().len();
             let _ = tx.send(RunnerEvent::ChatDelta(text_out));
         }
     }
 
-    let elapsed = started.elapsed().as_secs_f32().max(0.01);
     let exp_opt = if full_reasoning.trim().is_empty() {
         None
     } else {
         Some(full_reasoning.as_str())
     };
-    let (_, clean_reply) = separate_thinking_and_answer(&full_reply, exp_opt);
+    let (_, mut clean_reply) = separate_thinking_and_answer(&full_reply, exp_opt);
+
+    // Forced-answer recovery: if the model spent all tokens thinking and emitted 0 reply words,
+    // immediately close `<think>...</think>` via assistant prefill so Her always speaks an answer!
+    if clean_reply.trim().is_empty()
+        && visible_emitted_chars == 0
+        && (broke_for_runaway_think || !full_reasoning.trim().is_empty() || !full_reply.trim().is_empty())
+        && !cancel.is_cancelled()
+    {
+        let thought_clip: String = if !full_reasoning.trim().is_empty() {
+            full_reasoning.chars().take(500).collect()
+        } else {
+            full_reply.chars().take(500).collect()
+        };
+        let mut follow_msgs = messages.clone();
+        follow_msgs.push(json!({
+            "role": "assistant",
+            "content": format!("<think>\n{thought_clip}\n</think>\n\n")
+        }));
+        let follow_body = json!({
+            "messages": follow_msgs,
+            "stream": true,
+            "cache_prompt": true,
+            "continue_final_message": true,
+            "add_generation_prompt": false,
+            "temperature": 0.72,
+            "max_tokens": 384,
+            "enable_thinking": false,
+            "reasoning_budget": 0,
+            "reasoning_budget_tokens": 0,
+            "thinking_budget_tokens": 0,
+            "chat_template_kwargs": { "enable_thinking": false },
+        });
+        let follow_res = tokio::select! {
+            biased;
+            _ = cancel.notified() => return,
+            res = client.post(&url).json(&follow_body).send() => res,
+        };
+        let mut recovered = String::new();
+        if let Ok(mut f_resp) = follow_res
+            && f_resp.status().is_success()
+        {
+            let mut f_buf = String::new();
+            let mut f_split = StreamingThinkSplitter::new();
+            'her_follow: loop {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let next_b = tokio::select! {
+                    biased;
+                    _ = cancel.notified() => return,
+                    res = f_resp.chunk() => res,
+                };
+                let Ok(Some(b)) = next_b else {
+                    break;
+                };
+                f_buf.push_str(&String::from_utf8_lossy(&b));
+                while let Some(nl) = f_buf.find('\n') {
+                    let line = f_buf[..nl].trim().to_string();
+                    f_buf.drain(..=nl);
+                    let Some(data) = line.strip_prefix("data:") else {
+                        continue;
+                    };
+                    let data = data.trim();
+                    if data == "[DONE]" {
+                        break 'her_follow;
+                    }
+                    if let Ok(v) = serde_json::from_str::<Value>(data)
+                        && let Some(c0) = v.get("choices").and_then(|c| c.get(0))
+                    {
+                        if let Some(fr) = c0.get("finish_reason").and_then(|s| s.as_str())
+                            && !fr.is_empty()
+                        {
+                            stop_reason = Some(fr.to_string());
+                        }
+                        if let Some(dc) = c0
+                            .get("delta")
+                            .and_then(|d| d.get("content"))
+                            .and_then(|s| s.as_str())
+                            && !dc.is_empty()
+                        {
+                            toks += 1;
+                            let mut t_out = String::new();
+                            f_split.push(dc, |_| {}, |a| t_out.push_str(a));
+                            if !t_out.is_empty() && !cancel.is_cancelled() {
+                                recovered.push_str(&t_out);
+                                let _ = tx.send(RunnerEvent::ChatDelta(t_out));
+                            }
+                        }
+                    }
+                }
+            }
+            let mut t_rem = String::new();
+            f_split.finish(|_| {}, |a| t_rem.push_str(a));
+            if !t_rem.is_empty() && !cancel.is_cancelled() {
+                recovered.push_str(&t_rem);
+                let _ = tx.send(RunnerEvent::ChatDelta(t_rem));
+            }
+        }
+        if !recovered.trim().is_empty() {
+            clean_reply = recovered.trim().to_string();
+        }
+    }
+
+    let elapsed = started.elapsed().as_secs_f32().max(0.01);
     let stored_reply = if let Some(ref prefix) = meta.continue_assistant_prefix {
         format!("{}{}", prefix.trim_end(), clean_reply)
     } else if clean_reply.trim().is_empty() {
@@ -3021,6 +3309,22 @@ mod tests {
         s.finish(|t| think.push_str(t), |a| ans.push_str(a));
         assert_eq!(think, "step 1 step 2");
         assert_eq!(ans, "Hello  world!");
+
+        // Un-tagged "Thinking Process:" preamble streaming live
+        let mut s2 = StreamingThinkSplitter::new();
+        let mut think2 = String::new();
+        let mut ans2 = String::new();
+        for piece in [
+            "Thinking ",
+            "Process:\n1. Check voice.",
+            "\n\nFinal Answer: ",
+            "Speak plainly.",
+        ] {
+            s2.push(piece, |t| think2.push_str(t), |a| ans2.push_str(a));
+        }
+        s2.finish(|t| think2.push_str(t), |a| ans2.push_str(a));
+        assert!(think2.contains("Check voice."));
+        assert_eq!(ans2, "Speak plainly.");
     }
 
     #[test]

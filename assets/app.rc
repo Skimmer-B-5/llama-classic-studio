@@ -1,8 +1,8 @@
 1 ICON "icon.ico"
 
 1 VERSIONINFO
-FILEVERSION     2,8,0,0
-PRODUCTVERSION  2,8,0,0
+FILEVERSION     2,9,0,0
+PRODUCTVERSION  2,9,0,0
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          0x40004L
@@ -15,11 +15,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "Orchord\0"
             VALUE "FileDescription",  "Orchord - Native Local LLM Studio & Anima/Her Dual-Brain Engine\0"
-            VALUE "FileVersion",      "2.8.0\0"
+            VALUE "FileVersion",      "2.9.0\0"
             VALUE "InternalName",     "orchord\0"
             VALUE "OriginalFilename", "orchord.exe\0"
             VALUE "ProductName",      "Orchord\0"
-            VALUE "ProductVersion",   "2.8.0\0"
+            VALUE "ProductVersion",   "2.9.0\0"
         END
     END
     BLOCK "VarFileInfo"

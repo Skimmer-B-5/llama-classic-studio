@@ -714,7 +714,7 @@ fn run_mcp_stdio_session(
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": { "name": "orchord-her", "version": "2.8.0" }
+                "clientInfo": { "name": "orchord-her", "version": "2.9.0" }
             }
         });
         stdin
@@ -856,7 +856,7 @@ async fn run_mcp_http_session(
         "params": {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": { "name": "orchord-her", "version": "2.8.0" }
+            "clientInfo": { "name": "orchord-her", "version": "2.9.0" }
         }
     });
     let (sid, _) = post_mcp_http(client, cfg, None, &init).await?;
@@ -958,45 +958,37 @@ pub fn should_trigger_live_lookup_in_chat(user_text: &str, cfg: &HerToolsConfig)
     for script in &cfg.custom_scripts {
         if script.enabled {
             let kw = script.trigger_keywords.trim();
-            if kw == "*" {
-                return true;
+            // Wildcard `*` means the script can service any lookup query once triggered,
+            // NEVER that every single casual chat turn should spawn a live web scrape.
+            if kw.is_empty() || kw == "*" {
+                continue;
             }
             if kw
                 .split(',')
                 .map(|k| k.trim().to_ascii_lowercase())
-                .filter(|k| !k.is_empty())
+                .filter(|k| !k.is_empty() && k != "*")
                 .any(|k| low.contains(&k))
             {
                 return true;
             }
         }
     }
-    if cfg.mcp_servers.iter().any(|m| m.enabled) && user_text.trim().len() >= 10 {
-        return true;
-    }
-    let triggers = [
-        "search",
-        "look up",
-        "lookup",
-        "find out",
-        "latest",
-        "recent",
-        "current news",
-        "today",
-        "news",
-        "paper",
-        "study on",
-        "research on",
-        "article",
+    let explicit_triggers = [
+        "search online",
+        "search the web",
+        "search web",
+        "search for ",
+        "look up ",
+        "lookup ",
+        "find online",
         "check online",
-        "browse",
-        "scrape",
-        "web",
+        "browse ",
+        "scrape ",
         "wikipedia",
-        "what is ",
-        "who is ",
+        "latest news",
+        "current news",
     ];
-    triggers.iter().any(|t| low.contains(t))
+    explicit_triggers.iter().any(|t| low.contains(t))
 }
 
 fn select_best_mcp_tool<'a>(tools: &'a [McpToolInfo], has_url: bool) -> Option<&'a McpToolInfo> {
@@ -1218,9 +1210,25 @@ mod tests {
 
     #[test]
     fn detects_chat_live_lookup_triggers_and_urls() {
-        let cfg = HerToolsConfig::default();
+        let mut cfg = HerToolsConfig::default();
+        cfg.custom_scripts.push(CustomScriptTool {
+            id: "starter".into(),
+            name: "Starter".into(),
+            description: "Wildcard provider".into(),
+            enabled: true,
+            trigger_keywords: "*".into(),
+            command: "python".into(),
+            args_template: String::new(),
+            timeout_secs: 10,
+            last_status: String::new(),
+        });
         assert!(should_trigger_live_lookup_in_chat("Check https://example.com/paper.pdf", &cfg));
-        assert!(should_trigger_live_lookup_in_chat("What is nonverbal synchrony?", &cfg));
+        assert!(should_trigger_live_lookup_in_chat("Look up nonverbal synchrony studies", &cfg));
+        assert!(should_trigger_live_lookup_in_chat("Search online for Babbage Analytical Engine", &cfg));
+        assert!(
+            !should_trigger_live_lookup_in_chat("What is your honest opinion today?", &cfg),
+            "Normal conversation must stay fast single-pass even when wildcard scraper is enabled"
+        );
         assert!(!should_trigger_live_lookup_in_chat("hi", &cfg));
     }
 
