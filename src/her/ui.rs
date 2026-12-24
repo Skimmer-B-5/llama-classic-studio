@@ -320,6 +320,7 @@ pub struct HerUiState {
     pub persona_filter_enabled: bool,
     pub show_filter_debug_pill: bool,
     pub manual_live_lookup: bool,
+    pub her_thinking_enabled: bool,
     pub confirm_delete_persona: Option<i64>,
     pub logged_embedder_error: Option<String>,
 
@@ -460,6 +461,7 @@ impl HerUiState {
             persona_filter_enabled: false,
             show_filter_debug_pill: false,
             manual_live_lookup: false,
+            her_thinking_enabled: false,
             confirm_delete_persona: None,
             logged_embedder_error: None,
             show_glass_box: false,
@@ -1530,6 +1532,8 @@ fn render_live_and_chat(
                 });
                 ui.checkbox(&mut state.show_glass_box, "Glass-Box Inspector")
                     .on_hover_text("Shows active state, retrieved memories, and verification details inside the Activity panel.");
+                ui.checkbox(&mut state.her_thinking_enabled, "Allow Thinking in Chat (128 tok cap)")
+                    .on_hover_text("Off by default for fast instant conversation. Enable to allow a brief 128-token thought trace before replies.");
                 ui.checkbox(&mut state.show_filter_debug_pill, "Show Filter Debug Pill")
                     .on_hover_text("Displays the internal filter badge on assistant messages (off by default for clean chat).");
                 if ui
@@ -2648,6 +2652,8 @@ fn render_chat_column(
                 friction_signals,
                 continue_assistant_prefix: continue_prefix,
                 continue_assistant_db_id: continue_db_id,
+                thinking_enabled: state.her_thinking_enabled,
+                thinking_budget: 128,
             };
             state.stop_chat_stream();
             let cancel = crate::server::StreamCancelHandle::new();

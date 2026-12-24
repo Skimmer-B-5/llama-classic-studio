@@ -321,6 +321,8 @@ pub fn build_server_args(
     }
     if load.jinja_auto {
         args.push("--jinja".to_string());
+        // Avoid re-injecting multi-hundred-token prior reasoning traces into every subsequent turn.
+        args.push("--no-reasoning-preserve".to_string());
     } else {
         args.push("--no-jinja".to_string());
     }
@@ -815,17 +817,27 @@ pub fn build_chat_api_payload(
         }
         let eff_budget = effective_reasoning_budget(inf);
         if eff_budget == 0 {
+            obj.insert("enable_thinking".to_string(), json!(false));
             obj.insert("reasoning_budget".to_string(), json!(0));
+            obj.insert("reasoning_budget_tokens".to_string(), json!(0));
+            obj.insert("thinking_budget_tokens".to_string(), json!(0));
             obj.insert(
                 "chat_template_kwargs".to_string(),
                 json!({ "enable_thinking": false }),
             );
         } else {
+            obj.insert("enable_thinking".to_string(), json!(true));
             obj.insert(
                 "chat_template_kwargs".to_string(),
                 json!({ "enable_thinking": true }),
             );
             obj.insert("reasoning_budget".to_string(), json!(eff_budget));
+            obj.insert("reasoning_budget_tokens".to_string(), json!(eff_budget));
+            obj.insert("thinking_budget_tokens".to_string(), json!(eff_budget));
+            obj.insert(
+                "reasoning_budget_message".to_string(),
+                json!("\nFinal answer:"),
+            );
         }
         if continue_last {
             obj.insert("continue_final_message".to_string(), json!(true));
@@ -1043,7 +1055,10 @@ fn stream_prepared_completion(
                 if !inf.antiprompt.is_empty() {
                     obj.insert("stop".to_string(), json!(inf.antiprompt));
                 }
-                obj.insert("reasoning_budget".to_string(), json!(effective_reasoning_budget(inf)));
+                let eff_b = effective_reasoning_budget(inf);
+                obj.insert("reasoning_budget".to_string(), json!(eff_b));
+                obj.insert("reasoning_budget_tokens".to_string(), json!(eff_b));
+                obj.insert("thinking_budget_tokens".to_string(), json!(eff_b));
             }
             (format!("http://{host}:{port}/completion"), b)
         } else {
@@ -1088,14 +1103,23 @@ fn stream_prepared_completion(
             return;
         }
 
+        let eff_budget_for_guard = effective_reasoning_budget(inf);
+        let max_think_guard_toks: usize = if eff_budget_for_guard <= 0 {
+            72
+        } else {
+            (eff_budget_for_guard as usize).saturating_add(32)
+        };
         let mut stream = resp;
         let mut line_buf = String::new();
         let mut last_tps: Option<f32> = None;
         let mut ttft_secs: Option<f32> = None;
         let mut stop_reason: Option<String> = None;
         let mut emitted_tokens: usize = 0;
+        let mut accum_content = String::new();
+        let mut accum_reasoning = String::new();
+        let mut broke_for_runaway_think = false;
 
-        loop {
+        'primary_stream: loop {
             if cancel.is_cancelled() {
                 return;
             }
@@ -1122,22 +1146,7 @@ fn stream_prepared_completion(
                 };
                 let data = data.trim();
                 if data == "[DONE]" {
-                    let gen_secs = req_started.elapsed().as_secs_f32();
-                    if last_tps.is_none() && emitted_tokens > 0 && gen_secs > 0.05 {
-                        last_tps = Some(emitted_tokens as f32 / gen_secs);
-                    }
-                    if !cancel.is_cancelled() {
-                        let _ = tx.send(StreamEvent::Done {
-                            stream_id,
-                            chat_id: chat.id,
-                            msg_id: target_msg_id,
-                            tokens_per_sec: last_tps,
-                            ttft_secs,
-                            gen_secs,
-                            stop_reason,
-                        });
-                    }
-                    return;
+                    break 'primary_stream;
                 }
                 if let Ok(val) = serde_json::from_str::<Value>(data) {
                     if let Some(tps) = val
@@ -1158,6 +1167,7 @@ fn stream_prepared_completion(
                                 ttft_secs = Some(req_started.elapsed().as_secs_f32());
                             }
                             emitted_tokens += 1;
+                            accum_content.push_str(&content);
                             if !cancel.is_cancelled() {
                                 let _ = tx.send(StreamEvent::Delta {
                                     stream_id,
@@ -1178,19 +1188,8 @@ fn stream_prepared_completion(
                             } else {
                                 "stopped"
                             };
-                            let gen_secs = req_started.elapsed().as_secs_f32();
-                            if !cancel.is_cancelled() {
-                                let _ = tx.send(StreamEvent::Done {
-                                    stream_id,
-                                    chat_id: chat.id,
-                                    msg_id: target_msg_id,
-                                    tokens_per_sec: last_tps,
-                                    ttft_secs,
-                                    gen_secs,
-                                    stop_reason: Some(reason.to_string()),
-                                });
-                            }
-                            return;
+                            stop_reason = Some(reason.to_string());
+                            break 'primary_stream;
                         }
                     } else if let Some(choice) = val.get("choices").and_then(|c| c.get(0)) {
                         if let Some(fr) = choice.get("finish_reason").and_then(|s| s.as_str()) {
@@ -1216,6 +1215,8 @@ fn stream_prepared_completion(
                                 ttft_secs = Some(req_started.elapsed().as_secs_f32());
                             }
                             emitted_tokens += 1;
+                            accum_content.push_str(&content);
+                            accum_reasoning.push_str(&reasoning);
                             if !cancel.is_cancelled() {
                                 let _ = tx.send(StreamEvent::Delta {
                                     stream_id,
@@ -1225,12 +1226,149 @@ fn stream_prepared_completion(
                                     reasoning,
                                 });
                             }
+                            // Circuit breaker: if a stubborn reasoning model ignores budget (e.g. un-tagged
+                            // "Thinking Process:") and emits zero answer tokens past the cap, cut thinking
+                            // early and jump straight into forced answer completion below.
+                            if emitted_tokens > max_think_guard_toks {
+                                let exp_r = if accum_reasoning.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(accum_reasoning.as_str())
+                                };
+                                let (_, visible_ans) = extract_think_blocks(&accum_content, exp_r);
+                                if visible_ans.trim().is_empty() {
+                                    broke_for_runaway_think = true;
+                                    break 'primary_stream;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        drop(stream);
+
+        // Auto-recovery if thinking exhausted the budget / max_tokens and produced zero visible answer!
+        if !cancel.is_cancelled() && !use_raw_completion {
+            let exp_r = if accum_reasoning.trim().is_empty() {
+                None
+            } else {
+                Some(accum_reasoning.as_str())
+            };
+            let (had_thoughts, visible_ans) = extract_think_blocks(&accum_content, exp_r);
+            if visible_ans.trim().is_empty()
+                && (broke_for_runaway_think || had_thoughts.is_some())
+            {
+                // Close any unclosed embedded thought in UI content so subsequent tokens render as answer.
+                if !accum_content.trim().is_empty() && !accum_content.contains("</think>") {
+                    let _ = tx.send(StreamEvent::Delta {
+                        stream_id,
+                        chat_id: chat.id.clone(),
+                        msg_id: target_msg_id,
+                        content: "\n</think>\n\n".to_string(),
+                        reasoning: String::new(),
+                    });
+                }
+                let mut follow_body = build_chat_api_payload(&chat, &trimmed, false);
+                if let Some(obj) = follow_body.as_object_mut() {
+                    let thought_clip: String = had_thoughts
+                        .unwrap_or_default()
+                        .chars()
+                        .take(600)
+                        .collect();
+                    if let Some(msgs) = obj.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                        msgs.push(json!({
+                            "role": "assistant",
+                            "content": format!("<think>\n{thought_clip}\n</think>\n\n")
+                        }));
+                    }
+                    obj.insert("continue_final_message".to_string(), json!(true));
+                    obj.insert("add_generation_prompt".to_string(), json!(false));
+                    obj.insert("enable_thinking".to_string(), json!(false));
+                    obj.insert(
+                        "chat_template_kwargs".to_string(),
+                        json!({ "enable_thinking": false }),
+                    );
+                    obj.insert("reasoning_budget".to_string(), json!(0));
+                    obj.insert("reasoning_budget_tokens".to_string(), json!(0));
+                    obj.insert("thinking_budget_tokens".to_string(), json!(0));
+                    let ans_max = if inf.n_predict > 0 {
+                        inf.n_predict.max(256)
+                    } else {
+                        512
+                    };
+                    obj.insert("max_tokens".to_string(), json!(ans_max));
+                }
+                let follow_res = tokio::select! {
+                    biased;
+                    _ = cancel.notified() => return,
+                    res = client.post(&url).json(&follow_body).send() => res,
+                };
+                if let Ok(mut f_resp) = follow_res
+                    && f_resp.status().is_success()
+                {
+                    let mut f_buf = String::new();
+                    'follow_stream: loop {
+                        if cancel.is_cancelled() {
+                            return;
+                        }
+                        let next_c = tokio::select! {
+                            biased;
+                            _ = cancel.notified() => return,
+                            res = f_resp.chunk() => res,
+                        };
+                        let Ok(Some(c_bytes)) = next_c else {
+                            break;
+                        };
+                        f_buf.push_str(&String::from_utf8_lossy(&c_bytes));
+                        while let Some(pos) = f_buf.find('\n') {
+                            let line = f_buf[..pos].trim().to_string();
+                            f_buf.drain(..=pos);
+                            let Some(data) = line.strip_prefix("data:") else {
+                                continue;
+                            };
+                            let data = data.trim();
+                            if data == "[DONE]" {
+                                break 'follow_stream;
+                            }
+                            if let Ok(val) = serde_json::from_str::<Value>(data)
+                                && let Some(choice) = val.get("choices").and_then(|c| c.get(0))
+                            {
+                                if let Some(fr) = choice.get("finish_reason").and_then(|s| s.as_str()) {
+                                    stop_reason = Some(match fr {
+                                        "stop" => "eosFound".to_string(),
+                                        "length" => "maxTokens".to_string(),
+                                        other => other.to_string(),
+                                    });
+                                }
+                                if let Some(dc) = choice
+                                    .get("delta")
+                                    .and_then(|d| d.get("content"))
+                                    .and_then(|s| s.as_str())
+                                    && !dc.is_empty()
+                                {
+                                    emitted_tokens += 1;
+                                    if !cancel.is_cancelled() {
+                                        let _ = tx.send(StreamEvent::Delta {
+                                            stream_id,
+                                            chat_id: chat.id.clone(),
+                                            msg_id: target_msg_id,
+                                            content: dc.to_string(),
+                                            reasoning: String::new(),
+                                        });
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
+        let gen_secs = req_started.elapsed().as_secs_f32();
+        if last_tps.is_none() && emitted_tokens > 0 && gen_secs > 0.05 {
+            last_tps = Some(emitted_tokens as f32 / gen_secs);
+        }
         if !cancel.is_cancelled() {
             let _ = tx.send(StreamEvent::Done {
                 stream_id,
@@ -1238,7 +1376,7 @@ fn stream_prepared_completion(
                 msg_id: target_msg_id,
                 tokens_per_sec: last_tps,
                 ttft_secs,
-                gen_secs: req_started.elapsed().as_secs_f32(),
+                gen_secs,
                 stop_reason,
             });
         }
@@ -1247,11 +1385,26 @@ fn stream_prepared_completion(
     join.abort_handle()
 }
 
-/// Splits `<think>...</think>` tags embedded inside assistant output so DeepSeek/Qwen reasoning renders cleanly.
+/// Splits `<think>...</think>`, orphan closing `</think>` (when `<think>` was pre-opened in the
+/// GGUF Jinja template), and un-tagged `"Thinking Process:"` preambles cleanly into `(thoughts, answer)`.
 pub fn extract_think_blocks(raw: &str, explicit_reasoning: Option<&str>) -> (Option<String>, String) {
     let mut thoughts = explicit_reasoning.unwrap_or("").to_string();
     let mut answer = String::new();
     let mut rest = raw;
+
+    // Handle orphan closing `</think>` before any opening `<think>` (common in Qwen3/DeepSeek Jinja templates).
+    if let Some(orphan_end) = rest.find("</think>")
+        && rest.find("<think>").is_none_or(|s| orphan_end < s)
+    {
+        let pre = rest[..orphan_end].trim();
+        if !pre.is_empty() {
+            if !thoughts.is_empty() {
+                thoughts.push('\n');
+            }
+            thoughts.push_str(pre);
+        }
+        rest = &rest[orphan_end + 8..];
+    }
 
     while let Some(start) = rest.find("<think>") {
         answer.push_str(&rest[..start]);
@@ -1273,6 +1426,58 @@ pub fn extract_think_blocks(raw: &str, explicit_reasoning: Option<&str>) -> (Opt
     }
     answer.push_str(rest);
 
+    // Handle un-tagged Claude-distill preambles ("Thinking Process:", "Thought Process:", "Reasoning Process:").
+    let trimmed_ans = answer.trim_start();
+    let low_ans = trimmed_ans.to_ascii_lowercase();
+    if low_ans.starts_with("thinking process:")
+        || low_ans.starts_with("thought process:")
+        || low_ans.starts_with("reasoning process:")
+    {
+        let markers = [
+            "\n\nfinal answer:",
+            "\nfinal answer:",
+            "\n\nfinal response:",
+            "\nfinal response:",
+            "\n\nresponse:",
+            "\nresponse:",
+            "\n\nanswer:",
+            "\nanswer:",
+            "\n---\n",
+        ];
+        let mut split_at: Option<(usize, usize)> = None;
+        for m in markers {
+            if let Some(pos) = low_ans.find(m) {
+                split_at = Some((pos, m.len()));
+                break;
+            }
+        }
+        if let Some((pos, mlen)) = split_at {
+            let t_part = trimmed_ans[..pos].trim();
+            if !t_part.is_empty() {
+                if !thoughts.is_empty() {
+                    thoughts.push('\n');
+                }
+                thoughts.push_str(t_part);
+            }
+            answer = trimmed_ans[pos + mlen..].to_string();
+        } else if let Some(qpos) = low_ans.find("\n\nquery:").or_else(|| low_ans.find("\nquery:")) {
+            let t_part = trimmed_ans[..qpos].trim();
+            if !t_part.is_empty() {
+                if !thoughts.is_empty() {
+                    thoughts.push('\n');
+                }
+                thoughts.push_str(t_part);
+            }
+            answer = trimmed_ans[qpos..].to_string();
+        } else {
+            if !thoughts.is_empty() {
+                thoughts.push('\n');
+            }
+            thoughts.push_str(trimmed_ans.trim());
+            answer.clear();
+        }
+    }
+
     let think_opt = if thoughts.trim().is_empty() {
         None
     } else {
@@ -1291,6 +1496,18 @@ mod tests {
         let (thoughts, answer) = extract_think_blocks(raw, None);
         assert_eq!(thoughts.as_deref(), Some("step 1\nstep 2"));
         assert_eq!(answer, "Final answer here.");
+
+        // Orphan closing `</think>` when `<think>` was in prompt prefix
+        let orphan = "1. Analyze request\n2. Formulate reply</think>\nHello from after think.";
+        let (t_orph, a_orph) = extract_think_blocks(orphan, None);
+        assert_eq!(t_orph.as_deref(), Some("1. Analyze request\n2. Formulate reply"));
+        assert_eq!(a_orph, "Hello from after think.");
+
+        // Un-tagged Claude-distill "Thinking Process:" preamble
+        let untagged = "Thinking Process:\n1. Check persona.\n\nFinal Answer: Here is the crisp reply.";
+        let (t_un, a_un) = extract_think_blocks(untagged, None);
+        assert_eq!(t_un.as_deref(), Some("Thinking Process:\n1. Check persona."));
+        assert_eq!(a_un, "Here is the crisp reply.");
     }
 
     #[test]
