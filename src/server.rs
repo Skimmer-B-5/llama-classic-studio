@@ -341,6 +341,10 @@ pub fn build_server_args(
         args.push("--spec-draft-ngl".to_string());
         args.push(load.n_gpu_layers_draft.to_string());
     }
+    if !load.active_lora_path.trim().is_empty() && Path::new(load.active_lora_path.trim()).exists() {
+        args.push("--lora".to_string());
+        args.push(load.active_lora_path.trim().to_string());
+    }
     if cors {
         args.push("--cors".to_string());
         args.push("*".to_string());
@@ -1731,5 +1735,35 @@ mod tests {
         inf.thinking_enabled = false;
         inf.reasoning_budget = 512;
         assert_eq!(effective_reasoning_budget(&inf), 0);
+    }
+
+    #[test]
+    fn build_server_args_includes_lora_when_file_exists() {
+        let tmp = std::env::temp_dir().join(format!("orchord_lora_arg_{}.gguf", std::process::id()));
+        std::fs::write(&tmp, b"GGUF").unwrap();
+        let model = LocalModelInfo {
+            id: "m".into(),
+            display_name: "qwen".into(),
+            repo_tag: "qwen".into(),
+            file_name: "qwen.gguf".into(),
+            path: "C:\\models\\qwen.gguf".into(),
+            shard_paths: vec![],
+            size_bytes: 1000,
+            modified_secs: 0,
+            arch: "Qwen".into(),
+            quant: "Q4_K_M".into(),
+            is_embedding: false,
+            is_vision: false,
+            is_mmproj: false,
+            mmproj_candidates: vec![],
+            fit_status: FitStatus::FullGpuOffload,
+            gguf: GgufSummary::default(),
+            default_preset: "Auto (GGUF Jinja)".into(),
+        };
+        let mut load = LoadParams::default();
+        load.active_lora_path = tmp.to_string_lossy().to_string();
+        let args = build_server_args(&model, &load, &InferenceParams::default(), "127.0.0.1", 8080, false);
+        assert!(args.windows(2).any(|w| w[0] == "--lora" && w[1] == load.active_lora_path));
+        let _ = std::fs::remove_file(&tmp);
     }
 }

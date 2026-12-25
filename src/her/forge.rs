@@ -17,10 +17,13 @@ use crate::her::runner::{build_llm_client, structured_llm_json_live};
 use crate::her::web;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ForgeRequest {
     pub person_name: String,
     pub features: String,
+    pub anchor_year: Option<i32>,
+    pub is_fictional: bool,
+    pub doc_paths: Vec<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -493,19 +496,54 @@ pub fn materialize_blueprint_and_filter_into_store(
         }
     }
 
+    // Persist era cutoff, fictional canon mode, and locked era anchor memory
+    let _ = store.set_persona_era_and_mode(persona.id, req.anchor_year, req.is_fictional);
+    if req.is_fictional {
+        let era_txt = match req.anchor_year {
+            Some(y) => format!("I live inside my canon world at point/year {y} with no awareness of being fictional."),
+            None => "I live strictly inside my canon world with no awareness of being fictional.".to_string(),
+        };
+        let _ = store.ui_add_main_memory(persona.id, "era_lock", &era_txt);
+    } else if let Some(y) = req.anchor_year {
+        let _ = store.ui_add_main_memory(
+            persona.id,
+            "era_lock",
+            &format!("The current year is {y}. Events after {y} have not happened yet and I do not know them."),
+        );
+    }
+
+    // Seed utterances from authentic exemplar replies so every persona immediately has voice anchors
+    for ex in &filter_profile.subtask_exemplars {
+        if ex.authentic_reply.trim().len() >= 16 {
+            let _ = store.add_utterance(
+                persona.id,
+                ex.authentic_reply.trim(),
+                ex.situation.trim(),
+                "voice_anchor",
+                req.anchor_year,
+            );
+        }
+    }
+
     let summary = format!(
-        "Forged '{}' with {} locked rules ({} workflow, {} tool habits), {} contrastive exemplars trained, {} interests ({}).",
+        "Forged '{}' ({}) with {} locked rules, {} exemplars, {} interests.",
         persona.name,
+        if req.is_fictional {
+            "Fictional".to_string()
+        } else {
+            req.anchor_year
+                .map(|y| format!("Era {y}"))
+                .unwrap_or_else(|| "Live 2026".to_string())
+        },
         main_entries.len(),
-        filter_profile.workflow_rules.len(),
-        filter_profile.tool_patterns.len(),
         calibrated_exemplars,
         bp.fond_of_topics.len(),
-        bp.fond_of_topics.first().cloned().unwrap_or_default(),
     );
 
+    let refreshed_persona = store.get_persona(persona.id)?.unwrap_or(persona);
+
     Ok(ForgedPersonaOutcome {
-        persona,
+        persona: refreshed_persona,
         blueprint: bp,
         filter_profile,
         pre_grounded_sources: grounded,
@@ -634,12 +672,17 @@ pub async fn ask_model_and_forge_persona_live(
             .join("\n")
     };
 
+    let hindsight_block = crate::her::footprint::build_hindsight_character_prompt(
+        if name_trim.is_empty() { "this character" } else { name_trim },
+        req.anchor_year,
+        req.is_fictional,
+    );
     let sys = "You are a master character architect & biographer. \
         Analyze the target person (or custom personality features) accurately and objectively.\n\
         Return STRICT JSON describing who they are, what they are genuinely fond of, their exact speaking voice (and anti-assistant constraints), concrete study queries to search primary sources/texts, and pointed conversation questions.";
 
     let user = format!(
-        "Target Person Name: {}\nRequested Features/Traits: {}\n\nBrief Web Context:\n{}\n\n\
+        "Target Person Name: {}\nRequested Features/Traits: {}\n\n{hindsight_block}\n\nBrief Web Context:\n{}\n\n\
          Emit JSON with:\n\
          - display_name: clean name\n\
          - core_axioms: 4 concrete core beliefs written STRICTLY in first-person ('I ...', NEVER third-person 'She genuinely...' or biography prose)\n\
@@ -680,8 +723,30 @@ pub async fn ask_model_and_forge_persona_live(
         }
     };
     on_think("Saving identity into SQLite and calibrating filter...\n");
+    let mut outcome = materialize_blueprint_and_filter_into_store(store, &req, bp, profile, &pre_hits)?;
 
-    materialize_blueprint_and_filter_into_store(store, &req, bp, profile, &pre_hits)
+    // Run real digital-footprint harvest (Wikiquote + era-aware web + attached local docs + stylometry)
+    let target_name = outcome.persona.name.clone();
+    let harvest = crate::her::footprint::harvest_primary_footprint(
+        store,
+        outcome.persona.id,
+        &target_name,
+        req.anchor_year,
+        req.is_fictional,
+        &req.doc_paths,
+        host,
+        port,
+        &mut on_think,
+    )
+    .await;
+    outcome.pre_grounded_sources += harvest.web_sources_used + harvest.docs_ingested;
+    if let Ok(Some(fresh)) = store.get_persona(outcome.persona.id) {
+        outcome.persona = fresh;
+    }
+    if let Some(line) = harvest.summary_lines.first() {
+        outcome.summary = format!("{} {}", outcome.summary, line);
+    }
+    Ok(outcome)
 }
 
 /// Complete built-in test fixture for **Margaret Thatcher** obeying all 15 contrastive
@@ -692,6 +757,9 @@ pub fn margaret_thatcher_test_profile(
     let req = ForgeRequest {
         person_name: "Margaret Thatcher".into(),
         features: "Oxford research chemist turned Conservative Prime Minister; Grantham Methodist grocer upbringing; forensic arithmetic, conviction politics, zero patience for consensus waffle.".into(),
+        anchor_year: Some(1990),
+        is_fictional: false,
+        doc_paths: Vec::new(),
     };
 
     let bp = PersonaBlueprint {
@@ -978,6 +1046,7 @@ mod tests {
             &ForgeRequest {
                 person_name: "Gandhi".into(),
                 features: String::new(),
+                ..Default::default()
             },
             bp,
             fallback_profile,
@@ -1072,6 +1141,7 @@ mod tests {
             &ForgeRequest {
                 person_name: "Nikola Tesla".into(),
                 features: "Polyphase AC inventor".into(),
+                ..Default::default()
             },
             open_bp,
             open_profile,

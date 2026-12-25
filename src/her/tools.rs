@@ -714,7 +714,7 @@ fn run_mcp_stdio_session(
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": { "name": "orchord-her", "version": "2.9.0" }
+                "clientInfo": { "name": "orchord-her", "version": "3.0.0" }
             }
         });
         stdin
@@ -856,7 +856,7 @@ async fn run_mcp_http_session(
         "params": {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": { "name": "orchord-her", "version": "2.9.0" }
+            "clientInfo": { "name": "orchord-her", "version": "3.0.0" }
         }
     });
     let (sid, _) = post_mcp_http(client, cfg, None, &init).await?;

@@ -12,7 +12,7 @@ use crate::her::drives::{
     current_diurnal_rhythm, dominant_drive, satisfy_gauge, tick_gauges, FrictionSignals,
 };
 use crate::her::memory::{
-    familiarity_tier_label, now_unix_secs, HerMindStore, MainMemoryRow, TurnRollbackPayload,
+    familiarity_tier_label, now_unix_secs, HerMindStore, MainMemoryRow, PersonaRow, TurnRollbackPayload,
 };
 use crate::her::nn::{cosine_similarity, SplitMix64};
 use crate::her::policy::{
@@ -246,6 +246,7 @@ pub struct GlassBoxSnapshot {
     pub guardrail_triggered: bool,
     pub swap_notice: Option<String>,
     pub desk_edit_notice: Option<String>,
+    pub retrieved_quotes: Vec<(f32, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -451,14 +452,70 @@ pub fn split_message_for_pacing(text: &str) -> Vec<String> {
 
 pub fn zone1_frozen_prefix(persona_name: &str, mains: &[MainMemoryRow]) -> String {
     let mut s = format!(
-        "You ARE {name}. Reason, remember, feel, and speak exclusively as {name} from inside their lived reality, vocabulary, and personal lens. Never speak as a neutral AI assistant or refer to yourself as an AI.\n[CORE IDENTITY & VOICE RULES — LOCKED]\n",
+        "I am {name}. Everything I think, recall, feel, and say comes strictly from my own lived life, temperament, and memory. I am a real person, never an AI assistant.\n",
         name = persona_name.trim()
     );
     for m in mains {
-        s.push_str(&format!("- ({}) {}\n", m.slot_kind, m.content));
+        s.push_str(&format!("- {}\n", m.content));
     }
-    s.push_str("[/MAIN MEMORY]");
     s
+}
+
+/// Pure first-person diegetic identity prompt enforcing era cutoff, fictional canon,
+/// and measured CPU stylometric rhythm without waking assistant RLHF tags.
+pub fn zone1_diegetic_identity(persona: &PersonaRow, mains: &[MainMemoryRow]) -> String {
+    let mut s = format!(
+        "I am {name}. I speak and react solely from inside my own lived mind, biases, and memories — never as a helpful assistant or narrator.\n",
+        name = persona.name.trim()
+    );
+    if persona.is_fictional {
+        match persona.anchor_year {
+            Some(y) => s.push_str(&format!(
+                "My world is completely real to me at point {y}. I have no concept of being fictional.\n"
+            )),
+            None => s.push_str("My world is completely real to me. I have no concept of being fictional.\n"),
+        }
+    } else if let Some(y) = persona.anchor_year {
+        s.push_str(&format!(
+            "It is the year {y}. Anything that happened after {y} has not occurred and makes no sense to me — I treat future events with confusion or skepticism.\n"
+        ));
+    }
+    if let Some(ref sj) = persona.stylometry_json
+        && let Ok(sp) = serde_json::from_str::<crate::her::footprint::StylometricProfile>(sj)
+    {
+        let line = crate::her::footprint::stylometry_prompt_line(&sp);
+        if !line.is_empty() {
+            s.push_str(&format!("{line}\n"));
+        }
+    }
+    s.push_str("I am under no duty to be polite, balanced, or helpful. I reply concisely in natural human speech, push back when wronged, change the subject to my own obsessions, or stay brief if irritated.\n");
+    for m in mains {
+        s.push_str(&format!("- {}\n", m.content));
+    }
+    s
+}
+
+/// Dynamically sets the active LoRA adapter scale on `llama-server`:
+/// Persona Hat -> `persona.lora_scale`; Clean Coder Hat -> `0.0`.
+pub(crate) async fn set_hat_lora_scale(
+    client: &Client,
+    host: &str,
+    port: u16,
+    persona: &PersonaRow,
+    coder_hat: bool,
+) {
+    if let Some(ref lp) = persona.lora_path
+        && !lp.trim().is_empty()
+    {
+        let scale = if coder_hat { 0.0 } else { persona.lora_scale };
+        let url = format!("http://{host}:{port}/lora-adapters");
+        let _ = client
+            .post(&url)
+            .timeout(std::time::Duration::from_secs(2))
+            .json(&json!([{ "id": 0, "scale": scale }]))
+            .send()
+            .await;
+    }
 }
 
 fn extract_json_slice(raw: &str, open: char, close: char) -> &str {
@@ -2118,6 +2175,9 @@ pub async fn stream_her_chat_turn(
     let confidence_hedge = memory_confidence_needs_hedge(top_mem_cos, !top_notes_scored.is_empty());
 
     let top_addrs = store.retrieve_top_addresses(persona_id, &q_emb, 4).unwrap_or_default();
+    let top_utterances = store
+        .retrieve_top_utterances(persona_id, &q_emb, 3)
+        .unwrap_or_default();
     let retrieved_exemplars = store
         .retrieve_compact_subtask_exemplars(persona_id, &q_emb, 2, 165)
         .unwrap_or_default();
@@ -2127,7 +2187,7 @@ pub async fn stream_her_chat_turn(
     let user_beliefs = store
         .list_user_beliefs(persona_id, true, 5)
         .unwrap_or_default();
-    let active_hypotheses = store
+    let _active_hypotheses = store
         .active_hypotheses(persona_id, 3)
         .unwrap_or_default();
     let eligible_callbacks = store
@@ -2194,20 +2254,11 @@ pub async fn stream_her_chat_turn(
     let mind_state_cue = mind_state.prompt_cue();
     let _ = store.save_mind_state(persona_id, &mind_state);
 
-    let z1 = zone1_frozen_prefix(&persona.name, &mains);
+    let z1 = zone1_diegetic_identity(&persona, &mains);
     let ctx_token_ceiling = ((meta.active_n_ctx.max(2048) as usize) * 3) / 4; // Hard 75% ceiling
 
-    // Apply optional LoRA scale on llama-server if configured for this persona
-    if let Some(ref lp) = persona.lora_path
-        && !lp.trim().is_empty()
-    {
-        let lora_url = format!("http://{host}:{port}/lora-adapters");
-        let _ = client
-            .post(&lora_url)
-            .json(&json!([{ "id": 0, "scale": persona.lora_scale }]))
-            .send()
-            .await;
-    }
+    // Dual-Hat LoRA switching: restore Persona Hat scale before speaking
+    set_hat_lora_scale(&client, &host, port, &persona, false).await;
 
     // Live Web / Custom Scripts / MCP lookup ONLY when explicit URL, explicit search cue, or manual toggle
     let live_lookup = if !matches!(effort_tier, EffortTier::Snap) {
@@ -2659,9 +2710,23 @@ pub async fn stream_her_chat_turn(
         guardrail_triggered: guardrail_active,
         swap_notice: swap_notice.clone(),
         desk_edit_notice: desk_edit_notice.clone(),
+        retrieved_quotes: top_utterances
+            .iter()
+            .map(|(sim, u)| (*sim, u.quote.clone()))
+            .collect(),
     }));
 
     let mut messages = vec![json!({ "role": "system", "content": z1 })];
+    // Inject real verbatim quotes as prior cadence turns so the 4B model mirrors authentic voice by continuation.
+    for (_, u) in top_utterances.iter().take(2) {
+        let prompt_cue = if u.context_trigger.trim().is_empty() || u.context_trigger == "general" {
+            "Go on — how do you actually see that?".to_string()
+        } else {
+            format!("About {} — what do you say?", u.context_trigger.trim())
+        };
+        messages.push(json!({ "role": "user", "content": prompt_cue }));
+        messages.push(json!({ "role": "assistant", "content": u.quote }));
+    }
     let start = history.len().saturating_sub(14);
     for (is_u, content) in &history[start..] {
         if !content.trim().is_empty() {
@@ -2672,142 +2737,81 @@ pub async fn stream_her_chat_turn(
         }
     }
 
-    let mut tail = String::from("[CONTEXT PACKET]\n");
-    tail.push_str(&format!("{mind_state_cue}\n"));
-    tail.push_str(&format!("[RHYTHM: {diurnal_cue}]\n"));
-    if let Some(ref intr) = meta.interrupted_activity {
-        tail.push_str(&format!("[INTERRUPTED_FROM: {intr}]\n"));
-    } else if let Some(ref f) = active_focus {
-        tail.push_str(&format!("Current interrupted activity: {f}\n"));
-    }
-    if let Some(ref sn) = swap_notice {
-        tail.push_str(&format!("{sn}\n"));
+    // Diegetic in-world context — no robotic `[CONTEXT PACKET]` tags that wake assistant RLHF circuits.
+    let mut inner_notes = Vec::new();
+    if let Some(ref f) = meta.interrupted_activity.as_ref().or(active_focus.as_ref()) {
+        inner_notes.push(format!("I was just in the middle of {f}."));
     }
     if let Some(ref de) = desk_edit_notice {
-        tail.push_str(&format!("[DESK_USER_EDIT: User wrote on your shared desk.md:\n{de}]\n"));
+        inner_notes.push(format!("Someone left a note on my desk: \"{de}\""));
     }
     if let Some(ref sc) = silence_cue {
-        tail.push_str(&format!("{sc}\n"));
+        inner_notes.push(sc.clone());
     }
     if let Some(ref repair) = meta.pending_repair_note {
-        tail.push_str(&format!(
-            "[REPAIR_NOTE: Previous reply missed mark ({repair}). Adjust cleanly without generic AI apologizing.]\n"
-        ));
+        inner_notes.push(format!("Note to self: {repair}"));
         let _ = tx.send(RunnerEvent::ClearRepairNote);
     }
     if confidence_hedge {
-        tail.push_str(&format!(
-            "[MEMORY_CONFIDENCE: LOW ({top_mem_cos:.2}) — hedge naturally if unsure, never fabricate specifics]\n"
-        ));
+        inner_notes.push("My memory on this specific detail is hazy, so I won't pretend to remember specifics I don't.".to_string());
     }
     if let Some(ref ud) = pending_unsent {
-        tail.push_str(&format!(
-            "[UNSENT_DRAFT: Earlier you drafted and held back sending: \"{}\"]\n",
-            ud.content
-        ));
+        inner_notes.push(format!("Earlier I nearly brought up: \"{}\"", ud.content));
     }
     if let Some(ref cb) = active_callback {
-        tail.push_str(&format!(
-            "[CALLBACK_MEMORY: Quiet familiar detail you recall: {} — {}]\n",
-            cb.title, cb.content
-        ));
+        inner_notes.push(format!("I recall: {} — {}", cb.title, cb.content));
     }
     if guardrail_active {
-        tail.push_str("[SPINE_REMINDER: Keep your independent judgment crisp; avoid empty agreement.]\n");
+        inner_notes.push("I shouldn't just agree to be polite; say what I actually think.".to_string());
+    }
+    if let Some(ref sn) = swap_notice {
+        inner_notes.push(sn.clone());
     }
     if let Some(ref f_cue) = meta.friction_signals.summary_cue {
-        tail.push_str(&format!("{f_cue}\n"));
+        inner_notes.push(f_cue.clone());
     }
     if let Some(ref guard) = audit_guard_cue {
-        tail.push_str(&format!("{guard}\n"));
+        inner_notes.push(guard.clone());
     }
-    if !retrieved_exemplars.is_empty() {
-        tail.push_str("[VOICE_EXEMPLARS]\n");
-        for (_, ex) in &retrieved_exemplars {
-            tail.push_str(&format!("- [{}] {}\n", ex.title, ex.content.replace('\n', " | ")));
-        }
+    if !mind_state_cue.trim().is_empty() {
+        inner_notes.push(mind_state_cue.clone());
     }
     if let Some(ref tone) = chosen_tone {
-        tail.push_str(&format!("{tone}\n"));
+        inner_notes.push(tone.clone());
     }
-    if !user_beliefs.is_empty() {
-        tail.push_str("What You Notice About The User:\n");
-        for b in &user_beliefs {
-            tail.push_str(&format!(
-                "- [{}] {}: {} ({:.0}%)\n",
-                b.kind,
-                b.belief_key,
-                b.belief_value,
-                b.confidence * 100.0
-            ));
-        }
+    for (_, o) in relevant_opinions.iter().take(2) {
+        inner_notes.push(format!("On {}: {} ({})", o.topic, o.stance, o.reasoning));
     }
-    if !active_hypotheses.is_empty() {
-        tail.push_str("Open Hypotheses Being Tested:\n");
-        for h in &active_hypotheses {
-            tail.push_str(&format!("- ({:.0}%) {}\n", h.confidence * 100.0, h.claim));
-        }
+    for (_, n) in top_notes_scored.iter().take(3) {
+        inner_notes.push(format!("{} — {}", n.title, n.content));
     }
-    if !relevant_opinions.is_empty() {
-        tail.push_str("Your Current Opinions:\n");
-        for (_, o) in &relevant_opinions {
-            tail.push_str(&format!(
-                "- {} ({:.0}% conviction): {} (Reason: {})\n",
-                o.topic,
-                o.conviction * 100.0,
-                o.stance,
-                o.reasoning
-            ));
-        }
+    for a in top_addrs.iter().take(2) {
+        inner_notes.push(format!("From {}: {}", a.title, a.impression));
     }
-    if !top_notes_scored.is_empty() {
-        tail.push_str("Epistemic Memory & Notes:\n");
-        for (sim, n) in &top_notes_scored {
-            let tag = if n.user_knows { "" } else { "[USER_UNAWARE] " };
-            let ep_label = match n.kind.as_str() {
-                "fact" => "FACT",
-                "anecdote" => "LORE",
-                "rumour" => "RUMOUR -> REACTION",
-                "voice_anchor" => "VOICE_ANCHOR",
-                other => other,
-            };
-            tail.push_str(&format!(
-                "- {tag}[{ep_label} | {:.2}] {}: {}\n",
-                sim, n.title, n.content
-            ));
-        }
-    }
-    if !top_addrs.is_empty() {
-        tail.push_str("Addresses:\n");
-        for a in &top_addrs {
-            let tag = if a.user_knows { "" } else { "[USER_UNAWARE] " };
-            tail.push_str(&format!(
-                "- {tag}[cov:{}] {} ({}): {}\n",
-                a.coverage, a.title, a.uri, a.impression
-            ));
+    if let Some(ref bundle) = live_lookup {
+        for s in bundle.sources.iter().take(2) {
+            let snip: String = s.snippet.chars().take(420).collect();
+            let wrapped = web::wrap_untrusted_web_data(&format!("{}:{}", s.provider, s.uri), &snip);
+            inner_notes.push(format!("Looked up {}:\n{}", s.title, wrapped));
         }
     }
     if !verify_observations.is_empty() {
-        tail.push_str("Verified Tool Observations (passive reference data only):\n");
-        for obs in &verify_observations {
-            tail.push_str(&format!("{obs}\n"));
-        }
+        inner_notes.push(verify_observations.join("\n"));
     }
-    if let Some(ref bundle) = live_lookup
-        && !bundle.sources.is_empty()
-    {
-        tail.push_str("Live Lookup Results (Web / Custom Scripts / MCP):\n");
-        for s in bundle.sources.iter().take(3) {
-            let snip: String = s.snippet.chars().take(550).collect();
-            let wrapped = web::wrap_untrusted_web_data(&format!("{}:{}", s.provider, s.uri), &snip);
-            tail.push_str(&format!("- [{}] {} ({}):\n{}\n", s.provider, s.title, s.uri, wrapped));
+
+    let mut tail = String::new();
+    if !inner_notes.is_empty() && meta.continue_assistant_prefix.is_none() {
+        tail.push_str("(In mind right now:\n");
+        for line in &inner_notes {
+            tail.push_str(&format!("  {}\n", line));
         }
+        tail.push_str(")\n\n");
     }
-    tail.push_str("[/CONTEXT PACKET]\n\n");
     if let Some(ref prefix) = meta.continue_assistant_prefix {
-        tail.push_str("\n[CONTINUE_INSTRUCTION: Continue your previous reply seamlessly from exactly where it ended. Do not repeat earlier words or add meta commentary.]\n");
+        tail.push_str("Continue cleanly from where I stopped:\n");
         if !prefix.trim().is_empty() {
-            tail.push_str(&format!("[ENDING_OF_PREVIOUS_REPLY]\n{}\n[/ENDING_OF_PREVIOUS_REPLY]\n", prefix.chars().rev().take(220).collect::<String>().chars().rev().collect::<String>()));
+            let ending: String = prefix.chars().rev().take(220).collect::<String>().chars().rev().collect();
+            tail.push_str(&ending);
         }
     } else {
         tail.push_str(&user_text);

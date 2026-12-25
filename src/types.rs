@@ -259,6 +259,8 @@ pub struct LoadParams {
     pub backend_kind: BackendKind,
     pub custom_server_path: String,
     pub jinja_auto: bool,
+    #[serde(default)]
+    pub active_lora_path: String,
 }
 
 impl Default for LoadParams {
@@ -290,6 +292,7 @@ impl Default for LoadParams {
             backend_kind: BackendKind::Cuda12,
             custom_server_path: String::new(),
             jinja_auto: true,
+            active_lora_path: String::new(),
         }
     }
 }
