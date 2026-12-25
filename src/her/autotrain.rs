@@ -2048,6 +2048,7 @@ mod tests {
             crate::her::forge::ForgeRequest {
                 person_name: "Mahatma Gandhi".into(),
                 features: String::new(),
+                ..Default::default()
             },
         )
         .await

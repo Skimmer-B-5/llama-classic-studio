@@ -85,6 +85,21 @@ pub struct PersonaRow {
     pub lora_scale: f32,
     pub cvec_path: Option<String>,
     pub cvec_scale: f32,
+    pub anchor_year: Option<i32>,
+    pub is_fictional: bool,
+    pub stylometry_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UtteranceRow {
+    pub id: i64,
+    pub persona_id: i64,
+    pub quote: String,
+    pub context_trigger: String,
+    pub source_label: String,
+    pub source_year: Option<i32>,
+    pub embedding: Vec<f32>,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -722,6 +737,39 @@ impl HerMindStore {
             "cvec_scale",
             "ALTER TABLE personas ADD COLUMN cvec_scale REAL NOT NULL DEFAULT 0.0;",
         )?;
+        ensure_column(
+            &conn,
+            "personas",
+            "anchor_year",
+            "ALTER TABLE personas ADD COLUMN anchor_year INTEGER;",
+        )?;
+        ensure_column(
+            &conn,
+            "personas",
+            "is_fictional",
+            "ALTER TABLE personas ADD COLUMN is_fictional INTEGER NOT NULL DEFAULT 0;",
+        )?;
+        ensure_column(
+            &conn,
+            "personas",
+            "stylometry_json",
+            "ALTER TABLE personas ADD COLUMN stylometry_json TEXT;",
+        )?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS utterances (
+                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                 persona_id      INTEGER NOT NULL,
+                 quote           TEXT NOT NULL,
+                 context_trigger TEXT NOT NULL DEFAULT 'general',
+                 source_label    TEXT NOT NULL DEFAULT '',
+                 source_year     INTEGER,
+                 embedding       BLOB NOT NULL,
+                 created_at      INTEGER NOT NULL,
+                 FOREIGN KEY(persona_id) REFERENCES personas(id) ON DELETE CASCADE
+             );
+             CREATE INDEX IF NOT EXISTS idx_utterances_persona ON utterances(persona_id);",
+        )
+        .map_err(|e| format!("Migration (utterances) error: {e}"))?;
 
         Ok(store)
     }
@@ -800,7 +848,8 @@ impl HerMindStore {
                 "SELECT id, name, gauges_json, charnet_blob, active_flag, created_at, updated_at,
                         last_model_name, last_exit_tone, last_user_interaction_at, desk_file_hash, familiarity_score,
                         shelf_path, shelf_snapshot_json,
-                        mind_state_json, lora_path, lora_scale, cvec_path, cvec_scale
+                        mind_state_json, lora_path, lora_scale, cvec_path, cvec_scale,
+                        anchor_year, is_fictional, stylometry_json
                  FROM personas ORDER BY active_flag DESC, updated_at DESC, id DESC",
             )
             .map_err(|e| e.to_string())?;
@@ -820,7 +869,8 @@ impl HerMindStore {
             "SELECT id, name, gauges_json, charnet_blob, active_flag, created_at, updated_at,
                     last_model_name, last_exit_tone, last_user_interaction_at, desk_file_hash, familiarity_score,
                     shelf_path, shelf_snapshot_json,
-                    mind_state_json, lora_path, lora_scale, cvec_path, cvec_scale
+                    mind_state_json, lora_path, lora_scale, cvec_path, cvec_scale,
+                    anchor_year, is_fictional, stylometry_json
              FROM personas WHERE id = ?1",
             params![persona_id],
             Self::map_persona,
@@ -860,6 +910,9 @@ impl HerMindStore {
             lora_scale: row.get::<_, Option<f32>>(16)?.unwrap_or(1.0),
             cvec_path: row.get(17)?,
             cvec_scale: row.get::<_, Option<f32>>(18)?.unwrap_or(0.0),
+            anchor_year: row.get(19)?,
+            is_fictional: row.get::<_, Option<i64>>(20)?.unwrap_or(0) != 0,
+            stylometry_json: row.get(21)?,
         })
     }
 
@@ -905,6 +958,150 @@ impl HerMindStore {
             params![lp, lora_scale, cp, cvec_scale, now_unix_secs(), persona_id],
         )
         .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_persona_era_and_mode(
+        &self,
+        persona_id: i64,
+        anchor_year: Option<i32>,
+        is_fictional: bool,
+    ) -> Result<(), String> {
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE personas SET anchor_year = ?1, is_fictional = ?2, updated_at = ?3 WHERE id = ?4",
+            params![
+                anchor_year,
+                if is_fictional { 1i64 } else { 0i64 },
+                now_unix_secs(),
+                persona_id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn save_persona_stylometry(
+        &self,
+        persona_id: i64,
+        stylometry_json: &str,
+    ) -> Result<(), String> {
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE personas SET stylometry_json = ?1, updated_at = ?2 WHERE id = ?3",
+            params![stylometry_json, now_unix_secs(), persona_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn add_utterance(
+        &self,
+        persona_id: i64,
+        quote: &str,
+        context_trigger: &str,
+        source_label: &str,
+        source_year: Option<i32>,
+    ) -> Result<i64, String> {
+        let clean = quote.trim();
+        if clean.is_empty() {
+            return Err("Quote cannot be empty.".to_string());
+        }
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM utterances WHERE persona_id = ?1 AND LOWER(TRIM(quote)) = LOWER(TRIM(?2)) LIMIT 1",
+                params![persona_id, clean],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(id) = existing {
+            return Ok(id);
+        }
+        let emb = self.embed(&format!("{context_trigger} {clean}"));
+        let now = now_unix_secs();
+        conn.execute(
+            "INSERT INTO utterances (persona_id, quote, context_trigger, source_label, source_year, embedding, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                persona_id,
+                clean,
+                context_trigger.trim(),
+                source_label.trim(),
+                source_year,
+                encode_f32s(&emb),
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_utterances(
+        &self,
+        persona_id: i64,
+        limit: usize,
+    ) -> Result<Vec<UtteranceRow>, String> {
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, persona_id, quote, context_trigger, source_label, source_year, embedding, created_at
+                 FROM utterances WHERE persona_id = ?1 ORDER BY id DESC LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![persona_id, limit as i64], |r| {
+                let blob: Vec<u8> = r.get(6)?;
+                Ok(UtteranceRow {
+                    id: r.get(0)?,
+                    persona_id: r.get(1)?,
+                    quote: r.get(2)?,
+                    context_trigger: r.get(3)?,
+                    source_label: r.get(4)?,
+                    source_year: r.get(5)?,
+                    embedding: decode_f32s(&blob),
+                    created_at: r.get(7)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn retrieve_top_utterances(
+        &self,
+        persona_id: i64,
+        query_emb: &[f32],
+        limit: usize,
+    ) -> Result<Vec<(f32, UtteranceRow)>, String> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let all = self.list_utterances(persona_id, 400)?;
+        let mut scored: Vec<(f32, UtteranceRow)> = all
+            .into_iter()
+            .map(|u| {
+                let sim = if query_emb.is_empty() || u.embedding.is_empty() {
+                    0.0
+                } else {
+                    cosine_similarity(query_emb, &u.embedding)
+                };
+                (sim, u)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        scored.truncate(limit);
+        Ok(scored)
+    }
+
+    pub fn delete_utterance(&self, id: i64) -> Result<(), String> {
+        let conn = self.connect().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM utterances WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -4120,6 +4317,51 @@ mod v26_tests {
         assert!((reloaded.lora_scale - 0.85).abs() < 1e-4);
         assert_eq!(reloaded.cvec_path.as_deref(), Some("C:\\cvec\\sharp.gguf"));
         assert!((reloaded.cvec_scale - 0.4).abs() < 1e-4);
+
+        // v3.0.0 era lock, stylometry, and utterances deduplication + semantic retrieval
+        store.set_persona_era_and_mode(p1.id, Some(1843), false).unwrap();
+        store
+            .save_persona_stylometry(p1.id, r#"{"avg_sentence_words":11.5}"#)
+            .unwrap();
+        let r2 = store.get_persona(p1.id).unwrap().unwrap();
+        assert_eq!(r2.anchor_year, Some(1843));
+        assert!(!r2.is_fictional);
+        assert!(r2.stylometry_json.as_deref().unwrap_or("").contains("11.5"));
+
+        let u1 = store
+            .add_utterance(
+                p1.id,
+                "The Analytical Engine weaves algebraical patterns just as the Jacquard loom weaves flowers.",
+                "technology",
+                "Note A",
+                Some(1843),
+            )
+            .unwrap();
+        let u1_dup = store
+            .add_utterance(
+                p1.id,
+                "  the analytical engine weaves algebraical patterns just as the jacquard loom weaves flowers.  ",
+                "dup",
+                "Note A",
+                Some(1843),
+            )
+            .unwrap();
+        assert_eq!(u1, u1_dup, "add_utterance must deduplicate case-insensitively");
+        store
+            .add_utterance(
+                p1.id,
+                "I stayed up all night practicing the harp until my fingers ached.",
+                "music",
+                "Letter",
+                Some(1841),
+            )
+            .unwrap();
+        let q = store.embed("Jacquard loom and algebraical patterns");
+        let top = store.retrieve_top_utterances(p1.id, &q, 1).unwrap();
+        assert_eq!(top.len(), 1);
+        assert!(top[0].1.quote.contains("Jacquard"));
+        store.delete_utterance(u1).unwrap();
+        assert_eq!(store.list_utterances(p1.id, 10).unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
