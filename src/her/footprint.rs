@@ -598,7 +598,7 @@ pub async fn harvest_primary_footprint(
     if !era_filtered.is_empty() && port > 0 {
         let joined: String = era_filtered.join("\n\n").chars().take(2800).collect();
         let hindsight = build_hindsight_character_prompt(person_name, anchor_year, is_fictional);
-        let sys = "Extract REAL verbatim first-person quotes and concise era-accurate facts from the provided primary text. Return strict JSON {\"quotes\":[{\"quote\":\"...\",\"trigger\":\"...\"}],\"facts\":[\"...\"]}.";
+        let sys = "Extract REAL verbatim first-person quotes and concise era-accurate facts (including candid adult biography, relationships, vices, flaws, and controversies — never sanitize into a textbook) from the provided primary text. Return strict JSON {\"quotes\":[{\"quote\":\"...\",\"trigger\":\"...\"}],\"facts\":[\"...\"]}.";
         let user = format!(
             "{hindsight}\n\nSOURCE TEXT:\n{joined}\n\n\
              Extract up to 6 authentic first-person quotes (exact wording, concise) and up to 5 concrete facts."

@@ -1282,6 +1282,27 @@ impl HerMindStore {
         Ok(())
     }
 
+    /// Removes legacy built-in starter/test personas left over from earlier versions.
+    pub fn delete_legacy_preset_personas(&self) -> Result<usize, String> {
+        let legacy = [
+            "strategist",
+            "wanderer",
+            "obsessive strategist",
+            "midnight wanderer",
+            "margaret thatcher",
+        ];
+        let list = self.list_personas()?;
+        let mut removed = 0usize;
+        for p in list {
+            let low = p.name.trim().to_ascii_lowercase();
+            if legacy.contains(&low.as_str()) {
+                self.delete_persona(p.id)?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
     pub fn record_ranking(
         &self,
         persona_id: i64,
@@ -3743,6 +3764,78 @@ impl HerMindStore {
         self.get_persona(pid)?
             .ok_or_else(|| "Imported epistemic persona disappeared".to_string())
     }
+
+    /// Exports a clean, human-readable `.json` epistemic persona pack (replaces legacy `.charnet` exports).
+    pub fn export_epistemic_json(&self, persona_id: i64) -> Result<Vec<u8>, String> {
+        let persona = self
+            .get_persona(persona_id)?
+            .ok_or_else(|| "Persona not found".to_string())?;
+        let mains = self.list_main_memory(persona_id)?;
+        let adds = self.list_additional_memories(persona_id, None, 250)?;
+        let utts = self.list_utterances(persona_id, 60)?;
+
+        let mut canon_lock = Vec::new();
+        let mut system_spine = Vec::new();
+        for m in mains {
+            if m.slot_kind == "canon_lock" || m.slot_kind == "era_lock" {
+                canon_lock.push(m.content);
+            } else {
+                system_spine.push(m.content);
+            }
+        }
+
+        let mut facts = Vec::new();
+        let mut anecdotes = Vec::new();
+        let mut rumours = Vec::new();
+        let mut voice_anchors = Vec::new();
+
+        for a in adds {
+            let tags: Vec<String> = a
+                .title
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            match a.kind.as_str() {
+                "fact" => facts.push(EpistemicFact { tags, text: a.content }),
+                "anecdote" => anecdotes.push(EpistemicFact { tags, text: a.content }),
+                "rumour" => {
+                    let (myth, reaction) = a
+                        .content
+                        .strip_prefix("Myth: ")
+                        .and_then(|s| s.split_once(" | Reaction: "))
+                        .map(|(m, r)| (m.to_string(), r.to_string()))
+                        .unwrap_or_else(|| (a.content.clone(), String::new()));
+                    rumours.push(EpistemicRumour { tags, myth, reaction });
+                }
+                "voice_anchor" => voice_anchors.push(VoiceAnchor {
+                    user: a.title,
+                    assistant: a.content,
+                }),
+                _ => {}
+            }
+        }
+        // Include real verbatim quotes as voice anchors when none were explicitly tagged
+        if voice_anchors.is_empty() {
+            for u in utts.into_iter().take(15) {
+                voice_anchors.push(VoiceAnchor {
+                    user: u.context_trigger,
+                    assistant: u.quote,
+                });
+            }
+        }
+
+        let pack = EpistemicPersonaPack {
+            name: persona.name,
+            canon_lock,
+            system_spine,
+            facts,
+            anecdotes,
+            rumours,
+            voice_anchors,
+        };
+        serde_json::to_vec_pretty(&pack).map_err(|e| format!("JSON persona export error: {e}"))
+    }
 }
 
 #[cfg(test)]
@@ -4362,6 +4455,64 @@ mod v26_tests {
         assert!(top[0].1.quote.contains("Jacquard"));
         store.delete_utterance(u1).unwrap();
         assert_eq!(store.list_utterances(p1.id, 10).unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_epistemic_json_roundtrips_and_deletes_legacy_presets() {
+        let dir = std::env::temp_dir().join(format!(
+            "orchord_her_json_export_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = HerMindStore::open_at(
+            dir.join("her_minds.db"),
+            dir.join("her_vault"),
+            Arc::new(crate::her::embedder::HotCpuEmbedder::fallback_only()),
+        )
+        .unwrap();
+        let p_legacy = store
+            .create_persona_from_preset(StarterPreset::ObsessiveStrategist)
+            .unwrap();
+        let p_legacy2 = store
+            .create_persona_from_preset(StarterPreset::MidnightWanderer)
+            .unwrap();
+        let p_custom = store
+            .create_persona(
+                "Custom Real Person",
+                Vec::new(),
+                &[
+                    ("axiom".into(), "I speak bluntly about my own life.".into()),
+                    ("era_lock".into(), "It is 1998.".into()),
+                ],
+                None,
+            )
+            .unwrap();
+        store
+            .add_additional_memory(p_custom.id, "fact", "bio,london", "Lived in Camden.", false, 0.9)
+            .unwrap();
+        store
+            .add_utterance(p_custom.id, "Say what actually happened.", "honesty", "Interview", Some(1998))
+            .unwrap();
+
+        let json_bytes = store.export_epistemic_json(p_custom.id).unwrap();
+        let pack: EpistemicPersonaPack = serde_json::from_slice(&json_bytes).unwrap();
+        assert_eq!(pack.name, "Custom Real Person");
+        assert_eq!(pack.canon_lock.len(), 1);
+        assert_eq!(pack.system_spine.len(), 1);
+        assert_eq!(pack.facts.len(), 1);
+        assert_eq!(pack.voice_anchors.len(), 1);
+
+        let reimp = store.import_epistemic_json(&json_bytes).unwrap();
+        assert_eq!(reimp.id, p_custom.id, "JSON reimport upserts cleanly");
+
+        let removed = store.delete_legacy_preset_personas().unwrap();
+        assert_eq!(removed, 2);
+        let remaining = store.list_personas().unwrap();
+        assert!(!remaining.iter().any(|p| p.id == p_legacy.id || p.id == p_legacy2.id));
+        assert!(remaining.iter().any(|p| p.id == p_custom.id));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

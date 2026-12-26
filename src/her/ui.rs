@@ -15,8 +15,7 @@ use crate::her::autotrain::{
 };
 use crate::her::footprint::{stylometry_prompt_line, StylometricProfile};
 use crate::her::forge::{
-    ask_model_and_forge_persona_live, ensure_margaret_thatcher_seeded_once, ForgeRequest,
-    ForgedPersonaOutcome,
+    ask_model_and_forge_persona_live, ForgeRequest, ForgedPersonaOutcome,
 };
 use crate::her::lora_lab::{estimate_lora_pair_count, export_persona_lora_pack};
 use crate::her::memory::{
@@ -208,6 +207,8 @@ pub struct HerUiState {
     pub show_system_prompt: bool,
     pub her_thinking_enabled: bool,
     pub manual_live_lookup: bool,
+    pub explicit_search_enabled: bool,
+    pub confirm_clear_legacy: bool,
     pub chat_messages: Vec<HerChatMsg>,
     pub chat_input: String,
     pub chat_streaming: bool,
@@ -304,6 +305,8 @@ impl HerUiState {
             show_system_prompt: false,
             her_thinking_enabled: false,
             manual_live_lookup: false,
+            explicit_search_enabled: crate::her::tools::load_tools_config().explicit_search,
+            confirm_clear_legacy: false,
             chat_messages: Vec::new(),
             chat_input: String::new(),
             chat_streaming: false,
@@ -365,11 +368,6 @@ impl HerUiState {
             status_banner: None,
         };
 
-        if let Some(ref s) = st.store
-            && let Some(tid) = ensure_margaret_thatcher_seeded_once(s)
-        {
-            st.selected_persona_id = Some(tid);
-        }
         st.refresh_all();
         if let Some(pid) = st.selected_persona_id {
             load_persona_chat_history(&mut st, pid);
@@ -799,36 +797,149 @@ fn era_badge_text(p: &PersonaRow) -> (String, bool) {
     }
 }
 
-fn open_persona_file_loader(state: &mut HerUiState) {
-    let Some(ref store) = state.store else {
+fn open_universal_file_loader(state: &mut HerUiState) {
+    let Some(store) = state.store.clone() else {
         return;
     };
-    if let Some(path) = rfd::FileDialog::new()
-        .add_filter("Persona Pack", &["charnet", "json"])
-        .pick_file()
-        && let Ok(bytes) = std::fs::read(&path)
-    {
+    let Some(files) = rfd::FileDialog::new()
+        .add_filter(
+            "Documents, Transcripts, JSON & LoRAs",
+            &[
+                "txt", "md", "pdf", "srt", "vtt", "html", "htm", "csv", "json", "jsonl", "gguf",
+            ],
+        )
+        .add_filter("All Files", &["*"])
+        .pick_files()
+    else {
+        return;
+    };
+
+    let mut docs_to_ingest: Vec<PathBuf> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    let active_pid = state.selected_persona_id;
+
+    for path in files {
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let res = if ext == "json" {
-            store.import_epistemic_json(&bytes)
-        } else {
-            store.import_charnet_bundle(&bytes)
-        };
-        match res {
-            Ok(p) => {
-                let name = p.name.clone();
-                let pid = p.id;
-                state.refresh_all();
-                reset_persona_transient_state(state, pid);
-                state.status_banner = Some(format!("Loaded persona '{name}'."));
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+
+        if ext == "gguf" {
+            if let Some(pid) = active_pid
+                && let Ok(Some(pr)) = store.get_persona(pid)
+            {
+                let ps = path.to_string_lossy().to_string();
+                match store.set_persona_steering(
+                    pid,
+                    Some(&ps),
+                    state.lora_scale_draft,
+                    pr.cvec_path.as_deref(),
+                    pr.cvec_scale,
+                ) {
+                    Ok(()) => notes.push(format!("Attached LoRA '{fname}'")),
+                    Err(e) => notes.push(format!("LoRA error ({fname}): {e}")),
+                }
+            } else {
+                notes.push(format!("Create/select a persona first before attaching '{fname}'"));
             }
-            Err(e) => state.status_banner = Some(format!("Import failed: {e}")),
+            continue;
+        }
+
+        if ext == "json"
+            && let Ok(bytes) = std::fs::read(&path)
+            && let Ok(pack) = serde_json::from_slice::<crate::her::memory::EpistemicPersonaPack>(&bytes)
+            && !pack.name.trim().is_empty()
+            && (!pack.system_spine.is_empty()
+                || !pack.facts.is_empty()
+                || !pack.anecdotes.is_empty()
+                || !pack.rumours.is_empty()
+                || !pack.voice_anchors.is_empty()
+                || !pack.canon_lock.is_empty())
+        {
+            match store.import_epistemic_json(&bytes) {
+                Ok(p) => {
+                    let pname = p.name.clone();
+                    let pid = p.id;
+                    state.refresh_all();
+                    reset_persona_transient_state(state, pid);
+                    notes.push(format!("Imported persona '{pname}'"));
+                }
+                Err(e) => notes.push(format!("JSON import failed ({fname}): {e}")),
+            }
+            continue;
+        }
+
+        docs_to_ingest.push(path);
+    }
+
+    if !docs_to_ingest.is_empty() {
+        if let Some(pid) = state.selected_persona_id
+            && state.tab != HerTab::CreateAndLora
+        {
+            let anchor_year = state.active_persona().and_then(|pr| pr.anchor_year);
+            let (docs_ok, quotes, _) =
+                crate::her::footprint::ingest_local_documents_cpu(&store, pid, &docs_to_ingest, anchor_year);
+            // Copy into virtual_pc/inbox so Playground scripts can also read them
+            if let Ok(vpc) = VirtualPc::ensure_for_persona(&store, pid) {
+                let inbox = vpc.root.join("inbox");
+                let _ = std::fs::create_dir_all(&inbox);
+                for dp in &docs_to_ingest {
+                    if let Some(name) = dp.file_name() {
+                        let _ = std::fs::copy(dp, inbox.join(name));
+                    }
+                }
+            }
+            // Refresh measured stylometric fingerprint from all persona quotes
+            if let Ok(all_u) = store.list_utterances(pid, 200) {
+                let qtexts: Vec<String> = all_u.into_iter().map(|u| u.quote).collect();
+                let sp = crate::her::footprint::compute_stylometric_profile(&qtexts);
+                if let Ok(sj) = serde_json::to_string(&sp) {
+                    let _ = store.save_persona_stylometry(pid, &sj);
+                }
+            }
+            let pname = state
+                .active_persona()
+                .map(|pr| pr.name.clone())
+                .unwrap_or_else(|| "persona".into());
+            state.refresh_selected();
+            notes.push(format!(
+                "Loaded {docs_ok} file(s) (+{} quotes) into '{pname}' & inbox/",
+                quotes.len()
+            ));
+        } else {
+            let count = docs_to_ingest.len();
+            for dp in docs_to_ingest {
+                if !state.forge_doc_paths.contains(&dp) {
+                    state.forge_doc_paths.push(dp);
+                }
+            }
+            state.tab = HerTab::CreateAndLora;
+            notes.push(format!("Queued {count} file(s) for Create & Harvest"));
         }
     }
+
+    if !notes.is_empty() {
+        state.status_banner = Some(notes.join(" · "));
+    }
+}
+
+fn set_explicit_search_pref(state: &mut HerUiState, enabled: bool) {
+    state.explicit_search_enabled = enabled;
+    let mut cfg = crate::her::tools::load_tools_config();
+    cfg.explicit_search = enabled;
+    let _ = crate::her::tools::save_tools_config(&cfg);
+    state.status_banner = Some(if enabled {
+        "Explicit Search ON (SafeSearch disabled: kp=-2 + Reddit NSFW discussions enabled)."
+            .to_string()
+    } else {
+        "Explicit Search OFF (standard SafeSearch filtering enabled).".to_string()
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -922,10 +1033,10 @@ pub fn render_her_view(
         }
 
         if theme::outline_button_sized(ui, "Load File", [78.0, 26.0])
-            .on_hover_text("Import a portable .charnet bundle or epistemic .json persona pack.")
+            .on_hover_text("Load any document (.txt, .md, .pdf, .srt, .vtt, .html, .csv, .jsonl), a persona .json pack, or a .gguf LoRA adapter.")
             .clicked()
         {
-            open_persona_file_loader(state);
+            open_universal_file_loader(state);
         }
         if theme::outline_button_sized(ui, "Vault", [58.0, 26.0])
             .on_hover_text("Open the persona vault folder in Windows Explorer.")
@@ -1143,6 +1254,14 @@ fn render_terminal_chat(
                             .on_hover_text("Off by default for instant human cadence. Turn on for short deliberation.");
                         ui.checkbox(&mut state.manual_live_lookup, "Force Live Web Lookup")
                             .on_hover_text("Run an era-filtered web search on every turn instead of only explicit URLs/queries.");
+                        let mut exp = state.explicit_search_enabled;
+                        if ui
+                            .checkbox(&mut exp, "Explicit / Unfiltered Search")
+                            .on_hover_text("Turns off SafeSearch (DuckDuckGo kp=-2 + Reddit include_over_18=on) for adult biographical & real-life searches.")
+                            .changed()
+                        {
+                            set_explicit_search_pref(state, exp);
+                        }
                         ui.separator();
                         if ui.button("Undo Last Turn").clicked()
                             && !state.chat_streaming
@@ -1168,6 +1287,36 @@ fn render_terminal_chat(
                             state.status_banner = Some("Retrying fastembed AllMiniLML6V2Q...".into());
                         }
                     });
+                if theme::tinted_outline_button_sized(
+                    ui,
+                    if state.explicit_search_enabled {
+                        "Explicit: ON"
+                    } else {
+                        "Explicit: OFF"
+                    },
+                    if state.explicit_search_enabled {
+                        p.accent_green_bg
+                    } else {
+                        p.tag_bg
+                    },
+                    if state.explicit_search_enabled {
+                        p.accent_green
+                    } else {
+                        p.text_muted
+                    },
+                    if state.explicit_search_enabled {
+                        p.accent_green
+                    } else {
+                        p.border_subtle
+                    },
+                    [92.0, 22.0],
+                )
+                .on_hover_text("Toggle unfiltered explicit web search (SafeSearch OFF: kp=-2 + Reddit NSFW discussions) for real adult lives.")
+                .clicked()
+                {
+                    let next = !state.explicit_search_enabled;
+                    set_explicit_search_pref(state, next);
+                }
                 if theme::outline_button_sized(
                     ui,
                     if state.trace_open { "Hide Trace" } else { "Voice Trace" },
@@ -2085,10 +2234,11 @@ fn render_create_and_lora_tab(
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         if theme::outline_button_sized(ui, "+ Attach Docs / .srt...", [164.0, 26.0])
-                            .on_hover_text("Attach local .pdf, .txt, .md, .srt, .vtt, .html, or .json files to mine real quotes and memories.")
+                            .on_hover_text("Attach local .pdf, .txt, .md, .srt, .vtt, .html, .csv, .json, or any text file to mine real quotes and memories.")
                             .clicked()
                             && let Some(files) = rfd::FileDialog::new()
-                                .add_filter("Documents & Transcripts", &["pdf", "txt", "md", "srt", "vtt", "html", "json", "jsonl"])
+                                .add_filter("Documents & Transcripts", &["pdf", "txt", "md", "srt", "vtt", "html", "htm", "csv", "json", "jsonl"])
+                                .add_filter("All Files", &["*"])
                                 .pick_files()
                         {
                             for f in files {
@@ -2110,6 +2260,15 @@ fn render_create_and_lora_tab(
                         }
                     });
                     ui.add_space(6.0);
+                    let mut exp = state.explicit_search_enabled;
+                    if ui
+                        .checkbox(&mut exp, "Explicit / Unfiltered Web Search (SafeSearch Off)")
+                        .on_hover_text("Disables SafeSearch (DuckDuckGo kp=-2 + Reddit include_over_18=on) so biographical harvesting captures real adult lives, controversies, and relationships.")
+                        .changed()
+                    {
+                        set_explicit_search_pref(state, exp);
+                    }
+                    ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         for (hrs, lbl) in [(0.5_f32, "30m"), (2.0, "2h"), (8.0, "8h")] {
                             if theme::segmented_button(ui, lbl, (state.forge_study_hours - hrs).abs() < 0.05).clicked() {
@@ -2446,6 +2605,57 @@ fn render_footprint_and_mind_tab(ui: &mut egui::Ui, state: &mut HerUiState, pid:
                         let _ = store.set_persona_era_and_mode(pid, yr, state.edit_is_fictional);
                         state.status_banner = Some("Updated persona era & mode.".into());
                         state.refresh_selected();
+                    }
+                    if theme::outline_button_sized(ui, "Export JSON", [94.0, 26.0])
+                        .on_hover_text("Export this persona as a clean, readable .json pack (no legacy .charnet).")
+                        .clicked()
+                        && let Some(ref store) = state.store
+                        && let Ok(bytes) = store.export_epistemic_json(pid)
+                    {
+                        let slug: String = state
+                            .active_persona()
+                            .map(|pr| pr.name.to_ascii_lowercase().replace(' ', "_"))
+                            .unwrap_or_else(|| "persona".into());
+                        if let Some(save_path) = rfd::FileDialog::new()
+                            .set_file_name(format!("{slug}_persona.json"))
+                            .add_filter("Persona JSON", &["json"])
+                            .save_file()
+                        {
+                            match std::fs::write(&save_path, &bytes) {
+                                Ok(()) => state.status_banner = Some(format!("Exported '{}'.", save_path.display())),
+                                Err(e) => state.status_banner = Some(format!("Export failed: {e}")),
+                            }
+                        }
+                    }
+                    if state.confirm_clear_legacy {
+                        if theme::tinted_outline_button_sized(ui, "Confirm Clear", p.accent_red_bg, p.accent_red, p.accent_red, [102.0, 26.0])
+                            .on_hover_text("Deletes old legacy preset personas (Strategist, Wanderer, Margaret Thatcher).")
+                            .clicked()
+                            && let Some(store) = state.store.clone()
+                        {
+                            state.shutdown_background();
+                            match store.delete_legacy_preset_personas() {
+                                Ok(n) => {
+                                    state.status_banner = Some(format!("Cleared {n} old preset persona(s)."));
+                                }
+                                Err(e) => state.status_banner = Some(format!("Cleanup failed: {e}")),
+                            }
+                            state.confirm_clear_legacy = false;
+                            state.selected_persona_id = None;
+                            state.chat_messages.clear();
+                            state.refresh_all();
+                            if let Some(np) = state.selected_persona_id {
+                                load_persona_chat_history(state, np);
+                            }
+                        }
+                        if theme::outline_button_sized(ui, "Cancel", [60.0, 26.0]).clicked() {
+                            state.confirm_clear_legacy = false;
+                        }
+                    } else if theme::outline_button_sized(ui, "Clear Old Presets", [118.0, 26.0])
+                        .on_hover_text("Remove legacy preset/test personas (Strategist, Wanderer, Margaret Thatcher) from your database.")
+                        .clicked()
+                    {
+                        state.confirm_clear_legacy = true;
                     }
                     if state.confirm_delete_persona == Some(pid) {
                         if theme::tinted_outline_button_sized(ui, "Confirm Delete", p.accent_red_bg, p.accent_red, p.accent_red, [110.0, 26.0]).clicked()

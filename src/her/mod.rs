@@ -1,8 +1,7 @@
-//! Unified Dual-Brain Character Network + 4-Module Mind inside Orchord's "Her" section.
+//! Orchord "Her" Subsystem — Digital Footprint, Two-Clock Era Lock, Dual-Hat Virtual PC & LoRA Lab.
 //!
-//! 100% CPU/RAM neural primitives, Bradley-Terry reward learning, RND curiosity,
-//! A2C instinct policy, 4-module WAL SQLite persistence (`.charnet` portable bundles),
-//! single-pass Best-of-4 Cortex gate over HTTP `llama-server`, and 0%-GPU UI.
+//! 100% CPU/RAM semantic memory, verbatim quote retrieval, stylometric fingerprinting,
+//! explicit unfiltered web research, clean `.json` persona packs, and 0%-GPU UI.
 
 pub mod arena;
 pub mod autotrain;
