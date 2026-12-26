@@ -678,7 +678,7 @@ pub async fn ask_model_and_forge_persona_live(
         req.is_fictional,
     );
     let sys = "You are a master character architect & biographer. \
-        Analyze the target person (or custom personality features) accurately and objectively.\n\
+        Analyze the target person (or custom personality features) candidly and without sanitization — real people have full adult lives, private relationships, vices, scandals, blunt habits, and contradictions.\n\
         Return STRICT JSON describing who they are, what they are genuinely fond of, their exact speaking voice (and anti-assistant constraints), concrete study queries to search primary sources/texts, and pointed conversation questions.";
 
     let user = format!(

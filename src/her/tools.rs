@@ -73,11 +73,19 @@ pub struct McpServerConfig {
     pub last_status: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HerToolsConfig {
     pub live_web_in_chat: bool,
     pub live_tools_in_autotrain: bool,
     pub include_builtin_search: bool,
+    /// Disables SafeSearch (`kp=-2` on DuckDuckGo, `include_over_18=on` on Reddit) so real adult
+    /// biographical/historical/controversial queries return unfiltered results. Default: ON.
+    #[serde(default = "default_true")]
+    pub explicit_search: bool,
     #[serde(default)]
     pub custom_scripts: Vec<CustomScriptTool>,
     #[serde(default)]
@@ -90,6 +98,7 @@ impl Default for HerToolsConfig {
             live_web_in_chat: true,
             live_tools_in_autotrain: true,
             include_builtin_search: true,
+            explicit_search: true,
             custom_scripts: Vec::new(),
             mcp_servers: Vec::new(),
         }
@@ -172,10 +181,13 @@ def fetch_url(url: str, max_bytes: int = 240000) -> str:
 
 def search_multi(query: str) -> str:
     out = []
-    # 1. DuckDuckGo Lite (if reachable without bot challenge)
+    # 1. DuckDuckGo Lite with SafeSearch OFF (kp=-2) for unfiltered biographical/adult research
     try:
-        q = urllib.parse.urlencode({"q": query})
-        req = urllib.request.Request(f"https://lite.duckduckgo.com/lite/?{q}", headers={"User-Agent": UA})
+        q = urllib.parse.urlencode({"q": query, "kp": "-2"})
+        req = urllib.request.Request(
+            f"https://lite.duckduckgo.com/lite/?{q}",
+            headers={"User-Agent": UA, "Cookie": "p=-2"},
+        )
         with urllib.request.urlopen(req, timeout=6) as r:
             body = r.read(200000).decode("utf-8", errors="replace")
         if len(body) > 600:
@@ -190,7 +202,25 @@ def search_multi(query: str) -> str:
                     break
     except Exception:
         pass
-    # 2. Wikipedia OpenSearch API
+    # 2. Reddit public JSON search (include_over_18=on) for candid adult/controversy discussions
+    if len(out) < 4:
+        try:
+            rq = urllib.parse.quote_plus(query)
+            req = urllib.request.Request(
+                f"https://www.reddit.com/search.json?q={rq}&limit=3&sort=relevance&include_over_18=on",
+                headers={"User-Agent": "OrchordResearch/3.1 (local desktop studio)"},
+            )
+            with urllib.request.urlopen(req, timeout=6) as r:
+                data = json.loads(r.read(160000).decode("utf-8", errors="replace"))
+            for ch in (data.get("data") or {}).get("children", [])[:3]:
+                d = ch.get("data") or {}
+                t = (d.get("title") or "").strip()
+                pl = d.get("permalink") or ""
+                if t and pl:
+                    out.append(f"- [Reddit] {t} (https://www.reddit.com{pl})")
+        except Exception:
+            pass
+    # 3. Wikipedia OpenSearch API
     try:
         wq = urllib.parse.quote_plus(query)
         req = urllib.request.Request(
@@ -273,16 +303,57 @@ def http_get(url: str, max_bytes: int = 200000) -> str:
         return r.read(max_bytes).decode("utf-8", errors="replace")
 
 def tool_web_search(query: str) -> str:
-    q = urllib.parse.quote_plus(query)
-    raw = http_get(f"https://api.openalex.org/works?search={q}&per-page=3", 180000)
-    data = json.loads(raw)
     lines = []
-    for w in data.get("results", [])[:3]:
-        title = w.get("title") or ""
-        yr = w.get("publication_year") or ""
-        doi = w.get("doi") or w.get("id") or ""
-        lines.append(f"- {title} ({yr}) [{doi}]")
-    return "\n".join(lines) or f"No scholarly hits for {query}"
+    # 1. DuckDuckGo Lite (SafeSearch off: kp=-2)
+    try:
+        dq = urllib.parse.urlencode({"q": query, "kp": "-2"})
+        req = urllib.request.Request(
+            f"https://lite.duckduckgo.com/lite/?{dq}",
+            headers={"User-Agent": UA, "Cookie": "p=-2"},
+        )
+        with urllib.request.urlopen(req, timeout=6) as r:
+            body = r.read(180000).decode("utf-8", errors="replace")
+        for href, title in re.findall(r'<a[^>]+href=[\'"]([^\'"]+)[\'"][^>]*>(.*?)</a>', body, flags=re.I | re.S):
+            if "duckduckgo.com" in href or href.startswith("#") or href.startswith("/"):
+                continue
+            t = html.unescape(re.sub(r"<[^>]+>", "", title)).strip()
+            if len(t) > 4:
+                lines.append(f"- [DDG] {t} ({href})")
+            if len(lines) >= 3:
+                break
+    except Exception:
+        pass
+    # 2. Reddit public JSON search (include_over_18=on)
+    if len(lines) < 3:
+        try:
+            rq = urllib.parse.quote_plus(query)
+            req = urllib.request.Request(
+                f"https://www.reddit.com/search.json?q={rq}&limit=2&sort=relevance&include_over_18=on",
+                headers={"User-Agent": "OrchordResearch/3.1 (local desktop studio)"},
+            )
+            with urllib.request.urlopen(req, timeout=6) as r:
+                data = json.loads(r.read(140000).decode("utf-8", errors="replace"))
+            for ch in (data.get("data") or {}).get("children", [])[:2]:
+                d = ch.get("data") or {}
+                t = (d.get("title") or "").strip()
+                pl = d.get("permalink") or ""
+                if t and pl:
+                    lines.append(f"- [Reddit] {t} (https://www.reddit.com{pl})")
+        except Exception:
+            pass
+    # 3. OpenAlex scholarly fallback
+    try:
+        q = urllib.parse.quote_plus(query)
+        raw = http_get(f"https://api.openalex.org/works?search={q}&per-page=3", 180000)
+        data = json.loads(raw)
+        for w in data.get("results", [])[:3]:
+            title = w.get("title") or ""
+            yr = w.get("publication_year") or ""
+            doi = w.get("doi") or w.get("id") or ""
+            lines.append(f"- {title} ({yr}) [{doi}]")
+    except Exception:
+        pass
+    return "\n".join(lines[:6]) or f"No hits for {query}"
 
 def tool_fetch_url(url: str) -> str:
     raw = http_get(url, 220000)
@@ -1157,13 +1228,15 @@ pub async fn orchestrate_live_lookup(
         }
     }
 
-    // 4. Built-in multi-engine Search + optional top excerpt fetch
+    // 4. Built-in multi-engine Search + optional top excerpt fetch (honors `explicit_search`)
     if cfg.include_builtin_search && !query.trim().is_empty() {
-        match web::search_web(client, query, 4).await {
+        match web::search_web_with_mode(client, query, 5, cfg.explicit_search).await {
             Ok(hits) => {
-                bundle
-                    .logs
-                    .push(format!("Web+Scholarly search returned {} hits for '{query}'", hits.len()));
+                bundle.logs.push(format!(
+                    "{} search returned {} hits for '{query}'",
+                    if cfg.explicit_search { "Explicit web" } else { "Web+Scholarly" },
+                    hits.len()
+                ));
                 if include_top_page_fetch && let Some(top) = hits.first() {
                     if let Ok(page) = web::fetch_clean_excerpt(client, &top.url).await {
                         bundle.sources.push(LiveSourceItem {

@@ -152,8 +152,8 @@ fn save_rolling_checkpoint(
 ) -> Result<PathBuf, String> {
     let dir = store.persona_vault_dir(persona_id).join("checkpoints");
     std::fs::create_dir_all(&dir).map_err(|e| format!("Checkpoint dir error: {e}"))?;
-    let bytes = store.export_charnet_bundle(persona_id)?;
-    let path = dir.join(format!("ckpt_{:05}_{}.charnet", cycle, now_unix_secs()));
+    let bytes = store.export_epistemic_json(persona_id)?;
+    let path = dir.join(format!("ckpt_{:05}_{}.json", cycle, now_unix_secs()));
     crate::storage::atomic_write_bytes(&path, &bytes, false).map_err(|e| e.to_string())?;
 
     // Keep only newest `max_keep` checkpoints to bound disk footprint across multi-day runs.
@@ -163,7 +163,7 @@ fn save_rolling_checkpoint(
         let mut files: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("charnet"))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
             .collect();
         files.sort();
         while files.len() > max_keep {
@@ -198,9 +198,9 @@ pub fn finalize_identity_bundle(
     let vault_dir = store.persona_vault_dir(persona_id);
     std::fs::create_dir_all(&vault_dir).map_err(|e| format!("Vault dir error: {e}"))?;
     let slug = sanitize_slug(&persona.name);
-    let identity_path = vault_dir.join(format!("finished_{slug}_identity.charnet"));
-    let charnet_bytes = store.export_charnet_bundle(persona_id)?;
-    crate::storage::atomic_write_bytes(&identity_path, &charnet_bytes, false)
+    let identity_path = vault_dir.join(format!("finished_{slug}_persona.json"));
+    let json_bytes = store.export_epistemic_json(persona_id)?;
+    crate::storage::atomic_write_bytes(&identity_path, &json_bytes, false)
         .map_err(|e| e.to_string())?;
 
     let mut md = String::new();
@@ -214,7 +214,7 @@ pub fn finalize_identity_bundle(
     md.push_str(&format!("- **Pages Read (Web Reading Cache):** {} saved ({} total, cleaned {} stale)\n", progress.urls_read, addrs.len(), progress.caches_cleaned + rep.merged_addresses + rep.pruned_orphans));
     md.push_str(&format!("- **Notes & Writings Created:** {} ({} total in Notes Cache)\n", progress.notes_written, notes.len()));
     md.push_str(&format!("- **Total Instinct Training Rounds:** {}\n", rankings_total));
-    md.push_str(&format!("- **Finished Soul File:** `{}`\n\n", identity_path.display()));
+    md.push_str(&format!("- **Finished Persona Pack (.json):** `{}`\n\n", identity_path.display()));
 
     md.push_str("## Core Rules (Locked Identity)\n");
     for m in &mains {
@@ -1703,7 +1703,7 @@ mod tests {
         let kept: Vec<_> = std::fs::read_dir(&ckpt_dir)
             .unwrap()
             .flatten()
-            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("charnet"))
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
             .collect();
         assert_eq!(kept.len(), 3, "rolling checkpoints must stay capped at max_keep");
 
@@ -1730,9 +1730,9 @@ mod tests {
         assert!(report.contains("08h 00m 00s"));
         assert!(report.contains("Harbor Essays"));
 
-        // Verify exported finished .charnet imports back cleanly
+        // Verify exported finished persona JSON imports back cleanly
         let raw_bundle = std::fs::read(&res.identity_path).unwrap();
-        let reimported = store.import_charnet_bundle(&raw_bundle).expect("reimport finished identity");
+        let reimported = store.import_epistemic_json(&raw_bundle).expect("reimport finished identity json");
         assert_eq!(reimported.name, persona.name);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1880,6 +1880,7 @@ mod tests {
             live_web_in_chat: true,
             live_tools_in_autotrain: true,
             include_builtin_search: true,
+            explicit_search: true,
             custom_scripts: vec![tools::CustomScriptTool {
                 id: "s1".into(),
                 name: "PyScraper".into(),

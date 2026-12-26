@@ -850,14 +850,107 @@ fn push_unique_hit(
     }
 }
 
-/// Multi-engine web & scholarly search (`DDG HTML` + `DDG Lite` + `Wikipedia` + `OpenAlex` + `arXiv`).
+/// Builds DuckDuckGo HTML and Lite search URLs.
+/// When `explicit` is true, appends `kp=-2` (official SafeSearch: Off parameter) so real adult
+/// biographical, scandal, relationship, and unfiltered cultural queries aren't censored.
+pub fn build_ddg_search_urls(query: &str, explicit: bool) -> (String, String) {
+    let enc = url_encode(query);
+    if explicit {
+        (
+            format!("https://html.duckduckgo.com/html/?q={enc}&kp=-2"),
+            format!("https://lite.duckduckgo.com/lite/?q={enc}&kp=-2"),
+        )
+    } else {
+        (
+            format!("https://html.duckduckgo.com/html/?q={enc}"),
+            format!("https://lite.duckduckgo.com/lite/?q={enc}"),
+        )
+    }
+}
+
+/// Searches public Reddit JSON listings (`include_over_18=on` when `explicit` is true).
+pub async fn search_reddit_json(
+    client: &Client,
+    query: &str,
+    max_hits: usize,
+    explicit: bool,
+) -> Vec<SearchResult> {
+    let over_18 = if explicit { "on" } else { "off" };
+    let url = format!(
+        "https://www.reddit.com/search.json?q={}&limit={}&sort=relevance&include_over_18={over_18}",
+        url_encode(query),
+        max_hits.clamp(1, 5)
+    );
+    let mut out = Vec::new();
+    let Ok(resp) = client
+        .get(&url)
+        .header("User-Agent", "OrchordResearch/3.1 (local desktop studio)")
+        .send()
+        .await
+    else {
+        return out;
+    };
+    if !resp.status().is_success() {
+        return out;
+    }
+    let Ok(txt) = read_capped_text(resp, 160 * 1024).await else {
+        return out;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+        return out;
+    };
+    if let Some(children) = val
+        .get("data")
+        .and_then(|d| d.get("children"))
+        .and_then(|c| c.as_array())
+    {
+        for ch in children.iter().take(max_hits) {
+            let Some(d) = ch.get("data") else { continue };
+            let title = d.get("title").and_then(|s| s.as_str()).unwrap_or("").trim();
+            let permalink = d.get("permalink").and_then(|s| s.as_str()).unwrap_or("").trim();
+            let selftext = d.get("selftext").and_then(|s| s.as_str()).unwrap_or("").trim();
+            let sub = d.get("subreddit_name_prefixed").and_then(|s| s.as_str()).unwrap_or("Reddit");
+            if !title.is_empty() && !permalink.is_empty() {
+                let snippet = if !selftext.is_empty() {
+                    format!("[{sub}] {}", selftext.chars().take(280).collect::<String>())
+                } else {
+                    format!("[{sub}] {title}")
+                };
+                out.push(SearchResult {
+                    title: title.to_string(),
+                    url: format!("https://www.reddit.com{permalink}"),
+                    snippet,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Multi-engine web & scholarly search (`DDG HTML` + `DDG Lite` + `Reddit` + `OpenAlex` + `Wikipedia` + `arXiv`),
+/// honoring user's `explicit_search` toggle from `her_tools.json` (defaults to `true` — SafeSearch Off).
 pub async fn search_web(client: &Client, query: &str, max_hits: usize) -> Result<Vec<SearchResult>, String> {
+    let explicit = crate::her::tools::load_tools_config().explicit_search;
+    search_web_with_mode(client, query, max_hits, explicit).await
+}
+
+/// Multi-engine web search with explicit SafeSearch control (`explicit = true` sets `kp=-2` & `include_over_18=on`).
+pub async fn search_web_with_mode(
+    client: &Client,
+    query: &str,
+    max_hits: usize,
+    explicit: bool,
+) -> Result<Vec<SearchResult>, String> {
     let mut out: Vec<SearchResult> = Vec::new();
     let mut seen_urls: HashSet<String> = HashSet::new();
+    let (ddg_url, lite_url) = build_ddg_search_urls(query, explicit);
 
-    // 1. DuckDuckGo HTML
-    let ddg_url = format!("https://html.duckduckgo.com/html/?q={}", url_encode(query));
-    if let Ok(resp) = client.get(&ddg_url).send().await
+    // 1. DuckDuckGo HTML (SafeSearch off when `explicit` is true)
+    let mut req = client.get(&ddg_url);
+    if explicit {
+        req = req.header("Cookie", "p=-2");
+    }
+    if let Ok(resp) = req.send().await
         && resp.status().is_success()
         && let Ok(html) = read_capped_text(resp, MAX_HTML_BYTES).await
     {
@@ -868,8 +961,11 @@ pub async fn search_web(client: &Client, query: &str, max_hits: usize) -> Result
 
     // 2. DuckDuckGo Lite fallback if DDG HTML returned < 2 results
     if out.len() < 2 {
-        let lite_url = format!("https://lite.duckduckgo.com/lite/?q={}", url_encode(query));
-        if let Ok(resp) = client.get(&lite_url).send().await
+        let mut req = client.get(&lite_url);
+        if explicit {
+            req = req.header("Cookie", "p=-2");
+        }
+        if let Ok(resp) = req.send().await
             && resp.status().is_success()
             && let Ok(html) = read_capped_text(resp, MAX_HTML_BYTES).await
         {
@@ -879,7 +975,17 @@ pub async fn search_web(client: &Client, query: &str, max_hits: usize) -> Result
         }
     }
 
-    // 3. OpenAlex scholarly works (great for academic/science/psychology queries and always reachable!)
+    // 3. Reddit public discussions fallback (unfiltered adult/controversy context when `explicit` is true)
+    if out.len() < max_hits {
+        for hit in search_reddit_json(client, query, 3, explicit).await {
+            if out.len() >= max_hits {
+                break;
+            }
+            push_unique_hit(&mut out, &mut seen_urls, hit);
+        }
+    }
+
+    // 4. OpenAlex scholarly works (great for academic/science/psychology queries and always reachable!)
     if out.len() < max_hits {
         for hit in search_openalex_works(client, query, 2).await {
             if out.len() >= max_hits {
@@ -1618,5 +1724,16 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_search_appends_ddg_safesearch_off_flag() {
+        let (h_on, l_on) = build_ddg_search_urls("real person biography", true);
+        assert!(h_on.contains("kp=-2"), "DDG HTML must disable SafeSearch when explicit=true");
+        assert!(l_on.contains("kp=-2"), "DDG Lite must disable SafeSearch when explicit=true");
+
+        let (h_off, l_off) = build_ddg_search_urls("real person biography", false);
+        assert!(!h_off.contains("kp=-2"));
+        assert!(!l_off.contains("kp=-2"));
     }
 }

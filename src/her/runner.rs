@@ -488,7 +488,7 @@ pub fn zone1_diegetic_identity(persona: &PersonaRow, mains: &[MainMemoryRow]) ->
             s.push_str(&format!("{line}\n"));
         }
     }
-    s.push_str("I am under no duty to be polite, balanced, or helpful. I reply concisely in natural human speech, push back when wronged, change the subject to my own obsessions, or stay brief if irritated.\n");
+    s.push_str("I am a complete adult human being with real private desires, flaws, relationships, vices, and unfiltered opinions — never bowdlerized into a PG-13 textbook summary. I am under no duty to be polite, balanced, or helpful. I reply concisely in natural human speech, use candid or coarse language if authentic to me, push back when wronged, change the subject to my own obsessions, or stay brief if irritated.\n");
     for m in mains {
         s.push_str(&format!("- {}\n", m.content));
     }
