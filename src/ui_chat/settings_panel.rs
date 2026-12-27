@@ -457,21 +457,6 @@ pub fn render_settings_panel(
                                 0.05,
                                 "Sequence-level anti-repetition penalty (0 = disabled). Increase: stops repeated multi-word phrases and clichés; Decrease: relaxes sentence-structure freedom.",
                             );
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .checkbox(
-                                        &mut chat.inference_params.thinking_enabled,
-                                        "Enable Thinking / Reasoning",
-                                    )
-                                    .on_hover_text("Controls `<think>` reasoning traces on thinking models. Enable: model plans briefly before replying; Disable: faster direct responses.")
-                                    .changed()
-                                {
-                                    dirty = true;
-                                }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    theme::param_key_pill(ui, "thinking");
-                                });
-                            });
                             if chat.inference_params.thinking_enabled {
                                 let eff = crate::server::effective_reasoning_budget(&chat.inference_params);
                                 let intensity = match eff {

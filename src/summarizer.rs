@@ -782,10 +782,13 @@ pub fn validate_and_normalize_summary(
         warnings.push("Model returned empty summary output.".to_string());
     }
 
-    // Strip wrapping <think> if model emitted reasoning block before markdown
-    let (_, clean_answer) = extract_think_blocks(&text, None);
+    // Strip wrapping <think> blocks unconditionally so raw reasoning never leaks into saved summaries
+    let (inline_th, clean_answer) = extract_think_blocks(&text, None);
     if !clean_answer.trim().is_empty() {
         text = clean_answer.trim().to_string();
+    } else if inline_th.is_some() {
+        text.clear();
+        warnings.push("Summary output contained only internal thinking with no final text.".to_string());
     }
 
     // Normalize minor heading variants of CURRENT SCENE — CONTINUATION POINT
@@ -917,6 +920,15 @@ fn parse_sse_data_payload(data: &str) -> Result<Option<(String, String, bool)>, 
     }
 }
 
+/// Returns `true` when a model filename/name indicates a thinking/reasoning model family
+/// that emits `<think>...</think>` blocks by default.
+pub fn model_likely_thinks(name_or_path: &str) -> bool {
+    let low = name_or_path.to_ascii_lowercase();
+    ["qwen3", "qwen-3", "qwq", "deepseek-r1", "-r1-", "thinking", "reason"]
+        .iter()
+        .any(|k| low.contains(k))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_llm_prompt(
     client: &reqwest::Client,
@@ -934,42 +946,80 @@ async fn run_llm_prompt(
     let inf = &chat.inference_params;
     let use_raw = !chat.load_params.jinja_auto;
     let temp = inf.temp.min(0.45).max(0.05);
+    let think_on = inf.thinking_enabled;
+    let is_think_model = model_likely_thinks(&chat.last_model_path);
+
+    // When Thinking is ON, allocate additive budget so thinking never starves the actual summary.
+    let eff_think_budget = if think_on {
+        crate::server::effective_reasoning_budget(inf).max(256)
+    } else {
+        0
+    };
+    let eff_max_tokens = if think_on {
+        max_tokens.saturating_add(eff_think_budget.max(0) as usize)
+    } else {
+        max_tokens
+    };
 
     let (url, body) = if use_raw {
         let mut temp_chat = chat.clone();
         temp_chat.system_prompt = system_msg.to_string();
         temp_chat.continuation_context.clear();
-        let prompt = crate::server::format_raw_prompt(
+        let mut prompt = crate::server::format_raw_prompt(
             &temp_chat,
             &[(Role::User, user_msg.to_string(), Vec::new())],
             false,
         );
-        (
-            format!("http://{host}:{port}/completion"),
-            json!({
-                "prompt": prompt,
-                "stream": true,
-                "temperature": temp,
-                "top_p": 0.9,
-                "repeat_penalty": 1.05,
-                "n_predict": max_tokens,
-            }),
-        )
+        if !think_on && is_think_model {
+            prompt.push_str("<think>\n\n</think>\n\n");
+        }
+        let mut obj = json!({
+            "prompt": prompt,
+            "stream": true,
+            "temperature": temp,
+            "top_p": 0.9,
+            "repeat_penalty": 1.05,
+            "n_predict": eff_max_tokens,
+        });
+        if let Some(m) = obj.as_object_mut() {
+            m.insert("enable_thinking".to_string(), json!(think_on));
+            m.insert("reasoning_budget".to_string(), json!(eff_think_budget));
+            m.insert("reasoning_budget_tokens".to_string(), json!(eff_think_budget));
+            m.insert("thinking_budget_tokens".to_string(), json!(eff_think_budget));
+        }
+        (format!("http://{host}:{port}/completion"), obj)
     } else {
-        (
-            format!("http://{host}:{port}/v1/chat/completions"),
-            json!({
-                "messages": [
-                    { "role": "system", "content": system_msg },
-                    { "role": "user", "content": user_msg },
-                ],
-                "stream": true,
-                "temperature": temp,
-                "top_p": 0.9,
-                "repeat_penalty": 1.05,
-                "max_tokens": max_tokens,
-            }),
-        )
+        let mut msgs = vec![
+            json!({ "role": "system", "content": system_msg }),
+            json!({ "role": "user", "content": user_msg }),
+        ];
+        // On Qwen3/3.5/R1 merges that ignore `enable_thinking: false`, an explicit closed
+        // `<think>\n\n</think>\n\n` assistant prefill with `continue_final_message: true`
+        // skips thinking reliably without corrupting non-thinking templates (Llama/Gemma).
+        let use_prefill = !think_on && is_think_model;
+        if use_prefill {
+            msgs.push(json!({ "role": "assistant", "content": "<think>\n\n</think>\n\n" }));
+        }
+        let mut obj = json!({
+            "messages": msgs,
+            "stream": true,
+            "temperature": temp,
+            "top_p": 0.9,
+            "repeat_penalty": 1.05,
+            "max_tokens": eff_max_tokens,
+            "enable_thinking": think_on,
+            "reasoning_budget": eff_think_budget,
+            "reasoning_budget_tokens": eff_think_budget,
+            "thinking_budget_tokens": eff_think_budget,
+            "chat_template_kwargs": { "enable_thinking": think_on },
+        });
+        if use_prefill
+            && let Some(m) = obj.as_object_mut()
+        {
+            m.insert("continue_final_message".to_string(), json!(true));
+            m.insert("add_generation_prompt".to_string(), json!(false));
+        }
+        (format!("http://{host}:{port}/v1/chat/completions"), obj)
     };
 
     let mut resp = client
@@ -1070,14 +1120,18 @@ async fn run_llm_prompt(
         reasoning_buf.push_str(&r);
     }
 
-    if out.trim().is_empty() && !reasoning_buf.trim().is_empty() {
+    // Strip any inline `<think>...</think>` blocks before checking emptiness or returning chunk notes
+    let (inline_think, clean_out) = crate::server::extract_think_blocks(&out, None);
+    let had_reasoning = !reasoning_buf.trim().is_empty()
+        || inline_think.as_deref().is_some_and(|t| !t.trim().is_empty());
+    if clean_out.trim().is_empty() && had_reasoning {
         return Err(
-            "Model spent all tokens inside internal reasoning without producing a final summary. Increase Target Tokens or disable thinking and Retry."
+            "Model spent all tokens inside internal reasoning without producing a final summary. Turn Thinking OFF in the model selector or increase Thinking Budget and Retry."
                 .to_string(),
         );
     }
 
-    Ok(out)
+    Ok(clean_out)
 }
 
 #[allow(clippy::too_many_arguments)]

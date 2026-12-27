@@ -9,6 +9,10 @@
 //! 4. **Footprint & Mind** — Verbatim Quotes + Stylometry, Core Identity & Era, Memories & Sources,
 //!    and Virtual Network / Playground Logs.
 
+use crate::her::benchmark::{
+    BenchmarkConfig, BenchmarkEvent, BenchmarkPresetExport, BenchmarkProbeResult,
+    DEFAULT_STRESS_PROMPT, export_preset_json, spawn_benchmark_job,
+};
 use crate::her::autotrain::{
     format_duration_hms, spawn_autotrain_session, AutoTrainConfig, AutoTrainEvent,
     AutoTrainProgress,
@@ -47,7 +51,7 @@ use tokio::sync::mpsc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HerTab {
     Terminal,
-    Playground,
+    Benchmark,
     CreateAndLora,
     FootprintAndMind,
 }
@@ -56,7 +60,7 @@ impl HerTab {
     fn label(self) -> &'static str {
         match self {
             Self::Terminal => "Terminal",
-            Self::Playground => "Playground",
+            Self::Benchmark => "Benchmark",
             Self::CreateAndLora => "Create & LoRA Lab",
             Self::FootprintAndMind => "Footprint & Mind",
         }
@@ -65,8 +69,8 @@ impl HerTab {
     fn hover(self) -> &'static str {
         match self {
             Self::Terminal => "Talk directly to the reconstructed persona with verbatim quote injection and full chat controls.",
-            Self::Playground => "Manage the persona's isolated Virtual PC, run Python tools, and open self-built 3D/Web worlds.",
-            Self::CreateAndLora => "Create any real/historical/fictional persona from web + documents, export LoRA packs, and attach .gguf adapters.",
+            Self::Benchmark => "2-Egg Auto-Tuner: find largest stable context, fastest tok/s, recover from crashes/OOMs, and export presets.",
+            Self::CreateAndLora => "Create any real/historical/fictional persona from web + documents, export standalone LoRA layers, and attach .gguf adapters.",
             Self::FootprintAndMind => "Inspect verbatim quotes, stylometric fingerprint, locked era identity, sources, and Virtual Network logs.",
         }
     }
@@ -205,7 +209,6 @@ pub struct HerUiState {
     // Terminal / Chat state
     pub trace_open: bool,
     pub show_system_prompt: bool,
-    pub her_thinking_enabled: bool,
     pub manual_live_lookup: bool,
     pub explicit_search_enabled: bool,
     pub confirm_clear_legacy: bool,
@@ -266,6 +269,24 @@ pub struct HerUiState {
     /// Queues a server reload to mount (`Some(path)`) or unload (`None`) a standalone `.gguf` LoRA layer.
     pub pending_reload_lora: Option<(Option<String>, f32)>,
 
+    // 2-Egg Benchmark Mode state
+    pub bench_selected_model_path: String,
+    pub bench_target_ctx_input: String,
+    pub bench_max_ram_pct: f32,
+    pub bench_stress_prompt: String,
+    pub bench_running: bool,
+    pub bench_stop: Arc<AtomicBool>,
+    pub bench_abort: Option<tokio::task::AbortHandle>,
+    pub bench_tx: mpsc::UnboundedSender<BenchmarkEvent>,
+    pub bench_rx: mpsc::UnboundedReceiver<BenchmarkEvent>,
+    pub bench_phase: String,
+    pub bench_completed: usize,
+    pub bench_total_est: usize,
+    pub bench_logs: Vec<String>,
+    pub bench_results: Vec<BenchmarkProbeResult>,
+    pub bench_winner: Option<BenchmarkPresetExport>,
+    pub pending_apply_benchmark: Option<BenchmarkPresetExport>,
+
     // Footprint & Mind editor state
     pub new_quote_text: String,
     pub new_quote_trigger: String,
@@ -284,6 +305,7 @@ impl HerUiState {
         let (forge_tx, forge_rx) = mpsc::unbounded_channel();
         let (vpc_tx, vpc_rx) = mpsc::unbounded_channel();
         let (autotrain_tx, autotrain_rx) = mpsc::unbounded_channel();
+        let (bench_tx, bench_rx) = mpsc::unbounded_channel();
 
         let (store, init_error) = match store_res {
             Ok(s) => (Some(s), None),
@@ -305,7 +327,6 @@ impl HerUiState {
             log_filter: "All".to_string(),
             trace_open: false,
             show_system_prompt: false,
-            her_thinking_enabled: false,
             manual_live_lookup: false,
             explicit_search_enabled: crate::her::tools::load_tools_config().explicit_search,
             confirm_clear_legacy: false,
@@ -360,6 +381,22 @@ impl HerUiState {
             lora_status: String::new(),
             lora_scale_draft: 1.0,
             pending_reload_lora: None,
+            bench_selected_model_path: String::new(),
+            bench_target_ctx_input: String::new(),
+            bench_max_ram_pct: 90.0,
+            bench_stress_prompt: DEFAULT_STRESS_PROMPT.to_string(),
+            bench_running: false,
+            bench_stop: Arc::new(AtomicBool::new(false)),
+            bench_abort: None,
+            bench_tx,
+            bench_rx,
+            bench_phase: String::new(),
+            bench_completed: 0,
+            bench_total_est: 12,
+            bench_logs: Vec::new(),
+            bench_results: Vec::new(),
+            bench_winner: None,
+            pending_apply_benchmark: None,
             new_quote_text: String::new(),
             new_quote_trigger: String::new(),
             new_main_kind: "axiom".to_string(),
@@ -404,6 +441,11 @@ impl HerUiState {
             h.abort();
         }
         self.autotrain_running = false;
+        self.bench_stop.store(true, Ordering::Release);
+        if let Some(h) = self.bench_abort.take() {
+            h.abort();
+        }
+        self.bench_running = false;
     }
 
     pub fn refresh_all(&mut self) {
@@ -485,6 +527,47 @@ impl HerUiState {
 
     pub fn poll_background(&mut self, ctx: &egui::Context) {
         let mut need_refresh = false;
+
+        while let Ok(bev) = self.bench_rx.try_recv() {
+            match bev {
+                BenchmarkEvent::Log(line) => {
+                    self.bench_logs.push(line);
+                    if self.bench_logs.len() > 200 {
+                        let excess = self.bench_logs.len() - 200;
+                        self.bench_logs.drain(..excess);
+                    }
+                    ctx.request_repaint();
+                }
+                BenchmarkEvent::Progress { phase, completed, total_est } => {
+                    self.bench_phase = phase;
+                    self.bench_completed = completed;
+                    self.bench_total_est = total_est.max(1);
+                    ctx.request_repaint();
+                }
+                BenchmarkEvent::ProbeRecorded(r) => {
+                    self.bench_results.push(r);
+                    ctx.request_repaint();
+                }
+                BenchmarkEvent::Finished(winner) => {
+                    self.bench_running = false;
+                    self.bench_abort = None;
+                    if let Some(w) = winner {
+                        self.bench_winner = Some(w);
+                        self.bench_phase = "Complete".to_string();
+                    } else {
+                        self.bench_phase = "Stopped".to_string();
+                    }
+                    ctx.request_repaint();
+                }
+                BenchmarkEvent::Error(e) => {
+                    self.bench_running = false;
+                    self.bench_abort = None;
+                    self.bench_logs.push(format!("[ERROR] {e}"));
+                    self.bench_phase = format!("Error: {e}");
+                    ctx.request_repaint();
+                }
+            }
+        }
 
         while let Ok(ev) = self.runner_rx.try_recv() {
             match ev {
@@ -958,7 +1041,12 @@ pub fn render_her_view(
     srv_status: ServerStatus,
     loaded_model_name: &str,
     active_n_ctx: u32,
-) {
+    universal_thinking_enabled: bool,
+    local_models: &[crate::types::LocalModelInfo],
+    backend_kind: crate::types::BackendKind,
+    custom_server_path: &str,
+) -> Option<bool> {
+    let mut toggle_think_out: Option<bool> = None;
     let ctx = ui.ctx().clone();
     state.poll_background(&ctx);
 
@@ -986,7 +1074,7 @@ pub fn render_her_view(
         ));
     }
 
-    if state.chat_streaming || state.forge_loading || state.vpc_busy {
+    if state.chat_streaming || state.forge_loading || state.vpc_busy || state.bench_running {
         ctx.request_repaint_after(std::time::Duration::from_millis(80));
     } else if state.autotrain_running || state.vpc_loop_running {
         ctx.request_repaint_after(std::time::Duration::from_millis(400));
@@ -997,7 +1085,7 @@ pub fn render_her_view(
         theme::section_frame().show(ui, |ui| {
             ui.label(RichText::new(format!("Her storage error: {err}")).color(p.accent_red));
         });
-        return;
+        return None;
     }
 
     // ---------- TOP HEADER BAR ----------
@@ -1059,7 +1147,7 @@ pub fn render_her_view(
         ui.separator();
         for t in [
             HerTab::Terminal,
-            HerTab::Playground,
+            HerTab::Benchmark,
             HerTab::CreateAndLora,
             HerTab::FootprintAndMind,
         ] {
@@ -1072,6 +1160,20 @@ pub fn render_her_view(
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if theme::tinted_outline_button_sized(
+                ui,
+                if universal_thinking_enabled { "Think: ON" } else { "Think: OFF" },
+                if universal_thinking_enabled { p.accent_blue_pill_bg } else { p.bg_panel },
+                if universal_thinking_enabled { p.accent_blue_pill_fg } else { p.text_primary },
+                if universal_thinking_enabled { p.accent_blue } else { p.border_strong },
+                [82.0, 24.0],
+            )
+            .on_hover_text("Universal per-model Thinking switch (synced with the top model selector, Chat, and Summarizer).")
+            .clicked()
+            {
+                toggle_think_out = Some(!universal_thinking_enabled);
+            }
+            ui.add_space(6.0);
             let model_short: String = if loaded_model_name.trim().is_empty() {
                 "No model".into()
             } else {
@@ -1132,17 +1234,15 @@ pub fn render_her_view(
     match state.tab {
         HerTab::Terminal => {
             if let Some(pid) = state.selected_persona_id {
-                render_terminal_tab(ui, state, rt, pid, host, port, srv_status, loaded_model_name, active_n_ctx);
+                render_terminal_tab(ui, state, rt, pid, host, port, srv_status, loaded_model_name, active_n_ctx, universal_thinking_enabled);
             } else {
                 theme::section_frame().show(ui, |ui| {
                     ui.label("No persona yet. Open 'Create & LoRA Lab' to harvest your first digital footprint.");
                 });
             }
         }
-        HerTab::Playground => {
-            if let Some(pid) = state.selected_persona_id {
-                render_playground_tab(ui, state, rt, pid, host, port, srv_status);
-            }
+        HerTab::Benchmark => {
+            render_benchmark_tab(ui, state, rt, local_models, backend_kind, custom_server_path, universal_thinking_enabled);
         }
         HerTab::CreateAndLora => {
             render_create_and_lora_tab(ui, state, rt, host, port, srv_status, loaded_model_name);
@@ -1153,6 +1253,7 @@ pub fn render_her_view(
             }
         }
     }
+    toggle_think_out
 }
 
 // ------------------------------------------------------------------
@@ -1170,6 +1271,7 @@ fn render_terminal_tab(
     srv_status: ServerStatus,
     loaded_model_name: &str,
     active_n_ctx: u32,
+    universal_thinking_enabled: bool,
 ) {
     let total_w = ui.available_width().max(320.0);
     let trace_w = if state.trace_open && total_w >= 760.0 {
@@ -1189,7 +1291,7 @@ fn render_terminal_tab(
             Layout::top_down(Align::LEFT),
             |ui| {
                 ui.set_max_width(chat_w);
-                render_terminal_chat(ui, state, rt, pid, host, port, srv_status, loaded_model_name, active_n_ctx, chat_w);
+                render_terminal_chat(ui, state, rt, pid, host, port, srv_status, loaded_model_name, active_n_ctx, universal_thinking_enabled, chat_w);
             },
         );
         if trace_w > 0.0 {
@@ -1217,6 +1319,7 @@ fn render_terminal_chat(
     srv_status: ServerStatus,
     loaded_model_name: &str,
     active_n_ctx: u32,
+    universal_thinking_enabled: bool,
     col_w: f32,
 ) {
     let p = theme::p();
@@ -1256,8 +1359,6 @@ fn render_terminal_chat(
                     .width(235.0)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
-                        ui.checkbox(&mut state.her_thinking_enabled, "Allow Thinking (128 tok cap)")
-                            .on_hover_text("Off by default for instant human cadence. Turn on for short deliberation.");
                         ui.checkbox(&mut state.manual_live_lookup, "Force Live Web Lookup")
                             .on_hover_text("Run an era-filtered web search on every turn instead of only explicit URLs/queries.");
                         let mut exp = state.explicit_search_enabled;
@@ -1794,7 +1895,7 @@ fn render_terminal_chat(
                 friction_signals: Default::default(),
                 continue_assistant_prefix: continue_prefix,
                 continue_assistant_db_id: continue_db_id,
-                thinking_enabled: state.her_thinking_enabled,
+                thinking_enabled: universal_thinking_enabled,
                 thinking_budget: 128,
             };
             let _ = classify_exit_tone(&user_text, "");
@@ -1892,6 +1993,237 @@ fn render_voice_trace_drawer(ui: &mut egui::Ui, state: &HerUiState, pid: i64, wi
 // TAB 2: PLAYGROUND (Jailed Virtual PC & 3D World Builder)
 // ------------------------------------------------------------------
 
+// ------------------------------------------------------------------
+// TAB 2: BENCHMARK (2-Egg Auto-Tuner & Crash-Safe Stress Tester)
+// ------------------------------------------------------------------
+
+fn render_benchmark_tab(
+    ui: &mut egui::Ui,
+    state: &mut HerUiState,
+    rt: &tokio::runtime::Runtime,
+    local_models: &[crate::types::LocalModelInfo],
+    backend_kind: crate::types::BackendKind,
+    custom_server_path: &str,
+    universal_thinking_enabled: bool,
+) {
+    let p = theme::p();
+    let usable_models: Vec<&crate::types::LocalModelInfo> =
+        local_models.iter().filter(|m| !m.is_mmproj && !m.is_embedding).collect();
+    if state.bench_selected_model_path.is_empty()
+        && let Some(first) = usable_models.first()
+    {
+        state.bench_selected_model_path = first.path.clone();
+    }
+
+    theme::section_frame().show(ui, |ui| {
+        ui.label(
+            RichText::new("2-Egg Auto-Tuner & Stress Benchmark")
+                .font(theme::display_font(15.5))
+                .color(p.heading_fg),
+        );
+        ui.label(
+            RichText::new("Finds the largest stable context (or tunes your exact Target n_ctx), binary-searches GPU layers (0 -> max -> mid), automatically backs off on self-eject/RAM spikes, and benchmarks valid Flash Attention / KV / batch combos.")
+                .font(theme::stats_font(11.0))
+                .color(p.text_secondary),
+        );
+        ui.add_space(8.0);
+
+        ui.add_enabled_ui(!state.bench_running, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Model:").color(p.text_muted));
+                let cur_name = usable_models
+                    .iter()
+                    .find(|m| m.path == state.bench_selected_model_path)
+                    .map(|m| m.display_name.clone())
+                    .unwrap_or_else(|| "No local model".into());
+                egui::ComboBox::from_id_salt("her_bench_model_dd")
+                    .selected_text(cur_name)
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        for m in &usable_models {
+                            let lbl = format!("{} [{}]", m.display_name, m.quant);
+                            ui.selectable_value(&mut state.bench_selected_model_path, m.path.clone(), lbl);
+                        }
+                    });
+                ui.add_space(8.0);
+                ui.label(RichText::new("Target n_ctx:").color(p.text_muted));
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.bench_target_ctx_input)
+                        .desired_width(82.0)
+                        .hint_text("Auto"),
+                )
+                .on_hover_text("Leave blank to find the largest stable context (16384 -> 8192 -> 4096 -> 2048). Enter e.g. 8192 to tune strictly for your daily context size.");
+                if theme::outline_button_sized(ui, "8192", [52.0, 22.0]).clicked() {
+                    state.bench_target_ctx_input = "8192".to_string();
+                }
+                if theme::outline_button_sized(ui, "Auto", [48.0, 22.0]).clicked() {
+                    state.bench_target_ctx_input.clear();
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("RAM Safety Ceiling:").color(p.text_muted));
+                ui.add(egui::Slider::new(&mut state.bench_max_ram_pct, 75.0..=96.0).suffix("%"));
+            });
+            ui.add_space(4.0);
+            ui.label(RichText::new("Sample Stress Prompt:").font(theme::stats_font(10.5)).color(p.text_muted));
+            ui.add(
+                egui::TextEdit::multiline(&mut state.bench_stress_prompt)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY),
+            );
+        });
+
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            if state.bench_running {
+                if theme::tinted_outline_button_sized(
+                    ui,
+                    "Stop Benchmark",
+                    p.accent_red_bg,
+                    p.accent_red,
+                    p.accent_red,
+                    [130.0, 28.0],
+                )
+                .clicked()
+                {
+                    state.bench_stop.store(true, Ordering::Release);
+                }
+                let frac = (state.bench_completed as f32 / state.bench_total_est.max(1) as f32).clamp(0.0, 0.99);
+                ui.add(egui::ProgressBar::new(frac).desired_width(220.0).text(&state.bench_phase));
+            } else {
+                let target_model = usable_models
+                    .iter()
+                    .find(|m| m.path == state.bench_selected_model_path)
+                    .map(|m| (*m).clone());
+                ui.add_enabled_ui(target_model.is_some(), |ui| {
+                    if theme::primary_blue_button(ui, "Start 2-Egg Benchmark").clicked()
+                        && let Some(model) = target_model
+                    {
+                        let target_ctx = state
+                            .bench_target_ctx_input
+                            .trim()
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|&v| v >= 512);
+                        state.bench_stop.store(false, Ordering::Release);
+                        state.bench_logs.clear();
+                        state.bench_results.clear();
+                        state.bench_winner = None;
+                        state.bench_completed = 0;
+                        state.bench_total_est = 12;
+                        state.bench_phase = "Starting...".to_string();
+                        state.bench_running = true;
+                        let cfg = BenchmarkConfig {
+                            model,
+                            backend_kind,
+                            custom_server_path: custom_server_path.to_string(),
+                            target_n_ctx: target_ctx,
+                            max_ram_pct: state.bench_max_ram_pct,
+                            stress_prompt: state.bench_stress_prompt.clone(),
+                            stress_predict_tokens: 96,
+                            enable_thinking: universal_thinking_enabled,
+                        };
+                        state.bench_abort = Some(spawn_benchmark_job(
+                            rt,
+                            cfg,
+                            Arc::clone(&state.bench_stop),
+                            state.bench_tx.clone(),
+                        ));
+                    }
+                });
+            }
+        });
+
+        if let Some(ref w) = state.bench_winner {
+            ui.add_space(8.0);
+            Frame::new()
+                .fill(p.accent_green_bg)
+                .stroke(Stroke::new(1.0, p.accent_green))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(10.0)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Winner: ctx={} · ngl={} · fa={:?} · kv={:?} · b={}/{} -> {:.1} tok/s (TTFT {}ms, peak RAM {:.1}%)",
+                                w.n_ctx, w.n_gpu_layers, w.flash_attn, w.cache_type_k, w.n_batch, w.n_ubatch, w.decode_tps, w.ttft_ms, w.peak_ram_pct
+                            ))
+                            .font(theme::display_font(12.5))
+                            .color(p.accent_green),
+                        );
+                        if theme::primary_blue_button(ui, "Apply & Load Preset").clicked() {
+                            state.pending_apply_benchmark = Some(w.clone());
+                        }
+                        if theme::outline_button_sized(ui, "Export Preset JSON", [140.0, 26.0]).clicked()
+                            && let Some(save) = rfd::FileDialog::new()
+                                .set_file_name("orchord_benchmark_preset.json")
+                                .add_filter("JSON Preset", &["json"])
+                                .save_file()
+                        {
+                            match export_preset_json(w, &save) {
+                                Ok(()) => state.status_banner = Some(format!("Exported preset to '{}'.", save.display())),
+                                Err(e) => state.status_banner = Some(format!("Export failed: {e}")),
+                            }
+                        }
+                    });
+                });
+        }
+
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(format!("Live Check Log ({} entries)", state.bench_logs.len()))
+                .font(theme::display_font(12.5))
+                .color(p.accent_blue_pill_fg),
+        );
+        let log_h = (ui.available_height() - 16.0).max(180.0);
+        Frame::new()
+            .fill(p.bg_input)
+            .stroke(Stroke::new(1.0, p.border_subtle))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(8.0)
+            .show(ui, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("her_bench_live_log")
+                    .max_height(log_h)
+                    .min_scrolled_height(log_h)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if state.bench_logs.is_empty() {
+                            ui.label(
+                                RichText::new("Pick a model (leave Target n_ctx blank for Auto or enter e.g. 8192) and click 'Start 2-Egg Benchmark'. Every active check streams here live.")
+                                    .font(theme::stats_font(10.5))
+                                    .color(p.text_muted),
+                            );
+                        } else {
+                            for line in &state.bench_logs {
+                                let col = if line.contains("WINNER") || line.contains("PASS") {
+                                    p.accent_green
+                                } else if line.contains("FAIL") || line.contains("ERROR") || line.contains("eject") {
+                                    p.accent_red
+                                } else {
+                                    p.text_secondary
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(line)
+                                            .font(theme::stats_font(10.5))
+                                            .color(col),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        }
+                    });
+            });
+    });
+}
+
+// ------------------------------------------------------------------
+// TAB 2 (legacy helper retained for reference, unused)
+// ------------------------------------------------------------------
+
+#[allow(dead_code)]
 fn render_playground_tab(
     ui: &mut egui::Ui,
     state: &mut HerUiState,

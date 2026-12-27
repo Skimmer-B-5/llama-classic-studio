@@ -360,6 +360,8 @@ impl StudioApp {
             self.chats[idx].load_params.mmproj_path = model.mmproj_candidates[0].clone();
         }
         self.chats[idx].last_model_path = model.path.clone();
+        let universal_think = self.is_model_thinking_enabled(&model.path, &model.display_name);
+        self.chats[idx].inference_params.thinking_enabled = universal_think;
         save_chat(&self.chats[idx]);
 
         let mut load = self.chats[idx].load_params.clone();
@@ -376,6 +378,27 @@ impl StudioApp {
             self.prefs.server_port,
             self.prefs.server_cors,
         );
+    }
+
+    pub(super) fn is_model_thinking_enabled(&self, path: &str, name: &str) -> bool {
+        let key = path.trim().to_ascii_lowercase();
+        if !key.is_empty()
+            && let Some(&v) = self.prefs.model_thinking_enabled.get(&key)
+        {
+            return v;
+        }
+        crate::summarizer::model_likely_thinks(if name.trim().is_empty() { path } else { name })
+    }
+
+    pub(super) fn set_model_thinking_enabled(&mut self, path: &str, enabled: bool) {
+        let key = path.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            self.prefs.model_thinking_enabled.insert(key, enabled);
+            save_preferences(&self.prefs);
+        }
+        let idx = self.active_chat_index();
+        self.chats[idx].inference_params.thinking_enabled = enabled;
+        save_chat(&self.chats[idx]);
     }
 
     /// Updates the active chat's standalone `.gguf` LoRA layer (`--lora-scaled`) and reloads
@@ -1279,6 +1302,17 @@ impl StudioApp {
             ChatAction::SelectChat(id) => {
                 self.prefs.active_chat_id = id;
                 save_preferences(&self.prefs);
+                let active_path = self.server.lock().loaded_model_path.clone();
+                let active_name = self.server.lock().loaded_model_name.clone();
+                let think = if !active_path.is_empty() {
+                    self.is_model_thinking_enabled(&active_path, &active_name)
+                } else {
+                    let idx = self.active_chat_index();
+                    let p = self.chats[idx].last_model_path.clone();
+                    self.is_model_thinking_enabled(&p, &p)
+                };
+                let idx = self.active_chat_index();
+                self.chats[idx].inference_params.thinking_enabled = think;
             }
             ChatAction::DuplicateChat(id) => {
                 if let Some(orig) = self.chats.iter().find(|c| c.id == id).cloned() {

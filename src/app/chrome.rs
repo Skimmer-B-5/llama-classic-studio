@@ -364,10 +364,12 @@ impl StudioApp {
                         };
                         let tel_gap = if show_tel { 12.0 } else { 0.0 };
                         let eject_w = if mid_w >= 340.0 { 104.0 } else { 88.0 };
-                        let eject_gap = 10.0;
+                        let eject_gap = 8.0;
+                        let think_pill_w = if mid_w >= 460.0 { 86.0 } else { 66.0 };
                         let selector_w =
-                            (mid_w - tel_w - tel_gap - eject_w - eject_gap - 16.0).clamp(120.0, 720.0);
-                        let cluster_w = tel_w + tel_gap + selector_w + eject_gap + eject_w;
+                            (mid_w - tel_w - tel_gap - think_pill_w - eject_gap - eject_w - eject_gap - 16.0)
+                                .clamp(120.0, 680.0);
+                        let cluster_w = tel_w + tel_gap + selector_w + eject_gap + think_pill_w + eject_gap + eject_w;
                         let side_pad = ((mid_w - cluster_w) * 0.5).max(8.0);
 
                         ui.allocate_ui_with_layout(
@@ -631,6 +633,56 @@ impl StudioApp {
                                 });
                                 if let Some(m) = model_to_load {
                                     self.load_model(m);
+                                }
+
+                                // Single Universal Per-Model Thinking Switch (Chat + Her + Summarizer)
+                                ui.add_space(eject_gap);
+                                let active_think_path = if !loaded_path.is_empty() {
+                                    loaded_path.to_string()
+                                } else {
+                                    self.chats
+                                        .get(self.active_chat_index())
+                                        .map(|c| c.last_model_path.clone())
+                                        .unwrap_or_default()
+                                };
+                                let cur_think =
+                                    self.is_model_thinking_enabled(&active_think_path, loaded_name);
+                                let think_lbl = if think_pill_w < 75.0 {
+                                    if cur_think { "Think: ON" } else { "Think: OFF" }
+                                } else if cur_think {
+                                    "Think: ON"
+                                } else {
+                                    "Think: OFF"
+                                };
+                                if theme::tinted_outline_button_sized(
+                                    ui,
+                                    think_lbl,
+                                    if cur_think {
+                                        theme::p().accent_blue_pill_bg
+                                    } else {
+                                        theme::p().bg_panel
+                                    },
+                                    if cur_think {
+                                        theme::p().accent_blue_pill_fg
+                                    } else {
+                                        theme::p().text_muted
+                                    },
+                                    if cur_think {
+                                        theme::p().accent_blue
+                                    } else {
+                                        theme::p().border_strong
+                                    },
+                                    [think_pill_w, 32.0],
+                                )
+                                .on_hover_text("Universal per-model Thinking switch (applies to Chat, Her, and Summarizer). Remembered per GGUF model.")
+                                .clicked()
+                                {
+                                    let target_key = if !active_think_path.is_empty() {
+                                        active_think_path
+                                    } else {
+                                        loaded_name.to_string()
+                                    };
+                                    self.set_model_thinking_enabled(&target_key, !cur_think);
                                 }
 
                                 ui.add_space(eject_gap);
@@ -1122,12 +1174,24 @@ impl StudioApp {
                     .show(ui, |ui| {
                         let host = self.prefs.server_host.clone();
                         let port = self.prefs.server_port;
-                        let active_n_ctx = self
+                        let active_idx = self.active_chat_index();
+                        let (active_n_ctx, backend_kind, custom_srv_path, fallback_path) = self
                             .chats
-                            .get(self.active_chat_index())
-                            .map(|c| c.load_params.n_ctx)
-                            .unwrap_or(8192);
-                        crate::her::ui::render_her_view(
+                            .get(active_idx)
+                            .map(|c| {
+                                (
+                                    c.load_params.n_ctx,
+                                    c.load_params.backend_kind,
+                                    c.load_params.custom_server_path.clone(),
+                                    c.last_model_path.clone(),
+                                )
+                            })
+                            .unwrap_or((8192, crate::types::BackendKind::Cuda12, String::new(), String::new()));
+                        let loaded_p = self.server.lock().loaded_model_path.clone();
+                        let think_key = if !loaded_p.is_empty() { loaded_p } else { fallback_path };
+                        let universal_think = self.is_model_thinking_enabled(&think_key, loaded_name);
+                        let local_models_snap = self.local_models.clone();
+                        let toggle_think_req = crate::her::ui::render_her_view(
                             ui,
                             &mut self.her_state,
                             &self.rt,
@@ -1136,10 +1200,37 @@ impl StudioApp {
                             srv_status,
                             loaded_name,
                             active_n_ctx,
+                            universal_think,
+                            &local_models_snap,
+                            backend_kind,
+                            &custom_srv_path,
                         );
+                        if let Some(new_think) = toggle_think_req {
+                            self.set_model_thinking_enabled(&think_key, new_think);
+                        }
                     });
                 if let Some((lora_path, scale)) = self.her_state.pending_reload_lora.take() {
                     self.reload_active_model_with_lora(lora_path, scale);
+                }
+                if let Some(preset) = self.her_state.pending_apply_benchmark.take() {
+                    let idx = self.active_chat_index();
+                    self.chats[idx].load_params.n_ctx = preset.n_ctx;
+                    self.chats[idx].load_params.n_gpu_layers = preset.n_gpu_layers;
+                    self.chats[idx].load_params.flash_attn = preset.flash_attn;
+                    self.chats[idx].load_params.cache_type_k = preset.cache_type_k;
+                    self.chats[idx].load_params.cache_type_v = preset.cache_type_v;
+                    self.chats[idx].load_params.n_batch = preset.n_batch;
+                    self.chats[idx].load_params.n_ubatch = preset.n_ubatch;
+                    crate::storage::save_chat(&self.chats[idx]);
+                    if let Some(m) = self.local_models.iter().find(|m| m.path == preset.model_path).cloned() {
+                        self.load_model(m);
+                        self.set_toast(&format!(
+                            "Applied & loaded benchmark preset (ctx={} ngl={} {:.1} tok/s)",
+                            preset.n_ctx, preset.n_gpu_layers, preset.decode_tps
+                        ));
+                    } else {
+                        self.set_toast("Applied benchmark preset to active chat.");
+                    }
                 }
             }
         }

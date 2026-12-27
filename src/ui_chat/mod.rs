@@ -733,47 +733,6 @@ fn render_chat_toolbar(
                                 }
                             }
                         });
-                    ui.add_space(6.0);
-                    let think_on = chat.inference_params.thinking_enabled;
-                    let think_lbl = if compact {
-                        if think_on { "Think" } else { "No Think" }
-                    } else if think_on {
-                        "Thinking: On"
-                    } else {
-                        "Thinking: Off"
-                    };
-                    let think_btn = egui::Button::new(
-                        RichText::new(think_lbl)
-                            .size(if compact { 10.5 } else { 11.5 })
-                            .color(if think_on {
-                                theme::p().accent_blue_pill_fg
-                            } else {
-                                theme::p().text_muted
-                            }),
-                    )
-                    .fill(if think_on {
-                        theme::p().selected_chat_bg
-                    } else {
-                        theme::p().bg_input
-                    })
-                    .stroke(Stroke::new(
-                        1.0,
-                        if think_on {
-                            theme::p().accent_blue
-                        } else {
-                            theme::p().border
-                        },
-                    ))
-                    .corner_radius(4.0)
-                    .min_size(vec2(if compact { 56.0 } else { 88.0 }, 24.0));
-                    if ui
-                        .add(think_btn)
-                        .on_hover_text("Toggle Thinking / Reasoning mode for thinking models")
-                        .clicked()
-                    {
-                        chat.inference_params.thinking_enabled = !think_on;
-                        action = ChatAction::SaveChatsDirty;
-                    }
                 });
             });
         });

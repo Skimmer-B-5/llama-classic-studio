@@ -5,6 +5,7 @@
 
 pub mod arena;
 pub mod autotrain;
+pub mod benchmark;
 pub mod drives;
 pub mod embedder;
 pub mod footprint;

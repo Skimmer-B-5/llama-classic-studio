@@ -188,17 +188,17 @@ pub fn render_chat_story_strip(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
 
-                // Action A: Summarize
+                // Single unified Summary button (modal provides View, Edit, Regenerate, and Continue in New Chat)
                 let sum_lbl = if strip.has_saved_summary {
                     if compact {
                         "Summary".to_string()
                     } else if strip.saved_summary_tokens > 0 {
-                        format!("View Summary ({}t)", strip.saved_summary_tokens)
+                        format!("Summary ({}t)", strip.saved_summary_tokens)
                     } else {
-                        "View / Edit Summary".to_string()
+                        "Summary".to_string()
                     }
                 } else {
-                    "Summarize".to_string()
+                    "Summary".to_string()
                 };
                 if icons::icon_text_button(
                     ui,
@@ -206,61 +206,36 @@ pub fn render_chat_story_strip(
                     &sum_lbl,
                     13.0,
                     11.5,
-                    [if compact { 82.0 } else { 112.0 }, 24.0],
+                    [if compact { 82.0 } else { 116.0 }, 24.0],
                     if strip.has_saved_summary {
                         theme::p().accent_teal_bg
                     } else {
-                        theme::p().bg_input
+                        theme::p().accent_blue_pill_bg
                     },
                     Stroke::new(
                         1.0,
                         if strip.has_saved_summary {
                             theme::p().accent_teal
                         } else {
-                            theme::p().border
+                            theme::p().accent_blue_border
                         },
                     ),
                     if strip.has_saved_summary {
                         theme::p().accent_teal_fg
                     } else {
-                        theme::p().text_primary
+                        theme::p().accent_blue_pill_fg
                     },
                     if strip.has_saved_summary {
                         theme::p().accent_teal_fg
                     } else {
-                        theme::p().text_secondary
+                        theme::p().accent_blue_pill_fg
                     },
                     4,
                 )
-                .on_hover_text("Summarize entire chronological conversation & save with this chat")
+                .on_hover_text("Open Summary dossier: View, Edit, Regenerate, or Continue in a New Chat.")
                 .clicked()
                 {
                     action = ChatAction::OpenSummarizeModal;
-                }
-
-                // Action B: Summarize & Continue
-                let cont_lbl = if compact {
-                    "Continue Story"
-                } else {
-                    "Summarize & Continue"
-                };
-                if icons::icon_text_button(
-                    ui,
-                    Icon::Continue,
-                    cont_lbl,
-                    13.0,
-                    11.5,
-                    [if compact { 112.0 } else { 152.0 }, 24.0],
-                    theme::p().accent_blue_pill_bg,
-                    Stroke::new(1.0, theme::p().accent_blue_border),
-                    theme::p().accent_blue_pill_fg,
-                    theme::p().accent_blue_pill_fg,
-                    4,
-                )
-                .on_hover_text("Generate a continuity summary and continue this story in a new chat")
-                .clicked()
-                {
-                    action = ChatAction::OpenSummarizeAndContinueModal;
                 }
 
                 if strip.is_summarizing_this {
