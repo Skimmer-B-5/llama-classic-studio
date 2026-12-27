@@ -342,8 +342,10 @@ pub fn build_server_args(
         args.push(load.n_gpu_layers_draft.to_string());
     }
     if !load.active_lora_path.trim().is_empty() && Path::new(load.active_lora_path.trim()).exists() {
-        args.push("--lora".to_string());
-        args.push(load.active_lora_path.trim().to_string());
+        let lp = load.active_lora_path.trim();
+        let sc = load.active_lora_scale.clamp(0.0, 2.0);
+        args.push("--lora-scaled".to_string());
+        args.push(format!("{lp}:{sc:.3}"));
     }
     if cors {
         args.push("--cors".to_string());
@@ -1762,8 +1764,10 @@ mod tests {
         };
         let mut load = LoadParams::default();
         load.active_lora_path = tmp.to_string_lossy().to_string();
+        load.active_lora_scale = 0.75;
         let args = build_server_args(&model, &load, &InferenceParams::default(), "127.0.0.1", 8080, false);
-        assert!(args.windows(2).any(|w| w[0] == "--lora" && w[1] == load.active_lora_path));
+        let expected = format!("{}:0.750", load.active_lora_path);
+        assert!(args.windows(2).any(|w| w[0] == "--lora-scaled" && w[1] == expected));
         let _ = std::fs::remove_file(&tmp);
     }
 }

@@ -928,6 +928,53 @@ pub fn render_settings_panel(
                                 );
                             }
 
+                            ui.label(RichText::new("LoRA Layer (.gguf)").size(11.5).color(theme::p().accent_blue_pill_fg));
+                            ui.horizontal(|ui| {
+                                let lora_lbl = if chat.load_params.active_lora_path.is_empty() {
+                                    "None".to_string()
+                                } else {
+                                    Path::new(&chat.load_params.active_lora_path)
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("Selected")
+                                        .to_string()
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(lora_lbl)
+                                            .size(11.0)
+                                            .color(if chat.load_params.active_lora_path.is_empty() {
+                                                theme::p().text_muted
+                                            } else {
+                                                theme::p().text_primary
+                                            }),
+                                    )
+                                    .truncate(),
+                                );
+                                if ui.small_button("Pick").on_hover_text("Attach a standalone .gguf LoRA adapter layer (stacked on top of the frozen base model, like SD1.5).").clicked()
+                                    && let Some(p) = rfd::FileDialog::new().add_filter("GGUF LoRA", &["gguf"]).pick_file()
+                                {
+                                    chat.load_params.active_lora_path = p.to_string_lossy().to_string();
+                                    dirty = true;
+                                }
+                                if !chat.load_params.active_lora_path.is_empty()
+                                    && ui.small_button("Clear").clicked()
+                                {
+                                    chat.load_params.active_lora_path.clear();
+                                    dirty = true;
+                                }
+                            });
+                            if !chat.load_params.active_lora_path.is_empty() {
+                                dirty |= param_row_f32(
+                                    ui,
+                                    "LoRA Strength",
+                                    "active_lora_scale",
+                                    &mut chat.load_params.active_lora_scale,
+                                    0.05,
+                                    "Weight applied to the stacked .gguf LoRA layer (0.0 = off, 1.0 = full persona layer). Reload server to apply path changes.",
+                                );
+                            }
+
                             dirty |= param_row_f32(
                                 ui,
                                 "RoPE Freq Scale",

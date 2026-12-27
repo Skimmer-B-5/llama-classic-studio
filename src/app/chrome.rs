@@ -1138,6 +1138,9 @@ impl StudioApp {
                             active_n_ctx,
                         );
                     });
+                if let Some((lora_path, scale)) = self.her_state.pending_reload_lora.take() {
+                    self.reload_active_model_with_lora(lora_path, scale);
+                }
             }
         }
     }

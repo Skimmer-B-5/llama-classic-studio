@@ -263,6 +263,8 @@ pub struct HerUiState {
     pub autotrain_progress: AutoTrainProgress,
     pub lora_status: String,
     pub lora_scale_draft: f32,
+    /// Queues a server reload to mount (`Some(path)`) or unload (`None`) a standalone `.gguf` LoRA layer.
+    pub pending_reload_lora: Option<(Option<String>, f32)>,
 
     // Footprint & Mind editor state
     pub new_quote_text: String,
@@ -357,6 +359,7 @@ impl HerUiState {
             autotrain_progress: AutoTrainProgress::default(),
             lora_status: String::new(),
             lora_scale_draft: 1.0,
+            pending_reload_lora: None,
             new_quote_text: String::new(),
             new_quote_trigger: String::new(),
             new_main_kind: "axiom".to_string(),
@@ -842,7 +845,10 @@ fn open_universal_file_loader(state: &mut HerUiState) {
                     pr.cvec_path.as_deref(),
                     pr.cvec_scale,
                 ) {
-                    Ok(()) => notes.push(format!("Attached LoRA '{fname}'")),
+                    Ok(()) => {
+                        state.pending_reload_lora = Some((Some(ps), state.lora_scale_draft));
+                        notes.push(format!("Attached & loading LoRA '{fname}'"));
+                    }
                     Err(e) => notes.push(format!("LoRA error ({fname}): {e}")),
                 }
             } else {
@@ -2415,29 +2421,56 @@ fn render_create_and_lora_tab(
                         );
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
-                            if theme::outline_button_sized(ui, "Attach .gguf LoRA...", [148.0, 26.0]).clicked()
+                            if theme::outline_button_sized(ui, "Attach .gguf LoRA...", [148.0, 26.0])
+                                .on_hover_text("Attach a standalone .gguf LoRA layer (like an SD1.5 LoRA) and automatically reload llama-server with --lora-scaled.")
+                                .clicked()
                                 && let Some(path) = rfd::FileDialog::new()
                                     .add_filter("GGUF LoRA", &["gguf"])
                                     .pick_file()
                             {
                                 let ps = path.to_string_lossy().to_string();
                                 let _ = store.set_persona_steering(pid, Some(&ps), state.lora_scale_draft, pr.cvec_path.as_deref(), pr.cvec_scale);
-                                state.status_banner = Some("Attached LoRA adapter. Reload server with --lora active to apply.".into());
+                                state.pending_reload_lora = Some((Some(ps), state.lora_scale_draft));
+                                state.status_banner = Some("Reloading server with standalone LoRA layer...".into());
                                 state.refresh_selected();
                             }
-                            if !cur_lora.is_empty()
-                                && theme::outline_button_sized(ui, "Detach", [64.0, 26.0]).clicked()
-                            {
-                                let _ = store.set_persona_steering(pid, None, state.lora_scale_draft, pr.cvec_path.as_deref(), pr.cvec_scale);
-                                state.refresh_selected();
+                            if !cur_lora.is_empty() {
+                                if theme::primary_blue_button(ui, "Reload w/ LoRA")
+                                    .on_hover_text("Restart llama-server now with this standalone .gguf LoRA layer mounted at the chosen scale.")
+                                    .clicked()
+                                {
+                                    state.pending_reload_lora = Some((Some(cur_lora.clone()), state.lora_scale_draft));
+                                    state.status_banner = Some("Reloading server with standalone LoRA layer...".into());
+                                }
+                                if theme::outline_button_sized(ui, "Unload", [64.0, 26.0])
+                                    .on_hover_text("Detach this LoRA layer and reload the clean frozen base model.")
+                                    .clicked()
+                                {
+                                    let _ = store.set_persona_steering(pid, None, state.lora_scale_draft, pr.cvec_path.as_deref(), pr.cvec_scale);
+                                    state.pending_reload_lora = Some((None, 1.0));
+                                    state.status_banner = Some("Unloading LoRA layer...".into());
+                                    state.refresh_selected();
+                                }
                             }
                         });
                         ui.add_space(6.0);
-                        if ui
-                            .add(egui::Slider::new(&mut state.lora_scale_draft, 0.0..=1.5).text("LoRA Scale"))
-                            .changed()
-                        {
+                        let sl = ui.add(egui::Slider::new(&mut state.lora_scale_draft, 0.0..=1.5).text("LoRA Strength"));
+                        if sl.changed() {
                             let _ = store.set_persona_steering(pid, pr.lora_path.as_deref(), state.lora_scale_draft, pr.cvec_path.as_deref(), pr.cvec_scale);
+                        }
+                        if sl.drag_stopped() && !cur_lora.is_empty() && srv_status == ServerStatus::Ready {
+                            let scale = state.lora_scale_draft;
+                            let url = format!("http://{host}:{port}/lora-adapters");
+                            rt.spawn(async move {
+                                let client = reqwest::Client::new();
+                                let _ = client
+                                    .post(&url)
+                                    .timeout(std::time::Duration::from_secs(2))
+                                    .json(&serde_json::json!([{ "id": 0, "scale": scale }]))
+                                    .send()
+                                    .await;
+                            });
+                            state.status_banner = Some(format!("Applied live LoRA strength {scale:.2}x via /lora-adapters."));
                         }
                         ui.add_space(4.0);
                         theme::pill_badge(
@@ -2449,7 +2482,7 @@ fn render_create_and_lora_tab(
                         ui.add_space(4.0);
                         ui.add(
                             egui::Label::new(
-                                RichText::new("Tip: Reload model in Local Server once after attaching a new .gguf LoRA path; Orchord automatically drops scale to 0.0 when building Python or 3D Worlds.")
+                                RichText::new("Standalone SD1.5-style LoRA layer: sits on top of your frozen base model via --lora-scaled. Drag LoRA Strength to blend live (auto-drops to 0.0 when building Python or 3D Worlds).")
                                     .font(theme::stats_font(10.0))
                                     .color(p.text_muted),
                             )

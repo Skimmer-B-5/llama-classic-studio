@@ -378,6 +378,40 @@ impl StudioApp {
         );
     }
 
+    /// Updates the active chat's standalone `.gguf` LoRA layer (`--lora-scaled`) and reloads
+    /// the currently loaded base model immediately (SD1.5-style hot layer mounting).
+    pub(super) fn reload_active_model_with_lora(&mut self, lora_path: Option<String>, scale: f32) {
+        let idx = self.active_chat_index();
+        self.chats[idx].load_params.active_lora_path = lora_path.clone().unwrap_or_default();
+        self.chats[idx].load_params.active_lora_scale = scale.clamp(0.0, 2.0);
+        save_chat(&self.chats[idx]);
+
+        let target_path = {
+            let loaded = self.server.lock().loaded_model_path.clone();
+            if !loaded.is_empty() {
+                loaded
+            } else {
+                self.chats[idx].last_model_path.clone()
+            }
+        };
+        if let Some(model) = self.local_models.iter().find(|m| m.path == target_path).cloned() {
+            let msg = match lora_path {
+                Some(ref lp) => {
+                    let name = std::path::Path::new(lp)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("LoRA");
+                    format!("Reloading {} with LoRA '{name}' ({scale:.2}x)...", model.display_name)
+                }
+                None => format!("Unloading LoRA and reloading {}...", model.display_name),
+            };
+            self.load_model(model);
+            self.set_toast(&msg);
+        } else {
+            self.set_toast("Saved LoRA layer. Load a base model in Local Server to apply.");
+        }
+    }
+
     pub(super) fn open_summary_modal_for(
         &mut self,
         chat_id: &str,

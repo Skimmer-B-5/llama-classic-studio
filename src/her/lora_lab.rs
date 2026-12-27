@@ -140,12 +140,12 @@ pub fn export_persona_lora_pack(
     std::fs::write(&jsonl_path, jsonl_body.as_bytes())
         .map_err(|e| format!("Write dataset_sharegpt.jsonl failed: {e}"))?;
 
-    let hf_base = if base_model_hint.to_ascii_lowercase().contains("qwen") {
-        "unsloth/Qwen3-4B-unsloth-bnb-4bit"
+    let (hf_bnb_base, hf_base_id) = if base_model_hint.to_ascii_lowercase().contains("qwen") {
+        ("unsloth/Qwen3-4B-unsloth-bnb-4bit", "Qwen/Qwen3-4B")
     } else if base_model_hint.to_ascii_lowercase().contains("llama") {
-        "unsloth/Llama-3.2-3B-Instruct-bnb-4bit"
+        ("unsloth/Llama-3.2-3B-Instruct-bnb-4bit", "meta-llama/Llama-3.2-3B-Instruct")
     } else {
-        "unsloth/Qwen3-4B-unsloth-bnb-4bit"
+        ("unsloth/Qwen3-4B-unsloth-bnb-4bit", "Qwen/Qwen3-4B")
     };
 
     let notebook = json!({
@@ -160,8 +160,9 @@ pub fn export_persona_lora_pack(
                 "cell_type": "markdown",
                 "metadata": {},
                 "source": [
-                    format!("# Orchord LoRA Trainer — {}\n", persona.name),
-                    "Upload `dataset_sharegpt.jsonl` next to this notebook on a free Google Colab T4 or Kaggle GPU, run all cells, then download `persona_lora.gguf` and attach it in **Orchord -> Her -> Create & LoRA Lab**."
+                    format!("# Orchord Standalone LoRA Layer Trainer — {}\n", persona.name),
+                    "Trains a **tiny standalone LoRA layer (`persona_lora.gguf`, ~30–120 MB)** — just like an SD1.5 LoRA that sits ON TOP of your frozen base model (it does **NOT** merge or duplicate the whole 4B/8B model!).\n\n",
+                    "Upload `dataset_sharegpt.jsonl` next to this notebook on a free Google Colab T4 or Kaggle GPU, run all cells, download `persona_lora.gguf`, and attach it in **Orchord -> Her -> Create & LoRA Lab** (or **Local Server -> LoRA Layer**)."
                 ]
             },
             {
@@ -170,7 +171,7 @@ pub fn export_persona_lora_pack(
                 "metadata": {},
                 "outputs": [],
                 "source": [
-                    "!pip install -q unsloth trl datasets accelerate bitsandbytes\n"
+                    "!pip install -q unsloth trl datasets accelerate bitsandbytes gguf sentencepiece protobuf\n"
                 ]
             },
             {
@@ -184,9 +185,10 @@ pub fn export_persona_lora_pack(
                     "from unsloth import FastLanguageModel\n",
                     "from trl import SFTTrainer\n",
                     "from transformers import TrainingArguments\n\n",
-                    format!("MODEL_NAME = \"{hf_base}\"\n"),
+                    format!("TRAIN_BASE_4BIT = \"{hf_bnb_base}\"\n"),
+                    format!("CONVERT_BASE_ID = \"{hf_base_id}\"\n"),
                     "model, tokenizer = FastLanguageModel.from_pretrained(\n",
-                    "    model_name=MODEL_NAME, max_seq_length=2048, load_in_4bit=True\n",
+                    "    model_name=TRAIN_BASE_4BIT, max_seq_length=2048, load_in_4bit=True\n",
                     ")\n",
                     "model = FastLanguageModel.get_peft_model(\n",
                     "    model, r=16, lora_alpha=16, lora_dropout=0.0,\n",
@@ -207,8 +209,22 @@ pub fn export_persona_lora_pack(
                     "    )\n",
                     ")\n",
                     "trainer.train()\n",
-                    "model.save_pretrained_gguf('persona_lora', tokenizer, quantization_method='f16')\n",
-                    "print('Done! Attach the exported .gguf LoRA file in Orchord -> Her -> Create & LoRA Lab.')\n"
+                    "# Save ONLY the standalone LoRA adapter weights (NOT a merged full model!)\n",
+                    "model.save_pretrained('persona_lora_adapter')\n",
+                    "print('Saved standalone PEFT LoRA adapter -> ./persona_lora_adapter')\n"
+                ]
+            },
+            {
+                "cell_type": "code",
+                "execution_count": null,
+                "metadata": {},
+                "outputs": [],
+                "source": [
+                    "# Convert ONLY the standalone LoRA delta layer to persona_lora.gguf using llama.cpp\n",
+                    "!test -d /tmp/llama_cpp_conv || git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /tmp/llama_cpp_conv\n",
+                    format!("!python /tmp/llama_cpp_conv/convert_lora_to_gguf.py --base-model-id {hf_base_id} --outtype f16 --outfile persona_lora.gguf persona_lora_adapter\n"),
+                    "!ls -lh persona_lora.gguf\n",
+                    "print('Done! Download persona_lora.gguf (tiny standalone layer) and attach it in Orchord -> Her -> Create & LoRA Lab.')\n"
                 ]
             }
         ]
@@ -223,15 +239,15 @@ pub fn export_persona_lora_pack(
 
     let readme_path = pack_dir.join("README_LORA.md");
     let readme = format!(
-        "# LoRA Training Pack — {}\n\n\
+        "# Standalone LoRA Layer Pack — {}\n\n\
          - **Training Pairs:** {}\n\
          - **Dataset:** `dataset_sharegpt.jsonl`\n\
-         - **Notebook:** `train_unsloth_lora.ipynb` (base hint: `{hf_base}`)\n\n\
+         - **Notebook:** `train_unsloth_lora.ipynb` (trains on `{hf_bnb_base}`, converts layer for `{hf_base_id}`)\n\n\
          ## 3-Step Workflow (Free Colab T4 / Kaggle GPU — ~8 minutes)\n\
          1. Open `train_unsloth_lora.ipynb` in Google Colab (T4 GPU runtime) and upload `dataset_sharegpt.jsonl`.\n\
-         2. Run all cells to train a rank-16 LoRA adapter matching this persona's real quotes, opinions, and era lock.\n\
-         3. Download the exported `.gguf` LoRA file and attach it inside **Orchord -> Her -> Create & LoRA Lab**.\n\n\
-         Orchord automatically sets `lora_scale` to your chosen strength when **{}** speaks (Hat 1) and `0.0` when writing Python or 3D Worlds (Hat 2).\n",
+         2. Run all cells — it saves **only** the standalone LoRA adapter layer (`persona_lora_adapter/`) and converts it to a tiny `persona_lora.gguf` (NOT a merged full model!).\n\
+         3. Download `persona_lora.gguf` and attach it inside **Orchord -> Her -> Create & LoRA Lab -> Attach .gguf LoRA...** (or **Local Server -> LoRA Layer**). Orchord automatically passes `--lora-scaled <path>:<scale>` to `llama-server.exe` and lets you blend/adjust strength live like an SD1.5 LoRA.\n\n\
+         Orchord automatically keeps `lora_scale` at your chosen strength when **{}** speaks (Hat 1) and drops it to `0.0` when writing Python or 3D Worlds (Hat 2).\n",
         persona.name,
         rows.len(),
         persona.name
@@ -290,8 +306,11 @@ mod tests {
             let v: Value = serde_json::from_str(line).unwrap();
             assert_eq!(v["messages"].as_array().unwrap().len(), 3);
         }
-        let nb: Value =
-            serde_json::from_slice(&std::fs::read(&summary.notebook_path).unwrap()).unwrap();
+        let nb_raw = std::fs::read_to_string(&summary.notebook_path).unwrap();
+        assert!(nb_raw.contains("save_pretrained('persona_lora_adapter')"));
+        assert!(nb_raw.contains("convert_lora_to_gguf.py"));
+        assert!(!nb_raw.contains("save_pretrained_gguf"), "must export standalone LoRA layer, not merged full model");
+        let nb: Value = serde_json::from_str(&nb_raw).unwrap();
         assert_eq!(nb["nbformat"].as_i64(), Some(4));
         assert!(summary.readme_path.exists());
 

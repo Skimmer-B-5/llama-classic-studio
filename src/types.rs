@@ -261,6 +261,12 @@ pub struct LoadParams {
     pub jinja_auto: bool,
     #[serde(default)]
     pub active_lora_path: String,
+    #[serde(default = "default_lora_scale")]
+    pub active_lora_scale: f32,
+}
+
+fn default_lora_scale() -> f32 {
+    1.0
 }
 
 impl Default for LoadParams {
@@ -293,6 +299,7 @@ impl Default for LoadParams {
             custom_server_path: String::new(),
             jinja_auto: true,
             active_lora_path: String::new(),
+            active_lora_scale: 1.0,
         }
     }
 }
