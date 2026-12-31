@@ -194,6 +194,11 @@ pub struct StudioApp {
     overlord_focus_pending: bool,
     overlord_abort: Option<tokio::task::AbortHandle>,
     her_state: crate::her::ui::HerUiState,
+    remote: crate::remote::RemoteHandle,
+    remote_port_input: String,
+    remote_allow_lan: bool,
+    remote_enable_ngrok: bool,
+    remote_error: Option<String>,
     #[cfg(windows)]
     splash_handle: Option<crate::splash_sim::win32_host::SplashHandle>,
     splash_dismissed_frames: u8,
@@ -445,6 +450,7 @@ impl Drop for StudioApp {
         if self.stats_dirty && !self.bench_mode {
             self.stats.save();
         }
+        let _ = self.remote.stop_and_take_snapshot();
         self.server.lock().stop();
     }
 }
@@ -597,6 +603,11 @@ impl StudioApp {
             overlord_focus_pending: false,
             overlord_abort: None,
             her_state,
+            remote: crate::remote::RemoteHandle::default(),
+            remote_port_input: "8787".to_string(),
+            remote_allow_lan: true,
+            remote_enable_ngrok: false,
+            remote_error: None,
             #[cfg(windows)]
             splash_handle,
             splash_dismissed_frames: 0,
@@ -972,12 +983,20 @@ impl eframe::App for StudioApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _ = self.remote.stop_and_take_snapshot();
         self.her_state.shutdown_background();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let bench_t0 = std::time::Instant::now();
         let ctx = ui.ctx().clone();
+        // STRICT PC HIBERNATE LOCK: while Mobile Remote is active, lock out all PC tabs,
+        // keyboard shortcuts (`Ctrl+N`/`Ctrl+K`), chrome bars, and modals until explicitly stopped.
+        if self.remote.is_running() {
+            self.render_mobile_hibernate_lock(ui);
+            ctx.request_repaint_after(std::time::Duration::from_millis(400));
+            return;
+        }
         if self.splash_dismissed_frames < 12 {
             self.splash_dismissed_frames = self.splash_dismissed_frames.saturating_add(1);
             if self.splash_dismissed_frames == 1 {

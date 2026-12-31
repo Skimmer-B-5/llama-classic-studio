@@ -29,3 +29,4 @@ her_vault/
 her_scripts/
 her_tools.json
 .fastembed_cache/
+mobile-web/node_modules/

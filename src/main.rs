@@ -8,6 +8,7 @@ mod her;
 mod hf;
 mod icons;
 mod markdown;
+mod remote;
 mod server;
 mod splash_sim;
 mod stats;
@@ -38,6 +39,7 @@ fn parse_nav_tab(value: &str) -> Option<NavTab> {
         "search" => Some(NavTab::Search),
         "chat" => Some(NavTab::Chat),
         "her" => Some(NavTab::Her),
+        "remote" | "mobile" | "mobileremote" | "mobile-remote" => Some(NavTab::MobileRemote),
         "mymodels" | "my-models" | "my_models" | "models" => Some(NavTab::MyModels),
         "localserver" | "local-server" | "local_server" | "server" => Some(NavTab::LocalServer),
         "multi" | "multimodel" | "multi-model" | "multi_model" => Some(NavTab::MultiModel),

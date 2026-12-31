@@ -43,6 +43,7 @@ pub enum Icon {
     Stats,
     Pause,
     Her,
+    Mobile,
 }
 
 impl Icon {
@@ -88,6 +89,7 @@ impl Icon {
             Self::Stats => ("bytes://icons/bar_chart.svg", include_bytes!("../assets/icons/bar_chart.svg")),
             Self::Pause => ("bytes://icons/pause.svg", include_bytes!("../assets/icons/pause.svg")),
             Self::Her => ("bytes://icons/her_cell.svg", include_bytes!("../assets/icons/her_cell.svg")),
+            Self::Mobile => ("bytes://icons/smartphone.svg", include_bytes!("../assets/icons/smartphone.svg")),
         }
     }
 }

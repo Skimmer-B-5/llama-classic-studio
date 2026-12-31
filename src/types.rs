@@ -9,6 +9,7 @@ pub enum NavTab {
     #[default]
     Chat,
     Her,
+    MobileRemote,
     MultiModel,
     LocalServer,
     MyModels,

@@ -272,6 +272,7 @@ impl StudioApp {
                         (NavTab::Search, Icon::Search, "Search Hugging Face GGUFs"),
                         (NavTab::Chat, Icon::Chat, "AI Chat"),
                         (NavTab::Her, Icon::Her, "Her — Automated Identity & Memory"),
+                        (NavTab::MobileRemote, Icon::Mobile, "Mobile Remote & Hibernate"),
                         (NavTab::MultiModel, Icon::MultiModel, "Multi Model Compare"),
                         (NavTab::LocalServer, Icon::LocalServer, "Local Server"),
                         (NavTab::MyModels, Icon::MyModels, "My Models"),
@@ -323,7 +324,7 @@ impl StudioApp {
         loading_stage: Option<&str>,
     ) {
         match self.nav {
-            NavTab::Home | NavTab::MyModels | NavTab::Settings | NavTab::Stats | NavTab::Her => {}
+            NavTab::Home | NavTab::MyModels | NavTab::Settings | NavTab::Stats | NavTab::Her | NavTab::MobileRemote => {}
             NavTab::Search => {
                 egui::Panel::top("top_search_bar")
                     .exact_size(60.0)
@@ -1233,7 +1234,217 @@ impl StudioApp {
                     }
                 }
             }
+            NavTab::MobileRemote => {
+                egui::CentralPanel::default()
+                    .frame(Frame::new().fill(theme::p().bg_main).inner_margin(24.0))
+                    .show(ui, |ui| {
+                        self.render_mobile_remote_setup(ui);
+                    });
+            }
         }
+    }
+
+    pub(super) fn render_mobile_remote_setup(&mut self, ui: &mut egui::Ui) {
+        let p = theme::p();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.set_max_width(680.0);
+            theme::section_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(icons::svg_image(Icon::Mobile, 24.0, p.accent_blue_pill_fg));
+                    ui.label(
+                        RichText::new("Mobile Remote & Hibernate")
+                            .font(theme::display_font(20.0))
+                            .color(p.heading_fg),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Serves a lightweight Material 3 Expressive React + Tailwind web app for your phone with full cross-play on Chats & Model Selection (NO Her). While active, all other PC tabs and shortcuts hibernate until you stop the server.")
+                            .color(p.text_secondary),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(16.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Mobile Port:").color(p.text_muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.remote_port_input)
+                            .desired_width(90.0)
+                            .hint_text("8787"),
+                    );
+                });
+                ui.add_space(8.0);
+                ui.checkbox(&mut self.remote_allow_lan, "Allow Local Wi-Fi / LAN access (binds 0.0.0.0; uncheck for ngrok-only 127.0.0.1)")
+                    .on_hover_text("Unchecking avoids Windows Firewall prompts when tunneling via ngrok.");
+                ui.checkbox(&mut self.remote_enable_ngrok, "Expose to Internet via ngrok (HTTPS tunnel)")
+                    .on_hover_text("Automatically launches installed `ngrok http <port>` and stops it when you resume PC.");
+
+                if let Some(ref err) = self.remote_error {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(err).color(p.accent_red));
+                }
+
+                ui.add_space(16.0);
+                if theme::primary_blue_button(ui, "Start Mobile Server & Hibernate PC").clicked() {
+                    let port = self
+                        .remote_port_input
+                        .trim()
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|&v| v >= 1024 && v != self.prefs.server_port)
+                        .unwrap_or(8787);
+                    // Cancel PC stream & pause Her background work before hibernating
+                    self.cancel_active_stream();
+                    self.her_state.shutdown_background();
+
+                    let vram_mb = self.telemetry.lock().vram_total_mb;
+                    let core = Arc::new(parking_lot::Mutex::new(crate::remote::RemoteCore {
+                        prefs: self.prefs.clone(),
+                        chats: self.chats.clone(),
+                        story_folders: self.story_folders.clone(),
+                        summaries: self.summaries.clone(),
+                        local_models: self.local_models.to_vec(),
+                        server: Arc::clone(&self.server),
+                        active_chat_gen_flag: Arc::clone(&self.active_chat_gen_flag),
+                        active_cancel: None,
+                        active_abort: None,
+                        active_stream_chat_id: None,
+                        next_stream_id: 1,
+                        telemetry_vram_total_mb: vram_mb,
+                        logs: std::collections::VecDeque::new(),
+                        dirty_for_pc: false,
+                        connected_clients: 0,
+                    }));
+                    let cfg = crate::remote::RemoteConfig {
+                        port,
+                        allow_lan: self.remote_allow_lan,
+                        enable_ngrok: self.remote_enable_ngrok,
+                    };
+                    match self.remote.start(cfg, self.rt.handle().clone(), core) {
+                        Ok(()) => {
+                            self.remote_error = None;
+                            self.set_toast("Mobile Remote started — PC hibernated.");
+                        }
+                        Err(e) => {
+                            self.remote_error = Some(e);
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    pub(super) fn render_mobile_hibernate_lock(&mut self, ui: &mut egui::Ui) {
+        let p = theme::p();
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(p.bg_main).inner_margin(28.0))
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(36.0);
+                    ui.add(icons::svg_image(Icon::Mobile, 36.0, p.accent_blue_pill_fg));
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("PC Hibernated — Mobile Remote Active")
+                            .font(theme::display_font(22.0))
+                            .color(p.heading_fg),
+                    );
+                    ui.label(
+                        RichText::new("All other Orchord PC features are locked until you stop Mobile Remote below.")
+                            .color(p.text_muted),
+                    );
+                    ui.add_space(20.0);
+
+                    theme::section_frame().show(ui, |ui| {
+                        ui.set_max_width(580.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Pairing PIN:").color(p.text_muted));
+                            ui.label(
+                                RichText::new(&self.remote.pin)
+                                    .font(theme::display_font(22.0))
+                                    .color(p.accent_green),
+                            );
+                            if theme::outline_button_sized(ui, "Copy PIN", [86.0, 26.0]).clicked() {
+                                ui.ctx().copy_text(self.remote.pin.clone());
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Direct LAN Link (auto-pairs):").font(theme::stats_font(11.0)).color(p.text_muted));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(egui::Label::new(RichText::new(&self.remote.lan_url).font(theme::stats_font(11.5)).color(p.accent_blue_pill_fg)).wrap());
+                            if theme::outline_button_sized(ui, "Copy Link", [86.0, 24.0]).clicked() {
+                                ui.ctx().copy_text(self.remote.lan_url.clone());
+                            }
+                        });
+
+                        if let Some(pub_u) = self.remote.public_url.lock().clone() {
+                            ui.add_space(10.0);
+                            let full_pub = format!("{pub_u}/?token={}", self.remote.token);
+                            ui.label(RichText::new("Public Internet Link (ngrok HTTPS):").font(theme::stats_font(11.0)).color(p.accent_green));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(egui::Label::new(RichText::new(&full_pub).font(theme::stats_font(11.5)).color(p.accent_green)).wrap());
+                                if theme::outline_button_sized(ui, "Copy Public", [96.0, 24.0]).clicked() {
+                                    ui.ctx().copy_text(full_pub);
+                                }
+                            });
+                        } else if let Some(err) = self.remote.ngrok_error.lock().clone() {
+                            ui.add_space(8.0);
+                            ui.add(egui::Label::new(RichText::new(format!("ngrok: {err}")).font(theme::stats_font(10.5)).color(p.accent_red)).wrap());
+                        } else if self.remote.config.enable_ngrok {
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Waiting for ngrok public HTTPS URL...").font(theme::stats_font(10.5)).color(p.text_muted));
+                        }
+
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Live Activity ({} device pair(s))",
+                                self.remote.connected_clients()
+                            ))
+                            .font(theme::stats_font(11.0))
+                            .color(p.text_muted),
+                        );
+                        Frame::new()
+                            .fill(p.bg_input)
+                            .stroke(Stroke::new(1.0, p.border_subtle))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(8.0)
+                            .show(ui, |ui| {
+                                ScrollArea::vertical()
+                                    .id_salt("remote_hib_logs")
+                                    .max_height(130.0)
+                                    .stick_to_bottom(true)
+                                    .show(ui, |ui| {
+                                        for line in self.remote.logs_snapshot() {
+                                            ui.add(egui::Label::new(RichText::new(line).font(theme::stats_font(10.5)).color(p.text_secondary)).wrap());
+                                        }
+                                    });
+                            });
+                    });
+
+                    ui.add_space(22.0);
+                    if theme::tinted_outline_button_sized(
+                        ui,
+                        "Stop Mobile Server & Resume PC",
+                        p.accent_red_bg,
+                        p.accent_red,
+                        p.accent_red,
+                        [260.0, 40.0],
+                    )
+                    .clicked()
+                    {
+                        if let Some(snap) = self.remote.stop_and_take_snapshot() {
+                            self.prefs = snap.prefs;
+                            self.chats = snap.chats;
+                            self.story_folders = snap.story_folders;
+                            self.summaries = snap.summaries;
+                            self.nav = NavTab::Chat;
+                        }
+                        self.set_toast("Mobile Remote stopped — PC resumed & chats synced.");
+                    }
+                });
+            });
     }
 
     pub(super) fn render_downloads_window(&mut self, ctx: &egui::Context) {
