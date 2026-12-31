@@ -55,6 +55,9 @@ export interface ChatDetailLite {
   system_prompt: string;
   last_model_path: string;
   n_ctx: number;
+  temp: number;
+  n_predict: number;
+  reasoning_budget: number;
   messages: ChatMessageLite[];
   summary_content?: string | null;
   summary_tokens: number;

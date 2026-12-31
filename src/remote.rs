@@ -38,6 +38,12 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const MOBILE_INDEX_HTML: &str = include_str!("../mobile-web/dist/index.html");
+const FONT_DM_SANS_REG: &[u8] = include_bytes!("../assets/fonts/DMSans-Regular.ttf");
+const FONT_DM_SANS_ITALIC: &[u8] = include_bytes!("../assets/fonts/DMSans-Italic.ttf");
+const FONT_SOURCE_SERIF_REG: &[u8] = include_bytes!("../assets/fonts/SourceSerif4-Text.ttf");
+const FONT_SOURCE_SERIF_ITALIC: &[u8] = include_bytes!("../assets/fonts/SourceSerif4-TextItalic.ttf");
+const FONT_FRAUNCES: &[u8] = include_bytes!("../assets/fonts/Fraunces-Soft72.ttf");
+const FONT_IBM_MONO: &[u8] = include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf");
 const MAX_ACTIVE_CONNS: usize = 16;
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PIN_FAILURES: u32 = 5;
@@ -158,6 +164,9 @@ impl RemoteCore {
             "system_prompt": chat.system_prompt,
             "last_model_path": chat.last_model_path,
             "n_ctx": chat.load_params.n_ctx,
+            "temp": chat.inference_params.temp,
+            "n_predict": chat.inference_params.n_predict,
+            "reasoning_budget": chat.inference_params.reasoning_budget,
             "messages": messages,
             "summary_content": sum_rec.map(|s| s.content.clone()),
             "summary_tokens": sum_rec.map(|s| s.summary_token_count).unwrap_or(0),
@@ -349,13 +358,62 @@ fn detect_lan_ip() -> String {
     "127.0.0.1".to_string()
 }
 
+pub fn resolve_ngrok_exe() -> Option<std::path::PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        candidates.push(
+            std::path::PathBuf::from(&profile)
+                .join(".gemini")
+                .join("antigravity")
+                .join("shared")
+                .join("tools")
+                .join("ngrok")
+                .join("ngrok.exe"),
+        );
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        candidates.push(
+            std::path::PathBuf::from(&local)
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links")
+                .join("ngrok.exe"),
+        );
+        candidates.push(
+            std::path::PathBuf::from(&local)
+                .join("Microsoft")
+                .join("WindowsApps")
+                .join("ngrok.exe"),
+        );
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        candidates.push(std::path::PathBuf::from(pf).join("ngrok").join("ngrok.exe"));
+    }
+    for c in candidates {
+        if c.exists() {
+            return Some(c);
+        }
+    }
+    // Check PATH for native ngrok.exe
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let p = dir.join("ngrok.exe");
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
 fn spawn_ngrok_tunnel(
     port: u16,
     running: Arc<AtomicBool>,
     public_url: Arc<Mutex<Option<String>>>,
     ngrok_error: Arc<Mutex<Option<String>>>,
 ) -> Result<Child, String> {
-    let mut cmd = Command::new("ngrok");
+    let exe = resolve_ngrok_exe().unwrap_or_else(|| std::path::PathBuf::from("ngrok.exe"));
+    let mut cmd = Command::new(&exe);
     cmd.args(["http", &port.to_string(), "--log=stdout"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -364,7 +422,7 @@ fn spawn_ngrok_tunnel(
     cmd.creation_flags(CREATE_NO_WINDOW);
     let child = cmd
         .spawn()
-        .map_err(|e| format!("Could not launch ngrok (install/auth ngrok first): {e}"))?;
+        .map_err(|e| format!("Could not launch ngrok ({}): {e}", exe.display()))?;
 
     let pub_u = Arc::clone(&public_url);
     let err_u = Arc::clone(&ngrok_error);
@@ -671,6 +729,29 @@ fn handle_http_client(
         return;
     }
 
+    // Serve exact Orchord PC editorial fonts (public static assets, immutable cache)
+    if method == "GET" && path_only.starts_with("/fonts/") {
+        let bytes_opt: Option<&[u8]> = match path_only.as_str() {
+            "/fonts/DMSans-Regular.ttf" => Some(FONT_DM_SANS_REG),
+            "/fonts/DMSans-Italic.ttf" => Some(FONT_DM_SANS_ITALIC),
+            "/fonts/SourceSerif4-Text.ttf" => Some(FONT_SOURCE_SERIF_REG),
+            "/fonts/SourceSerif4-TextItalic.ttf" => Some(FONT_SOURCE_SERIF_ITALIC),
+            "/fonts/Fraunces-Soft72.ttf" => Some(FONT_FRAUNCES),
+            "/fonts/IBMPlexMono-Regular.ttf" => Some(FONT_IBM_MONO),
+            _ => None,
+        };
+        if let Some(b) = bytes_opt {
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: font/ttf\r\nContent-Length: {}\r\nCache-Control: public, max-age=604800\r\nConnection: close\r\n\r\n",
+                b.len()
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.write_all(b);
+            let _ = stream.flush();
+            return;
+        }
+    }
+
     // PIN Pairing endpoint with 5-attempt / 60s lockout
     if method == "POST" && path_only == "/api/auth/pin" {
         let parsed: Value = serde_json::from_slice(&body).unwrap_or_default();
@@ -911,6 +992,147 @@ fn handle_http_client(
                 let _ = write_json_response(&mut stream, "200 OK", &json!({ "ok": true }));
             } else {
                 let _ = write_json_response(&mut stream, "404 Not Found", &json!({ "error": "Chat not found" }));
+            }
+            return;
+        }
+
+        // POST /api/chats/:id/settings (System Prompt, Temp, Max Tokens, Thinking Budget)
+        if method == "POST" && segs.len() == 2 && segs[1] == "settings" {
+            let parsed: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let mut cg = core.lock();
+            let Some(pos) = cg.chats.iter().position(|c| c.id == chat_id) else {
+                let _ = write_json_response(&mut stream, "404 Not Found", &json!({ "error": "Chat not found" }));
+                return;
+            };
+            if let Some(sp) = parsed.get("system_prompt").and_then(|v| v.as_str()) {
+                cg.chats[pos].system_prompt = sp.to_string();
+            }
+            if let Some(t) = parsed.get("temp").and_then(|v| v.as_f64()) {
+                cg.chats[pos].inference_params.temp = (t as f32).clamp(0.0, 2.0);
+            }
+            if let Some(np) = parsed.get("n_predict").and_then(|v| v.as_i64()) {
+                cg.chats[pos].inference_params.n_predict = (np as i32).clamp(64, 8192);
+            }
+            if let Some(rb) = parsed.get("reasoning_budget").and_then(|v| v.as_i64()) {
+                cg.chats[pos].inference_params.reasoning_budget = (rb as i32).clamp(0, 4096);
+            }
+            save_chat(&cg.chats[pos]);
+            cg.dirty_for_pc = true;
+            cg.push_log("Mobile updated chat settings");
+            let detail = cg.chat_detail_json(&cg.chats[pos]);
+            let _ = write_json_response(&mut stream, "200 OK", &detail);
+            return;
+        }
+
+        // POST /api/chats/:id/branch (Duplicate / Branch Chat)
+        if method == "POST" && segs.len() == 2 && segs[1] == "branch" {
+            let mut cg = core.lock();
+            let Some(orig) = cg.chats.iter().find(|c| c.id == chat_id).cloned() else {
+                let _ = write_json_response(&mut stream, "404 Not Found", &json!({ "error": "Chat not found" }));
+                return;
+            };
+            let mut copy = orig.clone();
+            copy.id = format!("{}", chrono::Utc::now().timestamp_millis());
+            copy.created_at = chrono::Utc::now().timestamp_millis();
+            copy.title = format!("Branched from {}", orig.title);
+            copy.branched_from = Some(orig.id.clone());
+            copy.auto_title = false;
+            save_chat(&copy);
+            cg.prefs.active_chat_id = copy.id.clone();
+            save_preferences(&cg.prefs);
+            let detail = cg.chat_detail_json(&copy);
+            cg.chats.insert(0, copy);
+            cg.dirty_for_pc = true;
+            cg.push_log("Mobile branched chat");
+            let _ = write_json_response(&mut stream, "200 OK", &detail);
+            return;
+        }
+
+        // POST /api/chats/:id/summary/generate (Live LLM Summary using PC's fixed summarizer!)
+        if method == "POST" && segs.len() == 3 && segs[1] == "summary" && segs[2] == "generate" {
+            let (chat_snap, host, port, gen_flag) = {
+                let cg = core.lock();
+                if cg.server.lock().status != ServerStatus::Ready {
+                    let _ = write_json_response(
+                        &mut stream,
+                        "409 Conflict",
+                        &json!({ "error": "Load a model first to generate a summary" }),
+                    );
+                    return;
+                }
+                let Some(c) = cg.chats.iter().find(|c| c.id == chat_id).cloned() else {
+                    let _ = write_json_response(&mut stream, "404 Not Found", &json!({ "error": "Chat not found" }));
+                    return;
+                };
+                (
+                    c,
+                    cg.prefs.server_host.clone(),
+                    cg.prefs.server_port,
+                    Arc::clone(&cg.active_chat_gen_flag),
+                )
+            };
+            let (stx, mut srx) = mpsc::unbounded_channel();
+            let tmp_res = std::thread::spawn(move || {
+                let Ok(rt_s) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return Err("Runtime init failed".to_string());
+                };
+                let _h = crate::summarizer::spawn_summarization_job(
+                    &rt_s,
+                    1,
+                    host,
+                    port,
+                    chat_snap,
+                    None,
+                    0,
+                    Vec::new(),
+                    SummaryMode::Balanced,
+                    None,
+                    gen_flag,
+                    stx,
+                );
+                rt_s.block_on(async {
+                    while let Some(msg) = srx.recv().await {
+                        match msg {
+                            crate::summarizer::SummaryProgressMsg::Completed { record, .. } => {
+                                return Ok(record);
+                            }
+                            crate::summarizer::SummaryProgressMsg::Failed { error, .. } => {
+                                return Err(error);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err("Summary job ended without result".to_string())
+                })
+            })
+            .join()
+            .unwrap_or_else(|_| Err("Summary worker panicked".to_string()));
+
+            match tmp_res {
+                Ok(record) => {
+                    let mut cg = core.lock();
+                    save_summary_record(&record);
+                    let sid = record.summary_id.clone();
+                    cg.summaries.insert(sid.clone(), record);
+                    if let Some(pos) = cg.chats.iter().position(|c| c.id == chat_id) {
+                        cg.chats[pos].latest_summary_id = Some(sid);
+                        save_chat(&cg.chats[pos]);
+                        cg.dirty_for_pc = true;
+                        cg.push_log("Mobile generated LLM summary");
+                        let detail = cg.chat_detail_json(&cg.chats[pos]);
+                        let _ = write_json_response(&mut stream, "200 OK", &detail);
+                    }
+                }
+                Err(e) => {
+                    let _ = write_json_response(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        &json!({ "error": e }),
+                    );
+                }
             }
             return;
         }
@@ -1211,8 +1433,9 @@ fn stream_action_sse(
         )
     };
 
-    // Write SSE response headers
-    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
+    // Disable Nagle's algorithm so every SSE token flushes immediately word-by-word like ChatGPT/Gemini
+    let _ = stream.set_nodelay(true);
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
     if stream.write_all(hdr.as_bytes()).is_err() {
         core.lock().cancel_stream();
         return;
@@ -1251,8 +1474,13 @@ fn stream_action_sse(
                         && let Some(m) = c.messages.iter_mut().find(|m| m.id == msg_id)
                         && let Some(v) = m.current_mut()
                     {
-                        v.content = content.clone();
-                        v.reasoning = if reasoning.is_empty() { None } else { Some(reasoning.clone()) };
+                        // StreamEvent::Delta emits incremental token chunks — APPEND, never overwrite!
+                        if !content.is_empty() {
+                            v.content.push_str(&content);
+                        }
+                        if !reasoning.is_empty() {
+                            v.reasoning.get_or_insert_with(String::new).push_str(&reasoning);
+                        }
                     }
                     cg.dirty_for_pc = true;
                 }
@@ -1262,8 +1490,8 @@ fn stream_action_sse(
                         "type": "delta",
                         "chat_id": ev_cid,
                         "msg_id": msg_id,
-                        "content": content,
-                        "reasoning": if reasoning.is_empty() { Value::Null } else { Value::String(reasoning) },
+                        "content_delta": content,
+                        "reasoning_delta": reasoning,
                     }),
                 )
                 .is_err()
@@ -1288,6 +1516,13 @@ fn stream_action_sse(
                         if let Some(m) = c.messages.iter_mut().find(|m| m.id == msg_id)
                             && let Some(v) = m.current_mut()
                         {
+                            // Extract any inline `<think>...</think>` blocks cleanly just like PC
+                            let (th, clean) = crate::server::extract_think_blocks(
+                                &v.content,
+                                v.reasoning.as_deref(),
+                            );
+                            v.content = clean;
+                            v.reasoning = th;
                             v.tokens_per_sec = tokens_per_sec;
                             v.ttft_secs = ttft_secs;
                             v.gen_secs = Some(gen_secs);
@@ -1437,5 +1672,188 @@ mod tests {
         let s = serde_json::to_string(&core.bootstrap_json()).unwrap().to_ascii_lowercase();
         assert!(!s.contains("her_minds"));
         assert!(!s.contains("persona_id"));
+    }
+
+    #[test]
+    fn pc_fonts_embedded_and_full_http_crossplay_endpoints_work() {
+        assert!(FONT_DM_SANS_REG.len() > 10_000);
+        assert!(FONT_SOURCE_SERIF_REG.len() > 10_000);
+        assert!(FONT_FRAUNCES.len() > 10_000);
+        assert!(FONT_IBM_MONO.len() > 10_000);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let core = Arc::new(Mutex::new(RemoteCore {
+            prefs: AppPreferences::default(),
+            chats: vec![ChatSession::default()],
+            story_folders: Vec::new(),
+            summaries: HashMap::new(),
+            local_models: Vec::new(),
+            server: Arc::new(Mutex::new(ServerHandle::default())),
+            active_chat_gen_flag: Arc::new(AtomicBool::new(false)),
+            active_cancel: None,
+            active_abort: None,
+            active_stream_chat_id: None,
+            next_stream_id: 1,
+            telemetry_vram_total_mb: 4096.0,
+            logs: VecDeque::new(),
+            dirty_for_pc: false,
+            connected_clients: 0,
+        }));
+        let mut handle = RemoteHandle::default();
+        handle
+            .start(
+                RemoteConfig {
+                    port,
+                    allow_lan: false,
+                    enable_ngrok: false,
+                },
+                rt.handle().clone(),
+                Arc::clone(&core),
+            )
+            .unwrap();
+
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+
+        // 1. HTML + PC fonts served cleanly
+        let idx = client.get(&base).send().unwrap();
+        assert_eq!(idx.status(), 200);
+        assert!(idx.text().unwrap().contains("Orchord Lite"));
+        for f in [
+            "/fonts/DMSans-Regular.ttf",
+            "/fonts/SourceSerif4-Text.ttf",
+            "/fonts/Fraunces-Soft72.ttf",
+            "/fonts/IBMPlexMono-Regular.ttf",
+        ] {
+            let r = client.get(format!("{base}{f}")).send().unwrap();
+            assert_eq!(r.status(), 200, "font {f} must return 200");
+            assert!(r.bytes().unwrap().len() > 10_000);
+        }
+
+        // 2. Auth gate (401 without token, 401 wrong PIN, 200 valid PIN)
+        assert_eq!(
+            client.get(format!("{base}/api/bootstrap")).send().unwrap().status(),
+            401
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/auth/pin"))
+                .json(&json!({ "pin": "000000" }))
+                .send()
+                .unwrap()
+                .status(),
+            401
+        );
+        let pin_resp: Value = client
+            .post(format!("{base}/api/auth/pin"))
+            .json(&json!({ "pin": handle.pin }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let tok = pin_resp["token"].as_str().unwrap().to_string();
+        let auth_hdr = format!("Bearer {tok}");
+
+        // 3. Bootstrap, Thinking toggle, Create/Rename/Settings/Branch/Summary/Delete chat
+        let boot: Value = client
+            .get(format!("{base}/api/bootstrap"))
+            .header("Authorization", &auth_hdr)
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert!(boot["chats"].as_array().unwrap().len() >= 1);
+
+        assert_eq!(
+            client
+                .post(format!("{base}/api/models/thinking"))
+                .header("Authorization", &auth_hdr)
+                .json(&json!({ "enabled": false }))
+                .send()
+                .unwrap()
+                .status(),
+            200
+        );
+
+        let created: Value = client
+            .post(format!("{base}/api/chats"))
+            .header("Authorization", &auth_hdr)
+            .json(&json!({ "title": "Mobile Smoke Test" }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let cid = created["id"].as_str().unwrap().to_string();
+
+        assert_eq!(
+            client
+                .post(format!("{base}/api/chats/{cid}/rename"))
+                .header("Authorization", &auth_hdr)
+                .json(&json!({ "title": "Renamed Mobile Chat" }))
+                .send()
+                .unwrap()
+                .status(),
+            200
+        );
+        let updated_cfg: Value = client
+            .post(format!("{base}/api/chats/{cid}/settings"))
+            .header("Authorization", &auth_hdr)
+            .json(&json!({ "system_prompt": "Be crisp.", "temp": 0.4, "n_predict": 512, "reasoning_budget": 128 }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(updated_cfg["system_prompt"].as_str(), Some("Be crisp."));
+        assert_eq!(updated_cfg["n_predict"].as_i64(), Some(512));
+
+        let branched: Value = client
+            .post(format!("{base}/api/chats/{cid}/branch"))
+            .header("Authorization", &auth_hdr)
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let bid = branched["id"].as_str().unwrap().to_string();
+        assert_ne!(bid, cid);
+
+        let sum_saved: Value = client
+            .post(format!("{base}/api/chats/{cid}/summary"))
+            .header("Authorization", &auth_hdr)
+            .json(&json!({ "content": "Key continuity notes." }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(sum_saved["summary_content"].as_str(), Some("Key continuity notes."));
+
+        let cont_chat: Value = client
+            .post(format!("{base}/api/chats/{cid}/summary/continue"))
+            .header("Authorization", &auth_hdr)
+            .json(&json!({ "content": "Key continuity notes." }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let cont_id = cont_chat["id"].as_str().unwrap().to_string();
+
+        // Clean up test chats from disk
+        for id in [cid, bid, cont_id] {
+            let _ = client
+                .delete(format!("{base}/api/chats/{id}"))
+                .header("Authorization", &auth_hdr)
+                .send();
+        }
+        let _ = handle.stop_and_take_snapshot();
     }
 }

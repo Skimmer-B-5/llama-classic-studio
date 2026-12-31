@@ -63,7 +63,13 @@ export function App() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [modelSheetOpen, setModelSheetOpen] = useState(false);
   const [summarySheetOpen, setSummarySheetOpen] = useState(false);
+  const [settingsSheetOpen, setSettingsSheetOpen] = useState(false);
   const [summaryDraft, setSummaryDraft] = useState('');
+  const [summaryBusy, setSummaryBusy] = useState(false);
+  const [sysPromptDraft, setSysPromptDraft] = useState('');
+  const [tempDraft, setTempDraft] = useState(0.8);
+  const [maxTokDraft, setMaxTokDraft] = useState(1024);
+  const [thinkBudgetDraft, setThinkBudgetDraft] = useState(256);
   const [chatSearch, setChatSearch] = useState('');
   const [draft, setDraft] = useState('');
   const [editingMsgId, setEditingMsgId] = useState<number | null>(null);
@@ -79,6 +85,7 @@ export function App() {
   const bottomSentinelRef = useRef<HTMLDivElement>(null);
   const modelDialogRef = useRef<HTMLDialogElement>(null);
   const summaryDialogRef = useRef<HTMLDialogElement>(null);
+  const settingsDialogRef = useRef<HTMLDialogElement>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
 
@@ -120,6 +127,13 @@ export function App() {
     else if (!summarySheetOpen && d.open) d.close();
   }, [summarySheetOpen]);
 
+  useEffect(() => {
+    const d = settingsDialogRef.current;
+    if (!d) return;
+    if (settingsSheetOpen && !d.open) d.showModal();
+    else if (!settingsSheetOpen && d.open) d.close();
+  }, [settingsSheetOpen]);
+
   // Scroll-position-aware jump-to-bottom pill (IntersectionObserver)
   useEffect(() => {
     const root = scrollerRef.current;
@@ -151,6 +165,10 @@ export function App() {
       const data: ChatDetailLite = await res.json();
       setActiveChat(data);
       setSummaryDraft(data.summary_content || '');
+      setSysPromptDraft(data.system_prompt || '');
+      setTempDraft(data.temp ?? 0.8);
+      setMaxTokDraft(data.n_predict ?? 1024);
+      setThinkBudgetDraft(data.reasoning_budget ?? 256);
       requestAnimationFrame(() => scrollToBottom(false));
     },
     [token, scrollToBottom]
@@ -263,8 +281,14 @@ export function App() {
                       idx === m.selected_version
                         ? {
                             ...v,
-                            content: ev.content ?? v.content,
-                            reasoning: ev.reasoning !== undefined ? ev.reasoning : v.reasoning,
+                            content:
+                              typeof ev.content_delta === 'string'
+                                ? v.content + ev.content_delta
+                                : (ev.content ?? v.content),
+                            reasoning:
+                              typeof ev.reasoning_delta === 'string' && ev.reasoning_delta.length > 0
+                                ? (v.reasoning || '') + ev.reasoning_delta
+                                : v.reasoning,
                           }
                         : v
                     );
@@ -273,7 +297,7 @@ export function App() {
                   return { ...prev, messages: msgs };
                 });
                 const root = scrollerRef.current;
-                if (root && root.scrollHeight - root.scrollTop - root.clientHeight < 140) {
+                if (root && root.scrollHeight - root.scrollTop - root.clientHeight < 160) {
                   scrollToBottom(false);
                 }
               } else if (ev.type === 'done' && ev.chat) {
@@ -451,6 +475,63 @@ export function App() {
     }
   };
 
+  const generateSummary = async () => {
+    if (!activeChat || summaryBusy) return;
+    setSummaryBusy(true);
+    try {
+      const res = await fetch(`/api/chats/${encodeURIComponent(activeChat.id)}/summary/generate`, {
+        method: 'POST',
+        headers: apiHeaders(token, true),
+        body: JSON.stringify({ mode: 'balanced' }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        notify(data.error || 'Summary generation failed');
+        return;
+      }
+      setActiveChat(data);
+      setSummaryDraft(data.summary_content || '');
+      refreshBootstrap(token, false);
+      notify('Summary generated & synced');
+    } finally {
+      setSummaryBusy(false);
+    }
+  };
+
+  const saveChatSettings = async () => {
+    if (!activeChat) return;
+    const res = await fetch(`/api/chats/${encodeURIComponent(activeChat.id)}/settings`, {
+      method: 'POST',
+      headers: apiHeaders(token, true),
+      body: JSON.stringify({
+        system_prompt: sysPromptDraft,
+        temp: tempDraft,
+        n_predict: maxTokDraft,
+        reasoning_budget: thinkBudgetDraft,
+      }),
+    });
+    if (res.ok) {
+      setActiveChat(await res.json());
+      setSettingsSheetOpen(false);
+      notify('Chat settings saved to PC');
+    }
+  };
+
+  const branchChat = async () => {
+    if (!activeChat) return;
+    const res = await fetch(`/api/chats/${encodeURIComponent(activeChat.id)}/branch`, {
+      method: 'POST',
+      headers: apiHeaders(token, false),
+    });
+    if (res.ok) {
+      const next: ChatDetailLite = await res.json();
+      setActiveChat(next);
+      setSettingsSheetOpen(false);
+      refreshBootstrap(token, false);
+      notify('Branched chat');
+    }
+  };
+
   const filteredChats = useMemo(() => {
     const list = boot?.chats ?? [];
     const q = chatSearch.trim().toLowerCase();
@@ -481,7 +562,7 @@ export function App() {
               O
             </div>
             <div>
-              <h1 className="text-xl font-semibold leading-tight">Orchord Lite</h1>
+              <h1 className="text-xl font-semibold leading-tight font-display">Orchord Lite</h1>
               <p className="text-xs" style={{ color: 'var(--m3-on-surface-variant)' }}>
                 Enter the 6-digit PIN shown on your PC
               </p>
@@ -584,21 +665,39 @@ export function App() {
 
         <div className="flex items-center gap-1 shrink-0">
           {activeChat && (
-            <button
-              type="button"
-              onClick={() => {
-                setSummaryDraft(activeChat.summary_content || '');
-                setSummarySheetOpen(true);
-              }}
-              className="px-3 py-1.5 rounded-full text-xs font-medium cursor-pointer border"
-              style={{
-                background: activeChat.summary_content ? 'var(--m3-surface-high)' : 'transparent',
-                borderColor: 'var(--m3-outline-soft)',
-                color: 'var(--m3-on-surface)',
-              }}
-            >
-              {activeChat.summary_tokens > 0 ? `Summary ${activeChat.summary_tokens}t` : 'Summary'}
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setSummaryDraft(activeChat.summary_content || '');
+                  setSummarySheetOpen(true);
+                }}
+                className="px-3 py-1.5 rounded-full text-xs font-medium cursor-pointer border"
+                style={{
+                  background: activeChat.summary_content ? 'var(--m3-surface-high)' : 'transparent',
+                  borderColor: 'var(--m3-outline-soft)',
+                  color: 'var(--m3-on-surface)',
+                }}
+              >
+                {activeChat.summary_tokens > 0 ? `Summary ${activeChat.summary_tokens}t` : 'Summary'}
+              </button>
+              <button
+                type="button"
+                className="tap-icon cursor-pointer"
+                aria-label="Chat settings"
+                onClick={() => {
+                  setSysPromptDraft(activeChat.system_prompt || '');
+                  setTempDraft(activeChat.temp ?? 0.8);
+                  setMaxTokDraft(activeChat.n_predict ?? 1024);
+                  setThinkBudgetDraft(activeChat.reasoning_budget ?? 256);
+                  setSettingsSheetOpen(true);
+                }}
+              >
+                <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                  <path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6" strokeLinecap="round" />
+                </svg>
+              </button>
+            </>
           )}
           <button
             type="button"
@@ -722,7 +821,10 @@ export function App() {
                   ) : isUser ? (
                     <p className="text-[15.5px] whitespace-pre-wrap leading-[1.55]">{cur.content}</p>
                   ) : (
-                    <Markdown content={cur.content || (streaming && isLast ? '…' : '')} />
+                    <div className="font-reading">
+                      <Markdown content={cur.content} />
+                      {streaming && isLast && <span className="stream-caret" aria-hidden="true" />}
+                    </div>
                   )}
 
                   {!isEditing && !isUser && cur.tokens_per_sec && (
@@ -1242,6 +1344,18 @@ export function App() {
           <div className="flex gap-2 justify-end flex-wrap">
             <button
               type="button"
+              disabled={summaryBusy || !serverReady}
+              onClick={generateSummary}
+              className="px-4 py-2 rounded-full text-xs font-semibold cursor-pointer disabled:opacity-40"
+              style={{
+                background: 'var(--m3-primary-container)',
+                color: 'var(--m3-on-primary-container)',
+              }}
+            >
+              {summaryBusy ? 'Summarizing...' : 'Generate Summary'}
+            </button>
+            <button
+              type="button"
               onClick={saveSummary}
               className="px-4 py-2 rounded-full text-xs font-semibold cursor-pointer"
               style={{ background: 'var(--m3-surface-high)', color: 'var(--m3-on-surface)' }}
@@ -1256,6 +1370,115 @@ export function App() {
               style={{ background: 'var(--m3-primary)', color: 'var(--m3-on-primary)' }}
             >
               Continue in New Chat
+            </button>
+          </div>
+        </div>
+      </dialog>
+
+      {/* Chat Settings & Branch Sheet (PC parity) */}
+      <dialog
+        ref={settingsDialogRef}
+        className="SheetDialog"
+        onClose={() => setSettingsSheetOpen(false)}
+        onClick={(e) => {
+          if (e.target === settingsDialogRef.current) setSettingsSheetOpen(false);
+        }}
+      >
+        <div className="p-5 flex flex-col gap-3.5 safe-bottom">
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-semibold font-display">Chat Settings</h2>
+            <button
+              type="button"
+              className="tap-icon cursor-pointer"
+              onClick={() => setSettingsSheetOpen(false)}
+              aria-label="Close"
+            >
+              ✕
+            </button>
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <label htmlFor="sys-prompt" className="text-xs font-medium" style={{ color: 'var(--m3-on-surface-variant)' }}>
+              System Prompt
+            </label>
+            <textarea
+              id="sys-prompt"
+              rows={4}
+              value={sysPromptDraft}
+              onChange={(e) => setSysPromptDraft(e.target.value)}
+              className="w-full rounded-2xl p-3 text-sm border outline-none"
+              style={{
+                background: 'var(--m3-surface-container)',
+                borderColor: 'var(--m3-outline-soft)',
+                color: 'var(--m3-on-surface)',
+              }}
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div className="flex flex-col gap-1">
+              <label htmlFor="temp-input" className="text-xs" style={{ color: 'var(--m3-on-surface-variant)' }}>
+                Temperature ({tempDraft.toFixed(2)})
+              </label>
+              <input
+                id="temp-input"
+                type="range"
+                min="0"
+                max="1.5"
+                step="0.05"
+                value={tempDraft}
+                onChange={(e) => setTempDraft(parseFloat(e.target.value))}
+              />
+            </div>
+            <div className="flex flex-col gap-1">
+              <label htmlFor="max-tok-input" className="text-xs" style={{ color: 'var(--m3-on-surface-variant)' }}>
+                Max Tokens ({maxTokDraft})
+              </label>
+              <input
+                id="max-tok-input"
+                type="range"
+                min="128"
+                max="4096"
+                step="128"
+                value={maxTokDraft}
+                onChange={(e) => setMaxTokDraft(parseInt(e.target.value, 10))}
+              />
+            </div>
+          </div>
+
+          {srv?.thinking_enabled && (
+            <div className="flex flex-col gap-1">
+              <label htmlFor="think-budget-input" className="text-xs" style={{ color: 'var(--m3-on-surface-variant)' }}>
+                Thinking Budget ({thinkBudgetDraft} tokens)
+              </label>
+              <input
+                id="think-budget-input"
+                type="range"
+                min="64"
+                max="2048"
+                step="64"
+                value={thinkBudgetDraft}
+                onChange={(e) => setThinkBudgetDraft(parseInt(e.target.value, 10))}
+              />
+            </div>
+          )}
+
+          <div className="flex gap-2 justify-between pt-1 flex-wrap">
+            <button
+              type="button"
+              onClick={branchChat}
+              className="px-4 py-2 rounded-full text-xs font-medium cursor-pointer border"
+              style={{ borderColor: 'var(--m3-outline-soft)', color: 'var(--m3-on-surface)' }}
+            >
+              Branch / Duplicate Chat
+            </button>
+            <button
+              type="button"
+              onClick={saveChatSettings}
+              className="px-5 py-2 rounded-full text-xs font-semibold cursor-pointer"
+              style={{ background: 'var(--m3-primary)', color: 'var(--m3-on-primary)' }}
+            >
+              Save to PC
             </button>
           </div>
         </div>
