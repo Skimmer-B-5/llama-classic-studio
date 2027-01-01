@@ -1,12 +1,18 @@
 use super::*;
 fn param_row_u32(ui: &mut Ui, label: &str, key: &str, val: &mut u32, tip: &str) -> bool {
     let mut changed = false;
+    let range = match key {
+        "n_ctx" => 512..=524_288,
+        "n_threads" => 1..=256,
+        "n_batch" | "n_ubatch" => 32..=16_384,
+        _ => 0..=1_000_000,
+    };
     let row = ui.horizontal(|ui| {
         ui.label(RichText::new(label).size(12.0).color(theme::p().text_secondary))
             .on_hover_text(tip);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
-                .add_sized([64.0, 24.0], egui::DragValue::new(val).speed(1))
+                .add_sized([64.0, 24.0], egui::DragValue::new(val).range(range).speed(1))
                 .on_hover_text(tip)
                 .changed()
             {
@@ -22,12 +28,17 @@ fn param_row_u32(ui: &mut Ui, label: &str, key: &str, val: &mut u32, tip: &str) 
 
 fn param_row_i32(ui: &mut Ui, label: &str, key: &str, val: &mut i32, tip: &str) -> bool {
     let mut changed = false;
+    let range = match key {
+        "n_predict" => -1..=131_072,
+        "top_k" => 0..=1000,
+        _ => -1..=1_000_000,
+    };
     let row = ui.horizontal(|ui| {
         ui.label(RichText::new(label).size(12.0).color(theme::p().text_secondary))
             .on_hover_text(tip);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
-                .add_sized([64.0, 24.0], egui::DragValue::new(val).speed(1))
+                .add_sized([64.0, 24.0], egui::DragValue::new(val).range(range).speed(1))
                 .on_hover_text(tip)
                 .changed()
             {
@@ -43,12 +54,21 @@ fn param_row_i32(ui: &mut Ui, label: &str, key: &str, val: &mut i32, tip: &str) 
 
 fn param_row_f32(ui: &mut Ui, label: &str, key: &str, val: &mut f32, speed: f64, tip: &str) -> bool {
     let mut changed = false;
+    let range = match key {
+        "temp" => 0.0..=2.0,
+        "presence_penalty" => -2.0..=2.0,
+        "dry_multiplier" => 0.0..=5.0,
+        _ => -10.0..=100.0,
+    };
     let row = ui.horizontal(|ui| {
         ui.label(RichText::new(label).size(12.0).color(theme::p().text_secondary))
             .on_hover_text(tip);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
-                .add_sized([64.0, 24.0], egui::DragValue::new(val).speed(speed).max_decimals(3))
+                .add_sized(
+                    [64.0, 24.0],
+                    egui::DragValue::new(val).range(range).speed(speed).max_decimals(3),
+                )
                 .on_hover_text(tip)
                 .changed()
             {
@@ -284,14 +304,13 @@ pub fn render_settings_panel(
                 });
                 if let Some(p) = picked_preset {
                     chat.preset_name = p.name;
+                    let keep_kv_mode = chat.load_params.kv_cache_mode;
+                    chat.load_params = p.load_params;
+                    chat.load_params.kv_cache_mode = keep_kv_mode;
                     chat.load_params.jinja_auto = p.jinja_auto;
-                    chat.inference_params.input_prefix = p.inference_params.input_prefix;
-                    chat.inference_params.input_suffix = p.inference_params.input_suffix;
-                    chat.inference_params.pre_prompt_prefix = p.inference_params.pre_prompt_prefix;
-                    chat.inference_params.pre_prompt_suffix = p.inference_params.pre_prompt_suffix;
-                    chat.inference_params.antiprompt = p.inference_params.antiprompt;
-                    if !p.inference_params.pre_prompt.is_empty() {
-                        chat.system_prompt = p.inference_params.pre_prompt;
+                    chat.inference_params = p.inference_params;
+                    if !chat.inference_params.pre_prompt.is_empty() {
+                        chat.system_prompt = chat.inference_params.pre_prompt.clone();
                     }
                     dirty = true;
                 }
@@ -518,7 +537,7 @@ pub fn render_settings_panel(
                                 });
                                 ui.scope(|ui| {
                                     let vis = ui.visuals_mut();
-                                    vis.widgets.inactive.bg_fill = egui::Color32::from_rgb(56, 66, 84);
+                                    vis.widgets.inactive.bg_fill = theme::p().bg_input;
                                     vis.widgets.inactive.bg_stroke = Stroke::new(1.0, theme::p().border_strong);
                                     if ui
                                         .add(

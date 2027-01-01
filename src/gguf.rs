@@ -101,38 +101,77 @@ fn read_string<R: Read + Seek>(r: &mut R) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn skip_scalar<R: Read + Seek>(r: &mut R, ty: GgufType) -> std::io::Result<()> {
+const MAX_GGUF_ARRAY_DEPTH: u8 = 8;
+
+fn bounded_seek_forward<R: Seek>(r: &mut R, delta: u64, file_len: u64) -> std::io::Result<()> {
+    let pos = r.stream_position()?;
+    let target = pos
+        .checked_add(delta)
+        .filter(|&t| t <= file_len)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "gguf seek exceeds file bounds",
+            )
+        })?;
+    r.seek(SeekFrom::Start(target))?;
+    Ok(())
+}
+
+fn skip_scalar<R: Read + Seek>(
+    r: &mut R,
+    ty: GgufType,
+    file_len: u64,
+    depth: u8,
+) -> std::io::Result<()> {
+    if depth > MAX_GGUF_ARRAY_DEPTH {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "gguf array nesting depth exceeded",
+        ));
+    }
     match ty {
-        GgufType::Uint8 | GgufType::Int8 | GgufType::Bool => r.seek(SeekFrom::Current(1)).map(|_| ()),
-        GgufType::Uint16 | GgufType::Int16 => r.seek(SeekFrom::Current(2)).map(|_| ()),
-        GgufType::Uint32 | GgufType::Int32 | GgufType::Float32 => r.seek(SeekFrom::Current(4)).map(|_| ()),
-        GgufType::Uint64 | GgufType::Int64 | GgufType::Float64 => r.seek(SeekFrom::Current(8)).map(|_| ()),
+        GgufType::Uint8 | GgufType::Int8 | GgufType::Bool => bounded_seek_forward(r, 1, file_len),
+        GgufType::Uint16 | GgufType::Int16 => bounded_seek_forward(r, 2, file_len),
+        GgufType::Uint32 | GgufType::Int32 | GgufType::Float32 => {
+            bounded_seek_forward(r, 4, file_len)
+        }
+        GgufType::Uint64 | GgufType::Int64 | GgufType::Float64 => {
+            bounded_seek_forward(r, 8, file_len)
+        }
         GgufType::String => {
-            let len = read_u64(r)? as i64;
-            r.seek(SeekFrom::Current(len)).map(|_| ())
+            let len = read_u64(r)?;
+            bounded_seek_forward(r, len, file_len)
         }
         GgufType::Array => {
             let elem_raw = read_u32(r)?;
             let elem_ty = GgufType::try_from(elem_raw)
                 .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad array elem"))?;
             let count = read_u64(r)?;
-            match elem_ty {
-                GgufType::Uint8 | GgufType::Int8 | GgufType::Bool => {
-                    r.seek(SeekFrom::Current(count as i64))?;
+            let scalar_width: Option<u64> = match elem_ty {
+                GgufType::Uint8 | GgufType::Int8 | GgufType::Bool => Some(1),
+                GgufType::Uint16 | GgufType::Int16 => Some(2),
+                GgufType::Uint32 | GgufType::Int32 | GgufType::Float32 => Some(4),
+                GgufType::Uint64 | GgufType::Int64 | GgufType::Float64 => Some(8),
+                _ => None,
+            };
+            if let Some(w) = scalar_width {
+                let bytes = count.checked_mul(w).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "gguf array size overflow")
+                })?;
+                bounded_seek_forward(r, bytes, file_len)?;
+            } else {
+                // Each non-scalar element consumes at least 8 bytes (String length or Array header).
+                let pos = r.stream_position()?;
+                let remaining = file_len.saturating_sub(pos);
+                if count > remaining / 8 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "gguf array count exceeds remaining file bytes",
+                    ));
                 }
-                GgufType::Uint16 | GgufType::Int16 => {
-                    r.seek(SeekFrom::Current((count * 2) as i64))?;
-                }
-                GgufType::Uint32 | GgufType::Int32 | GgufType::Float32 => {
-                    r.seek(SeekFrom::Current((count * 4) as i64))?;
-                }
-                GgufType::Uint64 | GgufType::Int64 | GgufType::Float64 => {
-                    r.seek(SeekFrom::Current((count * 8) as i64))?;
-                }
-                _ => {
-                    for _ in 0..count {
-                        skip_scalar(r, elem_ty)?;
-                    }
+                for _ in 0..count {
+                    skip_scalar(r, elem_ty, file_len, depth + 1)?;
                 }
             }
             Ok(())
@@ -140,14 +179,19 @@ fn skip_scalar<R: Read + Seek>(r: &mut R, ty: GgufType) -> std::io::Result<()> {
     }
 }
 
-fn read_value_summary<R: Read + Seek>(r: &mut R, ty: GgufType, key: &str) -> std::io::Result<Option<String>> {
+fn read_value_summary<R: Read + Seek>(
+    r: &mut R,
+    ty: GgufType,
+    key: &str,
+    file_len: u64,
+) -> std::io::Result<Option<String>> {
     // Skip huge tokenizer vocab arrays quickly without allocating.
     if key.starts_with("tokenizer.ggml.tokens")
         || key.starts_with("tokenizer.ggml.scores")
         || key.starts_with("tokenizer.ggml.token_type")
         || key.starts_with("tokenizer.ggml.merges")
     {
-        skip_scalar(r, ty)?;
+        skip_scalar(r, ty, file_len, 0)?;
         return Ok(None);
     }
 
@@ -165,7 +209,7 @@ fn read_value_summary<R: Read + Seek>(r: &mut R, ty: GgufType, key: &str) -> std
         GgufType::Int64 => Some((read_u64(r)? as i64).to_string()),
         GgufType::Float64 => Some(format!("{}", read_f64(r)?)),
         GgufType::Array => {
-            skip_scalar(r, ty)?;
+            skip_scalar(r, ty, file_len, 0)?;
             None
         }
     };
@@ -178,6 +222,7 @@ pub fn inspect_gguf(path: &Path) -> GgufSummary {
     let Ok(file) = File::open(path) else {
         return out;
     };
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut r = BufReader::new(file);
     let mut magic = [0u8; 4];
     if r.read_exact(&mut magic).is_err() || &magic != GGUF_MAGIC {
@@ -207,7 +252,7 @@ pub fn inspect_gguf(path: &Path) -> GgufSummary {
         let Ok(ty) = GgufType::try_from(raw_ty) else {
             break;
         };
-        match read_value_summary(&mut r, ty, &key) {
+        match read_value_summary(&mut r, ty, &key, file_len) {
             Ok(Some(v)) => {
                 if v.len() <= 512 {
                     raw_kv.insert(key, v);
@@ -264,13 +309,7 @@ pub fn inspect_gguf(path: &Path) -> GgufSummary {
             .map(|n| n.to_ascii_lowercase().contains("mmproj"))
             .unwrap_or(false);
 
-    for (k, v) in raw_kv {
-        if !k.starts_with("tokenizer.chat_template") {
-            out.extra_kv.insert(k, v);
-        } else {
-            out.extra_kv.insert(k, v);
-        }
-    }
+    out.extra_kv.extend(raw_kv);
     out
 }
 
@@ -418,5 +457,39 @@ mod tests {
             estimate_fit(5_800_000_000, 4096.0, 7.36),
             FitStatus::PartialGpuOffload
         );
+    }
+
+    #[test]
+    fn malformed_gguf_negative_string_or_deep_array_does_not_hang_or_overflow() {
+        // Craft a GGUF header with a string length = u64::MAX (would wrap/seek backwards if unchecked)
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes()); // 1 KV
+        buf.extend_from_slice(&u64::MAX.to_le_bytes()); // bogus key length
+        let tmp = std::env::temp_dir().join("test_malformed_seek_gguf.gguf");
+        std::fs::write(&tmp, &buf).unwrap();
+        let summary = inspect_gguf(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        assert!(summary.arch.is_empty());
+
+        // Craft a GGUF with deeply nested arrays (depth 16 > MAX_GGUF_ARRAY_DEPTH)
+        let mut nested = Vec::new();
+        nested.extend_from_slice(b"GGUF");
+        nested.extend_from_slice(&3u32.to_le_bytes());
+        nested.extend_from_slice(&0u64.to_le_bytes());
+        nested.extend_from_slice(&1u64.to_le_bytes());
+        push_gguf_str(&mut nested, "evil.nested");
+        nested.extend_from_slice(&9u32.to_le_bytes()); // array
+        for _ in 0..16 {
+            nested.extend_from_slice(&9u32.to_le_bytes()); // elem_type = array
+            nested.extend_from_slice(&1u64.to_le_bytes()); // count = 1
+        }
+        let tmp2 = std::env::temp_dir().join("test_malformed_nested_gguf.gguf");
+        std::fs::write(&tmp2, &nested).unwrap();
+        let summary2 = inspect_gguf(&tmp2);
+        let _ = std::fs::remove_file(&tmp2);
+        assert!(summary2.arch.is_empty());
     }
 }

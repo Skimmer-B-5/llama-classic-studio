@@ -965,7 +965,7 @@ pub fn apply_theme(ctx: &egui::Context, kind: AppTheme) {
 
     visuals.widgets.inactive.bg_fill = pal.bg_input;
     visuals.widgets.inactive.weak_bg_fill = pal.bg_panel;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, pal.border);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, pal.border_strong);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, pal.text_primary);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(ctrl_r);
     visuals.widgets.inactive.expansion = 0.0;

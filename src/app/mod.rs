@@ -1006,7 +1006,9 @@ impl eframe::App for StudioApp {
                 if let Some(ref handle) = self.splash_handle {
                     handle.close();
                 }
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                if self.screenshot_out.is_none() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                }
                 ctx.request_repaint();
             } else if self.splash_dismissed_frames == 2 {
                 #[cfg(windows)]
@@ -1031,7 +1033,12 @@ impl eframe::App for StudioApp {
         self.process_async_events(&ctx);
         self.drive_middle_mouse_scroll(&ctx, ui.scope_id().with("middle_scroll_reticle"));
 
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::N)) {
+        let any_modal_open = self.show_fts_modal
+            || self.show_overlord_modal
+            || self.summary_ui.open
+            || self.show_downloads_drawer;
+        self.chat_ui.modal_blocks_typing = any_modal_open;
+        if !any_modal_open && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::N)) {
             self.handle_chat_action(&ctx, ChatAction::NewChat);
             self.nav = NavTab::Chat;
         }
@@ -1168,6 +1175,11 @@ impl eframe::App for StudioApp {
             let idx = self.active_chat_index();
             let all_models = Arc::clone(&self.local_models);
             let quick_rewrites = Arc::clone(&self.quick_rewrite_presets_arc);
+            let toast_txt = self
+                .toast
+                .as_ref()
+                .filter(|(_, ts)| ts.elapsed().as_secs_f32() < 6.0)
+                .map(|(m, _)| m.as_str());
             let min_act = crate::ui_minimal::render_minimal_material_chat(
                 ui,
                 &mut self.chats,
@@ -1178,6 +1190,9 @@ impl eframe::App for StudioApp {
                 &loaded_path,
                 &loaded_name,
                 srv_status,
+                srv_err.as_deref(),
+                loading_stage.as_deref(),
+                toast_txt,
                 self.active_abort.is_some(),
                 self.prefs.render_mode,
                 &mut self.chat_ui,
@@ -1202,7 +1217,6 @@ impl eframe::App for StudioApp {
                 }
                 crate::ui_minimal::MinimalAction::OpenDownloads => {
                     self.show_downloads_drawer = true;
-                    self.handle_page_action(PageAction::Navigate(NavTab::Search));
                 }
                 crate::ui_minimal::MinimalAction::LoadModel(model) => {
                     self.load_model(model);
@@ -1401,7 +1415,7 @@ impl StudioApp {
         }
 
         self.auto_title_in_flight.insert(chat_id.clone());
-        let host = self.prefs.server_host.clone();
+        let host = crate::server::client_connect_host(&self.prefs.server_host).to_string();
         let port = self.prefs.server_port;
         let tx = self.async_tx.clone();
         self.rt.spawn(async move {

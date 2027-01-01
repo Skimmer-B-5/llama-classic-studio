@@ -156,6 +156,9 @@ import argparse, html, json, re, sys, urllib.parse, urllib.request
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
 
 def fetch_url(url: str, max_bytes: int = 240000) -> str:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Only http:// and https:// URLs are permitted")
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
     with urllib.request.urlopen(req, timeout=8) as r:
         raw = r.read(max_bytes)
@@ -298,6 +301,9 @@ import html, json, re, sys, urllib.parse, urllib.request
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
 
 def http_get(url: str, max_bytes: int = 200000) -> str:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Only http:// and https:// URLs are permitted")
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     with urllib.request.urlopen(req, timeout=8) as r:
         return r.read(max_bytes).decode("utf-8", errors="replace")

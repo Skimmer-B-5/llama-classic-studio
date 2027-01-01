@@ -281,6 +281,8 @@ pub fn render_my_models(
                                 };
                                 ui.horizontal(|ui| {
                                     ui.set_width(left_w);
+                                    ui.set_max_width(left_w);
+                                    ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
                                     theme::pill_badge_bordered(
                                         ui,
                                         &m.quant,
@@ -307,7 +309,8 @@ pub fn render_my_models(
                                                 .color(theme::p().text_primary),
                                         )
                                         .truncate(),
-                                    );
+                                    )
+                                    .on_hover_text(&m.display_name);
                                 });
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -451,7 +454,7 @@ pub fn render_my_models(
                 ui.horizontal(|ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Delete").color(theme::p().text_primary))
+                            egui::Button::new(RichText::new("Delete").color(theme::p().text_on_danger))
                                 .fill(theme::p().accent_red),
                         )
                         .clicked()
@@ -571,13 +574,21 @@ pub fn render_local_server(
                     .color(theme::p().text_primary),
             );
             ui.add_space(10.0);
+            let mut srv_prefs_dirty = false;
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Host:").color(theme::p().text_secondary));
-                ui.add(TextEdit::singleline(&mut prefs.server_host).desired_width(120.0));
+                srv_prefs_dirty |= ui
+                    .add(TextEdit::singleline(&mut prefs.server_host).desired_width(120.0))
+                    .changed();
                 ui.label(RichText::new("Port:").color(theme::p().text_secondary));
-                ui.add(egui::DragValue::new(&mut prefs.server_port).range(1024..=65535));
+                srv_prefs_dirty |= ui
+                    .add(egui::DragValue::new(&mut prefs.server_port).range(1024..=65535))
+                    .changed();
             });
-            ui.checkbox(&mut prefs.server_cors, "Enable CORS (*)");
+            srv_prefs_dirty |= ui.checkbox(&mut prefs.server_cors, "Enable CORS (*)").changed();
+            if srv_prefs_dirty {
+                crate::storage::save_preferences(prefs);
+            }
             ui.add_space(8.0);
             ui.label(
                 RichText::new(if loaded_model_name.is_empty() {
@@ -620,8 +631,8 @@ pub fn render_local_server(
                     [112.0, 28.0],
                     theme::p().accent_red,
                     Stroke::NONE,
-                    theme::p().text_on_accent,
-                    theme::p().text_on_accent,
+                    theme::p().text_on_danger,
+                    theme::p().text_on_danger,
                     5,
                 )
                 .clicked()
@@ -666,16 +677,21 @@ pub fn render_local_server(
                 });
                 ui.add_space(4.0);
                 theme::input_frame().show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&code)
-                                .monospace()
-                                .size(11.5)
-                                .color(theme::p().text_secondary),
-                        )
-                        .wrap()
-                        .selectable(true),
-                    );
+                    ScrollArea::horizontal()
+                        .id_salt(("local_server_snip", title))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&code)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(theme::p().text_secondary),
+                                )
+                                .extend()
+                                .selectable(true),
+                            );
+                        });
                 });
             });
             cols[0].add_space(6.0);

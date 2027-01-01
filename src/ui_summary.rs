@@ -589,7 +589,9 @@ pub fn render_story_chats_sidebar(
                                                 TextEdit::singleline(&mut sidebar_ui.renaming_folder_draft)
                                                     .desired_width(rem),
                                             );
-                                            if resp.lost_focus()
+                                            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                                sidebar_ui.renaming_folder_id = None;
+                                            } else if resp.lost_focus()
                                                 || ui.input(|i| i.key_pressed(egui::Key::Enter))
                                             {
                                                 let trimmed =
@@ -734,7 +736,9 @@ fn render_sidebar_chat_row(
                     TextEdit::singleline(&mut sidebar_ui.renaming_chat_draft)
                         .desired_width((row_w - 8.0).max(50.0)),
                 );
-                if resp.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    sidebar_ui.renaming_chat_id = None;
+                } else if resp.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     let next_title = sidebar_ui.renaming_chat_draft.trim().to_string();
                     if !next_title.is_empty() {
                         action = ChatAction::RenameChat {
@@ -975,6 +979,9 @@ pub fn render_summary_modal(
 
     let mut action = SummaryModalAction::None;
     let mut keep_open = state.open;
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        keep_open = false;
+    }
 
     let win_heading = match state.purpose {
         SummaryModalPurpose::SummarizeOnly => "AI Conversation Summary",

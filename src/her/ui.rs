@@ -31,7 +31,7 @@ use crate::her::playground::{
     PlaygroundWorldServer, VirtualFileEntry, VirtualPc,
 };
 use crate::her::runner::{
-    classify_exit_tone, rolling_agreement_ratio, separate_thinking_and_answer,
+    rolling_agreement_ratio, separate_thinking_and_answer,
     stream_her_chat_turn, zone1_diegetic_identity, ChatTurnContextMeta, GlassBoxSnapshot,
     HerActivityState, RunnerEvent, SharedActivityState,
 };
@@ -286,6 +286,7 @@ pub struct HerUiState {
     pub bench_results: Vec<BenchmarkProbeResult>,
     pub bench_winner: Option<BenchmarkPresetExport>,
     pub pending_apply_benchmark: Option<BenchmarkPresetExport>,
+    pub pending_stop_main_server: bool,
 
     // Footprint & Mind editor state
     pub new_quote_text: String,
@@ -397,6 +398,7 @@ impl HerUiState {
             bench_results: Vec::new(),
             bench_winner: None,
             pending_apply_benchmark: None,
+            pending_stop_main_server: false,
             new_quote_text: String::new(),
             new_quote_trigger: String::new(),
             new_main_kind: "axiom".to_string(),
@@ -446,6 +448,7 @@ impl HerUiState {
             h.abort();
         }
         self.bench_running = false;
+        self.world_server = None;
     }
 
     pub fn refresh_all(&mut self) {
@@ -711,7 +714,11 @@ impl HerUiState {
                     self.status_banner = Some(summary.clone());
                     self.vpc_console_log = format!("{summary}\n{console}\n\n{}", self.vpc_console_log);
                     if self.vpc_console_log.len() > 16_000 {
-                        self.vpc_console_log.truncate(16_000);
+                        let mut cut = 16_000;
+                        while cut > 0 && !self.vpc_console_log.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        self.vpc_console_log.truncate(cut);
                     }
                     if let Some(rel) = created_rel {
                         self.vpc_selected_rel = Some(rel.clone());
@@ -854,16 +861,25 @@ fn load_persona_chat_history(state: &mut HerUiState, persona_id: i64) {
 
 fn reset_persona_transient_state(state: &mut HerUiState, new_id: i64) {
     state.shutdown_background();
+    state.world_server = None;
     state.selected_persona_id = Some(new_id);
     state.chat_messages.clear();
+    state.agreement_samples.clear();
     state.editing_msg_idx = None;
     state.editing_msg_draft.clear();
     state.expanded_think_msgs.clear();
     state.live_thinking_buf.clear();
     state.glass_box = None;
     state.pending_repair_note = None;
+    state.lora_status.clear();
+    state.last_forge_summary = None;
+    state.status_banner = None;
+    state.new_quote_text.clear();
+    state.new_quote_trigger.clear();
+    state.new_main_content.clear();
     state.vpc_selected_rel = None;
     state.vpc_selected_preview.clear();
+    state.vpc_console_log.clear();
     state.confirm_delete_persona = None;
     load_persona_chat_history(state, new_id);
     state.refresh_selected();
@@ -879,7 +895,7 @@ fn era_badge_text(p: &PersonaRow) -> (String, bool) {
     } else if let Some(y) = p.anchor_year {
         (format!("{y} Historical"), false)
     } else {
-        ("2026 Live".to_string(), true)
+        (format!("{} Live", chrono::Utc::now().format("%Y")), true)
     }
 }
 
@@ -1256,6 +1272,10 @@ pub fn render_her_view(
         HerTab::FootprintAndMind => {
             if let Some(pid) = state.selected_persona_id {
                 render_footprint_and_mind_tab(ui, state, pid);
+            } else {
+                theme::section_frame().show(ui, |ui| {
+                    ui.label("No persona selected. Open 'Create & LoRA Lab' to harvest or import a persona.");
+                });
             }
         }
     }
@@ -1984,6 +2004,8 @@ fn render_terminal_chat(
         if let Some((ai_idx, hist, user_text, continue_prefix, continue_db_id)) = launch
             && let Some(store) = state.store.clone()
         {
+            // Stop any prior stream BEFORE setting preempt_flag so Auto-Study stays paused!
+            state.stop_chat_stream();
             state.preempt_flag.store(true, Ordering::Release);
             let ctx_meta = ChatTurnContextMeta {
                 loaded_model_name: loaded_model_name.to_string(),
@@ -1999,8 +2021,6 @@ fn render_terminal_chat(
                 thinking_enabled: universal_thinking_enabled,
                 thinking_budget: 128,
             };
-            let _ = classify_exit_tone(&user_text, "");
-            state.stop_chat_stream();
             let cancel = crate::server::StreamCancelHandle::new();
             state.chat_cancel = Some(cancel.clone());
             state.chat_streaming = true;
@@ -2027,14 +2047,9 @@ fn render_voice_trace_drawer(ui: &mut egui::Ui, state: &HerUiState, pid: i64, wi
     theme::section_frame().show(ui, |ui| {
         ui.set_max_width((width - 20.0).max(160.0));
         ui.label(
-            RichText::new("World & Voice Trace")
+            RichText::new("Voice & Memory Trace")
                 .font(theme::display_font(13.5))
                 .color(p.heading_fg),
-        );
-        ui.label(
-            RichText::new(format!("Virtual PC files: {}", state.vpc_files.len()))
-                .font(theme::stats_font(10.5))
-                .color(p.text_muted),
         );
         ui.add_space(6.0);
         ScrollArea::vertical()
@@ -2213,8 +2228,9 @@ fn render_benchmark_tab(
                         state.bench_winner = None;
                         state.bench_completed = 0;
                         state.bench_total_est = 12;
-                        state.bench_phase = "Starting...".to_string();
+                        state.bench_phase = "Unloading active model & starting...".to_string();
                         state.bench_running = true;
+                        state.pending_stop_main_server = true;
                         let cfg = BenchmarkConfig {
                             model,
                             backend_kind,
@@ -2794,7 +2810,7 @@ fn render_create_and_lora_tab(
             theme::section_frame().show(&mut cols[1], |ui| {
                 ui.label(RichText::new("Person LoRA & Adapter Lab").font(theme::display_font(15.0)).color(p.heading_fg));
                 ui.label(
-                    RichText::new("Your GTX 1650 Ti (4 GB VRAM) runs trained .gguf LoRAs at ~20 MB VRAM effortlessly. Export a dataset + Colab notebook to train on a free T4 GPU, then attach the .gguf here.")
+                    RichText::new("Trained standalone .gguf LoRA adapters run at ~20–80 MB extra VRAM on top of your base GGUF. Export a dataset + Colab notebook to train on a free T4 GPU, then attach the .gguf here.")
                         .font(theme::stats_font(11.0))
                         .color(p.text_secondary),
                 );
@@ -3195,7 +3211,12 @@ fn render_footprint_and_mind_tab(ui: &mut egui::Ui, state: &mut HerUiState, pid:
                         ui.add(egui::Label::new(RichText::new(format!("• {} ({}) — {}", a.title, a.uri, a.impression)).font(theme::stats_font(10.5)).color(p.text_secondary)).wrap());
                     }
                     ui.add_space(8.0);
-                    ui.label(RichText::new(format!("Facts & Notes ({})", state.additional_memories.len())).font(theme::display_font(12.5)).color(p.accent_purple_fg));
+                    let non_chat_count = state
+                        .additional_memories
+                        .iter()
+                        .filter(|n| n.kind != "chat")
+                        .count();
+                    ui.label(RichText::new(format!("Facts & Notes ({non_chat_count})")).font(theme::display_font(12.5)).color(p.accent_purple_fg));
                     for n in &state.additional_memories {
                         if n.kind == "chat" {
                             continue;

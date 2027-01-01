@@ -40,19 +40,66 @@ fn parse_nvidia_smi_output(text: &str) -> Option<(String, f32, f32, Option<f32>)
     Some((name, used, total, util))
 }
 
-fn query_nvidia_smi() -> Option<(String, f32, f32, Option<f32>)> {
-    let out = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,memory.used,memory.total,utilization.gpu",
-            "--format=csv,noheader,nounits",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    if !out.status.success() {
+fn system32_tool(name: &str) -> std::path::PathBuf {
+    let windir = std::env::var_os("WINDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    windir.join("System32").join(name)
+}
+
+fn run_cmd_with_timeout(exe: &std::path::Path, args: &[&str], timeout: Duration) -> Option<String> {
+    if !exe.exists() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let mut child = Command::new(exe)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .ok()?;
+    let start = std::time::Instant::now();
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            if !status.success() {
+                return None;
+            }
+            let mut out = String::new();
+            if let Some(mut stdout) = child.stdout.take() {
+                use std::io::Read;
+                let _ = stdout.read_to_string(&mut out);
+            }
+            return Some(out);
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn query_nvidia_smi() -> Option<(String, f32, f32, Option<f32>)> {
+    let s32 = system32_tool("nvidia-smi.exe");
+    let exe = if s32.exists() {
+        s32
+    } else if let Some(pf) = std::env::var_os("ProgramFiles") {
+        std::path::PathBuf::from(pf)
+            .join("NVIDIA Corporation")
+            .join("NVSMI")
+            .join("nvidia-smi.exe")
+    } else {
+        return None;
+    };
+    let text = run_cmd_with_timeout(
+        &exe,
+        &[
+            "--query-gpu=name,memory.used,memory.total,utilization.gpu",
+            "--format=csv,noheader,nounits",
+        ],
+        Duration::from_secs(3),
+    )?;
     parse_nvidia_smi_output(&text)
 }
 
@@ -79,15 +126,12 @@ fn parse_typeperf_gpu_util(text: &str) -> Option<f32> {
 }
 
 fn query_windows_gpu_util() -> Option<f32> {
-    let out = Command::new("typeperf")
-        .args([r"\GPU Engine(*engtype_3D)\Utilization Percentage", "-sc", "1"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let exe = system32_tool("typeperf.exe");
+    let text = run_cmd_with_timeout(
+        &exe,
+        &[r"\GPU Engine(*engtype_3D)\Utilization Percentage", "-sc", "1"],
+        Duration::from_secs(4),
+    )?;
     parse_typeperf_gpu_util(&text)
 }
 

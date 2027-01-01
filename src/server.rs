@@ -98,6 +98,10 @@ pub struct ServerHandle {
     pub last_error: Option<String>,
     pub last_tok_per_sec: Option<f32>,
     pub loading_stage: Option<String>,
+    pub launch_gen: u64,
+    pub active_backend_label: String,
+    pub active_fa_label: String,
+    pub active_kv_label: String,
 }
 
 impl Default for ServerHandle {
@@ -113,7 +117,22 @@ impl Default for ServerHandle {
             last_error: None,
             last_tok_per_sec: None,
             loading_stage: None,
+            launch_gen: 0,
+            active_backend_label: String::new(),
+            active_fa_label: String::new(),
+            active_kv_label: String::new(),
         }
+    }
+}
+
+/// Maps bind-all listener hosts (`0.0.0.0`, `::`, empty) to loopback `127.0.0.1` for outbound HTTP client calls
+/// (connecting directly to `0.0.0.0` fails on Windows Winsock with `WSAADDRNOTAVAIL`).
+pub fn client_connect_host(host: &str) -> &str {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed == "0.0.0.0" || trimmed == "::" || trimmed == "[::]" {
+        "127.0.0.1"
+    } else {
+        trimmed
     }
 }
 
@@ -273,9 +292,10 @@ pub fn resolve_backend_exe(kind: BackendKind, custom_path: &str) -> Option<PathB
         return p.exists().then_some(p);
     }
 
-    let sub = match kind {
-        BackendKind::Vulkan => "vulkan",
-        BackendKind::Cuda12 | BackendKind::Cpu => "cuda",
+    let sub_order: &[&str] = match kind {
+        BackendKind::Vulkan => &["vulkan"],
+        BackendKind::Cuda12 => &["cuda"],
+        BackendKind::Cpu => &["cpu", "vulkan", "cuda"],
         BackendKind::Custom => return None,
     };
 
@@ -296,15 +316,12 @@ pub fn resolve_backend_exe(kind: BackendKind, custom_path: &str) -> Option<PathB
     }
     search_roots.push(crate::storage::app_data_dir());
 
-    for root in search_roots {
-        let cand = root.join("backends").join(sub).join("llama-server.exe");
-        if cand.exists() {
-            return Some(cand);
-        }
-        // Fallback to vulkan if cuda zip is not yet extracted
-        let fallback = root.join("backends").join("vulkan").join("llama-server.exe");
-        if fallback.exists() && kind == BackendKind::Cpu {
-            return Some(fallback);
+    for sub in sub_order {
+        for root in &search_roots {
+            let cand = root.join("backends").join(sub).join("llama-server.exe");
+            if cand.exists() {
+                return Some(cand);
+            }
         }
     }
     None
@@ -517,15 +534,12 @@ pub fn launch_server(
         return;
     };
 
-    if use_hkv && load.hkv_use_disk {
-        let _ = std::fs::create_dir_all(hkv_cache_dir());
-        let _ = clear_hkv_disk_cache();
-    }
-
     let args = build_server_args(&model, &load, &inf, &host, port, cors);
-    {
+    let my_gen = {
         let mut g = handle.lock();
+        // Stop any running llama-server FIRST so Windows releases file locks on HKV .blk files!
         g.stop();
+        g.launch_gen = g.launch_gen.wrapping_add(1);
         g.status = ServerStatus::Starting;
         g.loading_stage = Some(if use_hkv {
             "Starting HorizonKV (Rust O(1)) llama-server...".to_string()
@@ -537,7 +551,33 @@ pub fn launch_server(
         g.port = port;
         g.host = host.clone();
         g.last_error = None;
+        g.active_backend_label = if use_hkv {
+            "Vulkan HorizonKV (Rust)".to_string()
+        } else {
+            match load.backend_kind {
+                BackendKind::Cuda12 => "CUDA 12.4".to_string(),
+                BackendKind::Vulkan => "Vulkan".to_string(),
+                BackendKind::Cpu => "CPU".to_string(),
+                BackendKind::Custom => "Custom".to_string(),
+            }
+        };
+        g.active_fa_label = if use_hkv {
+            "on".to_string()
+        } else {
+            load.flash_attn.as_cli().to_string()
+        };
+        g.active_kv_label = format!(
+            "{}/{}",
+            load.cache_type_k.as_cli(),
+            load.cache_type_v.as_cli()
+        );
         g.push_log(format!("> {} {}", exe.display(), args.join(" ")));
+        g.launch_gen
+    };
+
+    if use_hkv && load.hkv_use_disk {
+        let _ = std::fs::create_dir_all(hkv_cache_dir());
+        let _ = clear_hkv_disk_cache();
     }
 
     let mut cmd = Command::new(&exe);
@@ -572,19 +612,33 @@ pub fn launch_server(
                     }
                 });
             }
-            handle.lock().child = Some(child);
+            {
+                let mut g = handle.lock();
+                if g.launch_gen != my_gen || g.status == ServerStatus::Stopped {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                if let Some(mut prev) = g.child.replace(child) {
+                    let _ = prev.kill();
+                    let _ = prev.wait();
+                }
+            }
 
-            // Poll /health until ready or exited
+            // Poll /health until ready or exited (strictly guarded by launch_gen)
             let h_health = Arc::clone(&handle);
-            let target_path = model.path.clone();
+            let connect_host = client_connect_host(&host).to_string();
             rt.spawn(async move {
-                let client = reqwest::Client::new();
-                let url = format!("http://{host}:{port}/health");
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(2))
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new());
+                let url = format!("http://{connect_host}:{port}/health");
                 for _ in 0..180 {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     let still_same = {
                         let mut g = h_health.lock();
-                        if g.loaded_model_path != target_path || g.status == ServerStatus::Stopped {
+                        if g.launch_gen != my_gen || g.status == ServerStatus::Stopped {
                             return;
                         }
                         if let Some(child) = &mut g.child
@@ -604,7 +658,7 @@ pub fn launch_server(
                         && resp.status().is_success()
                     {
                         let mut g = h_health.lock();
-                        if g.loaded_model_path == target_path {
+                        if g.launch_gen == my_gen && g.status == ServerStatus::Starting {
                             g.status = ServerStatus::Ready;
                             g.loading_stage = None;
                         }
@@ -612,7 +666,11 @@ pub fn launch_server(
                     }
                 }
                 let mut g = h_health.lock();
-                if g.status == ServerStatus::Starting {
+                if g.launch_gen == my_gen && g.status == ServerStatus::Starting {
+                    if let Some(mut c) = g.child.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
                     g.status = ServerStatus::Error;
                     g.last_error = Some("Timed out waiting for llama-server /health".to_string());
                 }
@@ -620,8 +678,10 @@ pub fn launch_server(
         }
         Err(e) => {
             let mut g = handle.lock();
-            g.status = ServerStatus::Error;
-            g.last_error = Some(format!("Failed to launch llama-server: {e}"));
+            if g.launch_gen == my_gen {
+                g.status = ServerStatus::Error;
+                g.last_error = Some(format!("Failed to launch llama-server: {e}"));
+            }
         }
     }
 }
@@ -642,7 +702,8 @@ pub async fn tokenize_text(
     port: u16,
     content: &str,
 ) -> Option<usize> {
-    let url = format!("http://{host}:{port}/tokenize");
+    let connect_host = client_connect_host(host);
+    let url = format!("http://{connect_host}:{port}/tokenize");
     let resp = client
         .post(&url)
         .timeout(std::time::Duration::from_secs(2))
@@ -665,7 +726,8 @@ pub async fn fetch_kv_cache_usage(
     port: u16,
 ) -> Option<ServerKvStats> {
     let mut stats = ServerKvStats::default();
-    let slots_url = format!("http://{host}:{port}/slots");
+    let connect_host = client_connect_host(host);
+    let slots_url = format!("http://{connect_host}:{port}/slots");
     if let Ok(resp) = client
         .get(&slots_url)
         .timeout(std::time::Duration::from_secs(2))
@@ -689,7 +751,7 @@ pub async fn fetch_kv_cache_usage(
     }
 
     if stats.total_tokens.is_none() {
-        let props_url = format!("http://{host}:{port}/props");
+        let props_url = format!("http://{connect_host}:{port}/props");
         if let Ok(resp) = client
             .get(&props_url)
             .timeout(std::time::Duration::from_secs(2))
@@ -1240,6 +1302,7 @@ fn stream_prepared_completion(
             force_fresh_cache && chat.load_params.kv_cache_mode == KvCacheMode::HorizonKv;
         let client = reqwest::Client::new();
 
+        let connect_host = client_connect_host(&host);
         let (url, body) = if use_raw_completion {
             let prompt = format_raw_prompt(&chat, &trimmed, continue_last);
             let mut b = json!({
@@ -1268,12 +1331,28 @@ fn stream_prepared_completion(
                 if !inf.antiprompt.is_empty() {
                     obj.insert("stop".to_string(), json!(inf.antiprompt));
                 }
+                match inf.structured_output_mode {
+                    StructuredOutputMode::None => {}
+                    StructuredOutputMode::Gbnf => {
+                        let g = inf.structured_output_spec.trim();
+                        if !g.is_empty() {
+                            obj.insert("grammar".to_string(), json!(g));
+                        }
+                    }
+                    StructuredOutputMode::JsonSchema => {
+                        if let Ok(schema) =
+                            serde_json::from_str::<Value>(inf.structured_output_spec.trim())
+                        {
+                            obj.insert("json_schema".to_string(), schema);
+                        }
+                    }
+                }
                 let eff_b = effective_reasoning_budget(inf);
                 obj.insert("reasoning_budget".to_string(), json!(eff_b));
                 obj.insert("reasoning_budget_tokens".to_string(), json!(eff_b));
                 obj.insert("thinking_budget_tokens".to_string(), json!(eff_b));
             }
-            (format!("http://{host}:{port}/completion"), b)
+            (format!("http://{connect_host}:{port}/completion"), b)
         } else {
             let mut b = build_chat_api_payload(&chat, &trimmed, continue_last);
             if disable_prefix_cache
@@ -1281,7 +1360,7 @@ fn stream_prepared_completion(
             {
                 obj.insert("cache_prompt".to_string(), json!(false));
             }
-            (format!("http://{host}:{port}/v1/chat/completions"), b)
+            (format!("http://{connect_host}:{port}/v1/chat/completions"), b)
         };
 
         if cancel.is_cancelled() {
@@ -1328,7 +1407,7 @@ fn stream_prepared_completion(
             (eff_budget_for_guard as usize).saturating_add(32)
         };
         let mut stream = resp;
-        let mut line_buf = String::new();
+        let mut raw_line_buf: Vec<u8> = Vec::with_capacity(1024);
         let mut last_tps: Option<f32> = None;
         let mut ttft_secs: Option<f32> = None;
         let mut stop_reason: Option<String> = None;
@@ -1336,6 +1415,7 @@ fn stream_prepared_completion(
         let mut accum_content = String::new();
         let mut accum_reasoning = String::new();
         let mut broke_for_runaway_think = false;
+        let mut stream_err: Option<String> = None;
 
         'primary_stream: loop {
             if cancel.is_cancelled() {
@@ -1346,19 +1426,24 @@ fn stream_prepared_completion(
                 _ = cancel.notified() => return,
                 res = stream.chunk() => res,
             };
-            let Ok(Some(chunk)) = next_chunk else {
-                break;
+            let chunk = match next_chunk {
+                Ok(Some(c)) => c,
+                Ok(None) => break,
+                Err(e) => {
+                    stream_err = Some(format!("Stream disconnected: {e}"));
+                    break;
+                }
             };
             if cancel.is_cancelled() {
                 return;
             }
-            line_buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(pos) = line_buf.find('\n') {
+            raw_line_buf.extend_from_slice(&chunk);
+            while let Some(pos) = raw_line_buf.iter().position(|&b| b == b'\n') {
                 if cancel.is_cancelled() {
                     return;
                 }
-                let line = line_buf[..pos].trim().to_string();
-                line_buf.drain(..=pos);
+                let line_bytes: Vec<u8> = raw_line_buf.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
                 let Some(data) = line.strip_prefix("data:") else {
                     continue;
                 };
@@ -1466,6 +1551,18 @@ fn stream_prepared_completion(
         }
         drop(stream);
 
+        if let Some(err_msg) = stream_err {
+            if !cancel.is_cancelled() {
+                let _ = tx.send(StreamEvent::Error {
+                    stream_id,
+                    chat_id: chat.id,
+                    msg_id: target_msg_id,
+                    message: err_msg,
+                });
+            }
+            return;
+        }
+
         // Auto-recovery if thinking exhausted the budget / max_tokens and produced zero visible answer!
         if !cancel.is_cancelled() && !use_raw_completion {
             let exp_r = if accum_reasoning.trim().is_empty() {
@@ -1477,7 +1574,6 @@ fn stream_prepared_completion(
             if visible_ans.trim().is_empty()
                 && (broke_for_runaway_think || had_thoughts.is_some())
             {
-                // Close any unclosed embedded thought in UI content so subsequent tokens render as answer.
                 if !accum_content.trim().is_empty() && !accum_content.contains("</think>") {
                     let _ = tx.send(StreamEvent::Delta {
                         stream_id,
@@ -1494,11 +1590,34 @@ fn stream_prepared_completion(
                         .chars()
                         .take(600)
                         .collect();
+                    let think_prefix = format!("<think>\n{thought_clip}\n</think>\n\n");
                     if let Some(msgs) = obj.get_mut("messages").and_then(|m| m.as_array_mut()) {
-                        msgs.push(json!({
-                            "role": "assistant",
-                            "content": format!("<think>\n{thought_clip}\n</think>\n\n")
-                        }));
+                        let last_is_assistant = msgs
+                            .last()
+                            .and_then(|m| m.get("role"))
+                            .and_then(|r| r.as_str())
+                            == Some("assistant");
+                        if last_is_assistant {
+                            if let Some(last_obj) = msgs.last_mut().and_then(|m| m.as_object_mut()) {
+                                let prev = last_obj
+                                    .get("content")
+                                    .and_then(|c| c.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                last_obj.insert(
+                                    "content".to_string(),
+                                    json!(format!("{prev}\n{think_prefix}")),
+                                );
+                            }
+                        } else {
+                            msgs.push(json!({
+                                "role": "assistant",
+                                "content": think_prefix
+                            }));
+                        }
+                    }
+                    if chat.load_params.kv_cache_mode == KvCacheMode::HorizonKv {
+                        obj.insert("cache_prompt".to_string(), json!(false));
                     }
                     obj.insert("continue_final_message".to_string(), json!(true));
                     obj.insert("add_generation_prompt".to_string(), json!(false));
@@ -1525,7 +1644,7 @@ fn stream_prepared_completion(
                 if let Ok(mut f_resp) = follow_res
                     && f_resp.status().is_success()
                 {
-                    let mut f_buf = String::new();
+                    let mut f_raw: Vec<u8> = Vec::with_capacity(512);
                     'follow_stream: loop {
                         if cancel.is_cancelled() {
                             return;
@@ -1538,10 +1657,10 @@ fn stream_prepared_completion(
                         let Ok(Some(c_bytes)) = next_c else {
                             break;
                         };
-                        f_buf.push_str(&String::from_utf8_lossy(&c_bytes));
-                        while let Some(pos) = f_buf.find('\n') {
-                            let line = f_buf[..pos].trim().to_string();
-                            f_buf.drain(..=pos);
+                        f_raw.extend_from_slice(&c_bytes);
+                        while let Some(pos) = f_raw.iter().position(|&b| b == b'\n') {
+                            let lb: Vec<u8> = f_raw.drain(..=pos).collect();
+                            let line = String::from_utf8_lossy(&lb).trim().to_string();
                             let Some(data) = line.strip_prefix("data:") else {
                                 continue;
                             };

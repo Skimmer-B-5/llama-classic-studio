@@ -48,6 +48,7 @@ impl FtsIndex {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
+             PRAGMA busy_timeout=5000;
              CREATE VIRTUAL TABLE IF NOT EXISTS fts_docs USING fts5(
                  doc_id UNINDEXED,
                  kind UNINDEXED,
@@ -123,9 +124,9 @@ impl FtsIndex {
             let key = format!("chat:{cid}");
             tx.execute("DELETE FROM fts_meta WHERE doc_key = ?1", params![key])
                 .map_err(|e| e.to_string())?;
-            self.chat_stamps.remove(cid);
         }
 
+        let mut committed_updates: Vec<(String, i64)> = Vec::with_capacity(dirty_chats.len());
         for (chat, stamp) in dirty_chats {
             tx.execute(
                 "DELETE FROM fts_docs WHERE kind = 'msg' AND chat_id = ?1",
@@ -164,10 +165,17 @@ impl FtsIndex {
                 params![key, stamp],
             )
             .map_err(|e| e.to_string())?;
-            self.chat_stamps.insert(chat.id.clone(), stamp);
+            committed_updates.push((chat.id.clone(), stamp));
         }
 
         tx.commit().map_err(|e| e.to_string())?;
+        // Only mutate in-memory stamp cache AFTER SQLite commit succeeds (prevents rollback desync).
+        for cid in &stale_ids {
+            self.chat_stamps.remove(cid);
+        }
+        for (cid, stamp) in committed_updates {
+            self.chat_stamps.insert(cid, stamp);
+        }
         Ok(())
     }
 
@@ -190,9 +198,13 @@ impl FtsIndex {
 
         let mut dirty = Vec::new();
         for (sid, rec) in summaries {
-            let stamp = rec.updated_at ^ (rec.content.len() as i64);
+            let chat_title = title_by_id
+                .get(rec.source_chat_id.as_str())
+                .copied()
+                .unwrap_or("Story Summary");
+            let stamp = compute_summary_stamp(rec, chat_title);
             if self.summary_stamps.get(sid).copied() != Some(stamp) {
-                dirty.push((rec, stamp));
+                dirty.push((rec, chat_title, stamp));
             }
         }
 
@@ -210,19 +222,15 @@ impl FtsIndex {
             let key = format!("summary:{sid}");
             tx.execute("DELETE FROM fts_meta WHERE doc_key = ?1", params![key])
                 .map_err(|e| e.to_string())?;
-            self.summary_stamps.remove(sid);
         }
 
-        for (rec, stamp) in dirty {
+        let mut committed_updates: Vec<(String, i64)> = Vec::with_capacity(dirty.len());
+        for (rec, chat_title, stamp) in dirty {
             tx.execute(
                 "DELETE FROM fts_docs WHERE kind = 'summary' AND summary_id = ?1",
                 params![rec.summary_id],
             )
             .map_err(|e| e.to_string())?;
-            let chat_title = title_by_id
-                .get(rec.source_chat_id.as_str())
-                .copied()
-                .unwrap_or("Story Summary");
             if !rec.content.trim().is_empty() {
                 let doc_id = format!("s:{}", rec.summary_id);
                 tx.execute(
@@ -245,10 +253,16 @@ impl FtsIndex {
                 params![key, stamp],
             )
             .map_err(|e| e.to_string())?;
-            self.summary_stamps.insert(rec.summary_id.clone(), stamp);
+            committed_updates.push((rec.summary_id.clone(), stamp));
         }
 
         tx.commit().map_err(|e| e.to_string())?;
+        for sid in &stale_ids {
+            self.summary_stamps.remove(sid);
+        }
+        for (sid, stamp) in committed_updates {
+            self.summary_stamps.insert(sid, stamp);
+        }
         Ok(())
     }
 
@@ -292,29 +306,53 @@ impl FtsIndex {
     }
 }
 
+fn fnv1a_update(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(0x100000001b3);
+    }
+}
+
 fn compute_chat_stamp(chat: &ChatSession) -> i64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    chat.title.hash(&mut h);
-    chat.messages.len().hash(&mut h);
+    let mut h: u64 = 0xcbf29ce484222325;
+    fnv1a_update(&mut h, chat.title.as_bytes());
+    fnv1a_update(&mut h, &(chat.messages.len() as u64).to_le_bytes());
     for m in &chat.messages {
-        m.id.hash(&mut h);
-        m.selected_version.hash(&mut h);
+        fnv1a_update(&mut h, &m.id.to_le_bytes());
+        fnv1a_update(&mut h, &(m.selected_version as u64).to_le_bytes());
         if let Some(v) = m.current() {
-            v.content.len().hash(&mut h);
-            v.created_at.hash(&mut h);
+            fnv1a_update(&mut h, v.content.as_bytes());
+            fnv1a_update(&mut h, &v.created_at.to_le_bytes());
         }
     }
-    h.finish() as i64
+    h as i64
+}
+
+fn compute_summary_stamp(rec: &ConversationSummaryRecord, chat_title: &str) -> i64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    fnv1a_update(&mut h, chat_title.as_bytes());
+    fnv1a_update(&mut h, rec.content.as_bytes());
+    fnv1a_update(&mut h, &rec.updated_at.to_le_bytes());
+    h as i64
 }
 
 fn build_fts_query(raw: &str) -> Option<String> {
-    let terms: Vec<String> = raw
-        .split_whitespace()
-        .map(|w| w.replace('"', "").trim().to_string())
-        .filter(|w| !w.is_empty())
-        .map(|w| format!("\"{w}\"*"))
-        .collect();
+    let clean = raw.replace('\0', " ");
+    let mut terms: Vec<String> = Vec::new();
+    for raw_tok in clean.split_whitespace() {
+        let stripped: String = raw_tok
+            .chars()
+            .filter(|c| *c != '"' && *c != '\0')
+            .collect();
+        // Under unicode61, standalone punctuation tokens ("-", "/", "&", "...") produce empty phrases
+        // that cause 0 hits across all rows. Extract only tokens containing alphanumeric characters.
+        if stripped.chars().any(|c| c.is_alphanumeric()) {
+            terms.push(format!("\"{stripped}\"*"));
+            if terms.len() >= 32 {
+                break;
+            }
+        }
+    }
     if terms.is_empty() {
         None
     } else {
@@ -379,5 +417,10 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert!(hits.iter().any(|h| h.kind == SearchHitKind::Message && h.msg_id == Some(10)));
         assert!(hits.iter().any(|h| h.kind == SearchHitKind::Summary && h.summary_id.as_deref() == Some("s1")));
+
+        // Regression test: standalone punctuation tokens must not collapse search to 0 hits
+        let punct_hits = idx.search("brass - astrolabe / northern", 10);
+        assert_eq!(punct_hits.len(), 1);
+        assert_eq!(punct_hits[0].msg_id, Some(10));
     }
 }

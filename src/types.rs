@@ -713,9 +713,11 @@ pub struct ChatSession {
 
 impl Default for ChatSession {
     fn default() -> Self {
+        static CHAT_ID_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let now = chrono::Utc::now().timestamp_millis();
+        let seq = CHAT_ID_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
-            id: format!("{now}"),
+            id: format!("{now}_{seq}"),
             title: "Untitled Chat".to_string(),
             created_at: now,
             preset_name: "Auto (GGUF Jinja)".to_string(),

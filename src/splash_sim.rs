@@ -725,8 +725,9 @@ pub mod win32_host {
                 let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(720);
                 let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(720);
                 let max_fit = (screen_h - 80).min(screen_w - 80).max(560);
+                let min_size = 760.min(max_fit);
                 let phys_size = ((BASE_LOGICAL_SIZE * scale).round() as i32)
-                    .clamp(760, max_fit);
+                    .clamp(min_size, max_fit);
                 let pos_x = (screen_w - phys_size) / 2;
                 let pos_y = (screen_h - phys_size) / 2;
 

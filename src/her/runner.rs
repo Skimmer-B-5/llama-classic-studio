@@ -2881,7 +2881,6 @@ pub async fn stream_her_chat_turn(
     } else {
         64
     };
-    let mut line_buf = String::new();
     let mut full_reply = String::new();
     let mut full_reasoning = String::new();
     let mut visible_emitted_chars = 0usize;
@@ -2894,6 +2893,8 @@ pub async fn stream_her_chat_turn(
     let mut reported_tps: Option<f32> = None;
     let mut broke_for_runaway_think = false;
 
+    let mut raw_buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut stream_err: Option<String> = None;
     'her_primary: loop {
         if cancel.is_cancelled() {
             return;
@@ -2903,19 +2904,24 @@ pub async fn stream_her_chat_turn(
             _ = cancel.notified() => return,
             res = resp.chunk() => res,
         };
-        let Ok(Some(bytes)) = next_bytes else {
-            break;
+        let bytes = match next_bytes {
+            Ok(Some(b)) => b,
+            Ok(None) => break,
+            Err(e) => {
+                stream_err = Some(format!("Stream disconnected: {e}"));
+                break;
+            }
         };
         if cancel.is_cancelled() {
             return;
         }
-        line_buf.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(nl) = line_buf.find('\n') {
+        raw_buf.extend_from_slice(&bytes);
+        while let Some(nl) = raw_buf.iter().position(|&b| b == b'\n') {
             if cancel.is_cancelled() {
                 return;
             }
-            let line = line_buf[..nl].trim().to_string();
-            line_buf.drain(..=nl);
+            let lb: Vec<u8> = raw_buf.drain(..=nl).collect();
+            let line = String::from_utf8_lossy(&lb).trim().to_string();
             let Some(data) = line.strip_prefix("data:") else {
                 continue;
             };
@@ -2998,6 +3004,10 @@ pub async fn stream_her_chat_turn(
     }
     drop(resp);
     if cancel.is_cancelled() {
+        return;
+    }
+    if let Some(err_msg) = stream_err {
+        let _ = tx.send(RunnerEvent::Error(err_msg));
         return;
     }
     {

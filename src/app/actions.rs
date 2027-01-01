@@ -350,6 +350,18 @@ impl StudioApp {
         self.stats.observe_model_load(&model.display_name);
         self.stats_dirty = true;
         let idx = self.active_chat_index();
+        // Apply per-model default preset configured in My Models (if present)
+        if let Some(def_preset_name) = self.prefs.default_presets_by_model.get(&model.path)
+            && let Some(preset) = self
+                .presets
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(def_preset_name))
+                .cloned()
+        {
+            self.chats[idx].preset_name = preset.name;
+            self.chats[idx].load_params = preset.load_params;
+            self.chats[idx].inference_params = preset.inference_params;
+        }
         if model.gguf.block_count > 0 {
             self.chats[idx].load_params.max_model_layers = model.gguf.block_count;
             if self.chats[idx].load_params.n_gpu_layers > model.gguf.block_count as i32 {
@@ -1281,7 +1293,8 @@ impl StudioApp {
         if any || self.active_abort.is_some() || self.pages_ui.multi_running || is_starting || upd_busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(40));
         } else {
-            ctx.request_repaint_after(std::time::Duration::from_millis(400));
+            // Gentle 2.5s telemetry refresh when idle instead of spinning 2.5x/sec forever!
+            ctx.request_repaint_after(std::time::Duration::from_millis(2500));
         }
     }
 
@@ -1304,6 +1317,14 @@ impl StudioApp {
                 self.chats.insert(0, c);
             }
             ChatAction::SelectChat(id) => {
+                // Clear per-chat transient edit/rewrite/highlight state so edits NEVER bleed into Chat B!
+                self.chat_ui.editing_msg = None;
+                self.chat_ui.rewrite_target_msg_id = None;
+                self.chat_ui.rewrite_instruction.clear();
+                self.chat_ui.highlight_msg_id = None;
+                self.chat_ui.scroll_to_msg_id = None;
+                self.show_inline_continuation_ctx = false;
+
                 let first_visit = self.chat_ui.visited_chat_scroll_ids.insert(id.clone());
                 self.prefs.active_chat_id = id;
                 save_preferences(&self.prefs);
@@ -1327,7 +1348,7 @@ impl StudioApp {
             ChatAction::DuplicateChat(id) => {
                 if let Some(orig) = self.chats.iter().find(|c| c.id == id).cloned() {
                     let mut copy = orig.clone();
-                    copy.id = format!("{}", chrono::Utc::now().timestamp_millis());
+                    copy.id = next_unique_id("chat");
                     copy.created_at = chrono::Utc::now().timestamp_millis();
                     copy.title = format!("Branched from {}", orig.title);
                     copy.branched_from = Some(orig.id.clone());
@@ -1346,7 +1367,16 @@ impl StudioApp {
                 {
                     self.cancel_active_stream();
                 }
+                if self.summary_ui.is_running && self.summary_ui.source_chat_id == id {
+                    if let Some(ab) = self.summary_abort.take() {
+                        ab.abort();
+                    }
+                    self.summary_ui.is_running = false;
+                }
+                self.chat_ui.editing_msg = None;
+                self.chat_ui.rewrite_target_msg_id = None;
                 delete_chat_file(&id);
+                self.summaries.retain(|_, rec| rec.source_chat_id != id);
                 self.chats.retain(|c| c.id != id);
                 if self.chats.is_empty() {
                     let c = ChatSession::default();
@@ -1363,7 +1393,7 @@ impl StudioApp {
                 let orig = self.chats[idx].clone();
                 if let Some(pos) = orig.messages.iter().position(|m| m.id == msg_id) {
                     let mut branched = orig.clone();
-                    branched.id = format!("{}", chrono::Utc::now().timestamp_millis());
+                    branched.id = next_unique_id("branch");
                     branched.created_at = chrono::Utc::now().timestamp_millis();
                     branched.title = format!("Branched from {}", orig.title);
                     branched.branched_from = Some(orig.id.clone());
@@ -1378,10 +1408,16 @@ impl StudioApp {
             }
             ChatAction::SendOrAppend => {
                 let text = self.chat_ui.input_text.trim_end().to_string();
-                let atts = std::mem::take(&mut self.chat_ui.pending_attachments);
-                if text.is_empty() && atts.is_empty() {
+                if text.is_empty() && self.chat_ui.pending_attachments.is_empty() {
                     return;
                 }
+                if self.chat_ui.input_role == Role::User
+                    && self.server.lock().status != ServerStatus::Ready
+                {
+                    self.set_toast("Load a model first before sending a message.");
+                    return;
+                }
+                let atts = std::mem::take(&mut self.chat_ui.pending_attachments);
                 let idx = self.active_chat_index();
                 if self.chat_ui.input_role == Role::User
                     && let Err(err) = crate::server::validate_structured_output(
@@ -1486,6 +1522,10 @@ impl StudioApp {
                 }
             }
             ChatAction::ContinueLast => {
+                if self.server.lock().status != ServerStatus::Ready {
+                    self.set_toast("Load a model first before continuing.");
+                    return;
+                }
                 let idx = self.active_chat_index();
                 if let Err(err) = crate::server::validate_structured_output(
                     self.chats[idx].inference_params.structured_output_mode,
@@ -1516,6 +1556,10 @@ impl StudioApp {
                 }
             }
             ChatAction::RegenerateFrom(msg_id) => {
+                if self.server.lock().status != ServerStatus::Ready {
+                    self.set_toast("Load a model first before regenerating.");
+                    return;
+                }
                 let idx = self.active_chat_index();
                 if let Err(err) = crate::server::validate_structured_output(
                     self.chats[idx].inference_params.structured_output_mode,
@@ -1603,6 +1647,10 @@ impl StudioApp {
                 }
             }
             ChatAction::RegenerateFromLatestUser => {
+                if self.server.lock().status != ServerStatus::Ready {
+                    self.set_toast("Load a model first before regenerating.");
+                    return;
+                }
                 let idx = self.active_chat_index();
                 if let Err(err) = crate::server::validate_structured_output(
                     self.chats[idx].inference_params.structured_output_mode,
@@ -1707,6 +1755,10 @@ impl StudioApp {
                 instruction,
                 preset,
             } => {
+                if self.server.lock().status != ServerStatus::Ready {
+                    self.set_toast("Load a model first before rewriting.");
+                    return;
+                }
                 let idx = self.active_chat_index();
                 if let Err(err) = crate::server::validate_structured_output(
                     self.chats[idx].inference_params.structured_output_mode,
@@ -2323,26 +2375,45 @@ impl StudioApp {
                                 "temperature": inf.temp,
                                 "max_tokens": if inf.n_predict <= 0 { 512 } else { inf.n_predict }
                             });
-                            if let Ok(resp) = client
+                            match client
                                 .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
                                 .json(&body)
                                 .send()
                                 .await
-                                && let Ok(v) = resp.json::<serde_json::Value>().await
                             {
-                                let content = v["choices"][0]["message"]["content"]
-                                    .as_str()
-                                    .unwrap_or("")
-                                    .to_string();
-                                let tps = v["timings"]["predicted_per_second"]
-                                    .as_f64()
-                                    .map(|x| x as f32);
-                                let _ = tx.send(AsyncMsg::MultiModelProgress {
-                                    slot,
-                                    text: content,
-                                    tps,
-                                    finished: slot == 1,
-                                });
+                                Ok(resp) => match resp.json::<serde_json::Value>().await {
+                                    Ok(v) => {
+                                        let content = v["choices"][0]["message"]["content"]
+                                            .as_str()
+                                            .unwrap_or("")
+                                            .to_string();
+                                        let tps = v["timings"]["predicted_per_second"]
+                                            .as_f64()
+                                            .map(|x| x as f32);
+                                        let _ = tx.send(AsyncMsg::MultiModelProgress {
+                                            slot,
+                                            text: content,
+                                            tps,
+                                            finished: slot == 1,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(AsyncMsg::MultiModelProgress {
+                                            slot,
+                                            text: format!("Invalid JSON response: {e}"),
+                                            tps: None,
+                                            finished: slot == 1,
+                                        });
+                                    }
+                                },
+                                Err(e) => {
+                                    let _ = tx.send(AsyncMsg::MultiModelProgress {
+                                        slot,
+                                        text: format!("Request failed: {e}"),
+                                        tps: None,
+                                        finished: slot == 1,
+                                    });
+                                }
                             }
                         } else {
                             let _ = tx.send(AsyncMsg::MultiModelProgress {

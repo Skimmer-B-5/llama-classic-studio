@@ -30,6 +30,63 @@ pub fn tmp_path_for(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn unique_tmp_path_for(path: &Path) -> PathBuf {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut os = path.as_os_str().to_os_string();
+    os.push(format!(".{pid}.{seq}.tmp"));
+    PathBuf::from(os)
+}
+
+fn sanitize_storage_stem(raw: &str) -> String {
+    let mut safe: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.is_empty() {
+        safe.push_str("item");
+    }
+    let upper = safe.to_ascii_uppercase();
+    let is_reserved = matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    );
+    if is_reserved {
+        safe.insert(0, '_');
+    }
+    safe
+}
+
+fn collect_canonical_json_paths(dir: &Path) -> Vec<PathBuf> {
+    let mut canonical: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+            if name.ends_with(".json") {
+                canonical.insert(p);
+            } else if let Some(base_json) = name.strip_suffix(".bak")
+                && base_json.ends_with(".json")
+            {
+                // Discover .bak-only files left behind if a crash occurred mid-replace!
+                canonical.insert(dir.join(base_json));
+            }
+        }
+    }
+    canonical.into_iter().collect()
+}
+
 pub fn atomic_write_bytes(path: &Path, bytes: &[u8], verify_existing_json: bool) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -37,7 +94,7 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8], verify_existing_json: bool)
         fs::create_dir_all(parent)?;
     }
 
-    let tmp = tmp_path_for(path);
+    let tmp = unique_tmp_path_for(path);
     {
         let mut f = fs::OpenOptions::new()
             .create(true)
@@ -58,19 +115,49 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8], verify_existing_json: bool)
         };
         if should_backup {
             let bak = bak_path_for(path);
-            let _ = fs::copy(path, &bak);
+            let bak_tmp = unique_tmp_path_for(&bak);
+            if let Ok(existing_bytes) = fs::read(path)
+                && let Ok(mut bf) = fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&bak_tmp)
+                && bf.write_all(&existing_bytes).is_ok()
+                && bf.sync_all().is_ok()
+            {
+                drop(bf);
+                if fs::rename(&bak_tmp, &bak).is_err() {
+                    let _ = fs::remove_file(&bak);
+                    let _ = fs::rename(&bak_tmp, &bak);
+                }
+            }
+            let _ = fs::remove_file(&bak_tmp);
         }
     }
 
-    if let Err(err) = fs::rename(&tmp, path) {
-        if path.exists() && fs::remove_file(path).is_ok() {
-            fs::rename(&tmp, path)?;
-        } else {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
+    // Retry transient Windows AV/Indexer sharing locks before falling back to replace.
+    let mut last_err = None;
+    for attempt in 0..4u32 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(12 * (attempt as u64 + 1)));
+                }
+            }
         }
     }
-    Ok(())
+
+    // On Windows fs::rename may fail if destination exists on older filesystems; only replace after backup is written.
+    if path.exists() {
+        let _ = fs::remove_file(path);
+        if fs::rename(&tmp, path).is_ok() {
+            return Ok(());
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
 }
 
 pub fn atomic_write_json_pretty<T: Serialize + ?Sized>(path: &Path, value: &T) -> std::io::Result<()> {
@@ -345,21 +432,16 @@ pub fn load_presets() -> Vec<PresetConfig> {
     let mut seen: HashSet<String> = presets.iter().map(|p| p.name.to_lowercase()).collect();
 
     let dir = app_data_dir().join("presets");
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("json")
-                && let Some(preset) = load_json_with_bak_fallback::<PresetConfig>(&p)
-            {
-                let key = preset.name.to_lowercase();
-                if seen.contains(&key) {
-                    if let Some(existing) = presets.iter_mut().find(|x| x.name.to_lowercase() == key) {
-                        *existing = preset;
-                    }
-                } else {
-                    seen.insert(key);
-                    presets.push(preset);
+    for p in collect_canonical_json_paths(&dir) {
+        if let Some(preset) = load_json_with_bak_fallback::<PresetConfig>(&p) {
+            let key = preset.name.to_lowercase();
+            if seen.contains(&key) {
+                if let Some(existing) = presets.iter_mut().find(|x| x.name.to_lowercase() == key) {
+                    *existing = preset;
                 }
+            } else {
+                seen.insert(key);
+                presets.push(preset);
             }
         }
     }
@@ -367,47 +449,46 @@ pub fn load_presets() -> Vec<PresetConfig> {
 }
 
 pub fn save_preset(preset: &PresetConfig) {
-    let safe_stem: String = preset
-        .file_stem
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-        .collect();
+    let safe_stem = sanitize_storage_stem(&preset.file_stem);
     let path = app_data_dir().join("presets").join(format!("{safe_stem}.json"));
     let _ = atomic_write_json_pretty(&path, preset);
 }
 
 pub fn save_chat(chat: &ChatSession) {
-    let safe_id: String = chat
-        .id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-        .collect();
+    let safe_id = sanitize_storage_stem(&chat.id);
     let path = app_data_dir().join("chats").join(format!("{safe_id}.json"));
     let _ = atomic_write_json_pretty(&path, chat);
 }
 
-pub fn delete_chat_file(chat_id: &str) {
-    let safe_id: String = chat_id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
-        .collect();
-    let path = app_data_dir().join("chats").join(format!("{safe_id}.json"));
+pub fn delete_summary_file_in(base: &Path, summary_id: &str) {
+    let path = summary_record_path_in(base, summary_id);
     let _ = fs::remove_file(&path);
     let _ = fs::remove_file(bak_path_for(&path));
     let _ = fs::remove_file(tmp_path_for(&path));
 }
 
+pub fn delete_chat_file(chat_id: &str) {
+    let safe_id = sanitize_storage_stem(chat_id);
+    let base = app_data_dir();
+    let path = base.join("chats").join(format!("{safe_id}.json"));
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(bak_path_for(&path));
+    let _ = fs::remove_file(tmp_path_for(&path));
+    // Also prune any orphaned summary files belonging to this deleted chat.
+    let sums = load_all_summaries_from(&base);
+    for (sid, rec) in sums {
+        if rec.source_chat_id == chat_id {
+            delete_summary_file_in(&base, &sid);
+        }
+    }
+}
+
 pub fn load_chats() -> Vec<ChatSession> {
     let mut chats = Vec::new();
     let dir = app_data_dir().join("chats");
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("json")
-                && let Some(chat) = load_json_with_bak_fallback::<ChatSession>(&p)
-            {
-                chats.push(chat);
-            }
+    for p in collect_canonical_json_paths(&dir) {
+        if let Some(chat) = load_json_with_bak_fallback::<ChatSession>(&p) {
+            chats.push(chat);
         }
     }
     chats.sort_by(|a, b| b.created_at.cmp(&a.created_at));
@@ -481,15 +562,11 @@ pub fn load_all_summaries_from(
 ) -> std::collections::HashMap<String, crate::types::ConversationSummaryRecord> {
     let mut map = std::collections::HashMap::new();
     let dir = summaries_dir_in(base);
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("json")
-                && let Some(rec) =
-                    load_json_with_bak_fallback::<crate::types::ConversationSummaryRecord>(&path)
-            {
-                map.insert(rec.summary_id.clone(), rec);
-            }
+    for path in collect_canonical_json_paths(&dir) {
+        if let Some(rec) =
+            load_json_with_bak_fallback::<crate::types::ConversationSummaryRecord>(&path)
+        {
+            map.insert(rec.summary_id.clone(), rec);
         }
     }
     map
@@ -759,13 +836,30 @@ pub fn import_from_lm_studio() -> (usize, usize) {
 }
 
 fn collect_ggufs(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut visited = HashSet::new();
+    collect_ggufs_bounded(dir, 0, &mut visited, out);
+}
+
+fn collect_ggufs_bounded(
+    dir: &Path,
+    depth: usize,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > 12 {
+        return;
+    }
+    let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited.insert(canon) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() {
-            collect_ggufs(&p, out);
+            collect_ggufs_bounded(&p, depth + 1, visited, out);
         } else if p
             .extension()
             .and_then(|e| e.to_str())
@@ -1009,6 +1103,14 @@ mod tests {
         assert_eq!(recovered.active_chat_id, "first_good");
         let notices = take_recovery_notices();
         assert!(!notices.is_empty());
+
+        // Also verify .bak-only discovery when primary file was deleted/missing
+        fs::remove_file(&target).unwrap();
+        let canonical = collect_canonical_json_paths(&dir);
+        assert_eq!(canonical, vec![target.clone()]);
+        let recovered2: crate::types::AppPreferences =
+            load_json_with_bak_fallback(&target).expect("recover from .bak-only");
+        assert_eq!(recovered2.active_chat_id, "first_good");
 
         let _ = fs::remove_dir_all(&dir);
     }

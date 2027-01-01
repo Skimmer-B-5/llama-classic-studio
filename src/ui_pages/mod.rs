@@ -656,19 +656,12 @@ pub fn render_search_toolbar(
     ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = if compact { 6.0 } else { 10.0 };
 
-        // Left app brand: [icon] Orchord / Llama Classic / Ollama
-        if theme::is_orchord_theme() {
+        // Left app brand: [icon] Orchord / Llama Classic
+        if theme::is_orchord_theme() || theme::is_claude_theme() {
             ui.add(icons::orchord_logo(26.0));
             ui.label(
                 RichText::new("Orchord")
                     .font(theme::display_font(16.5))
-                    .color(theme::p().heading_fg),
-            );
-        } else if theme::is_claude_theme() {
-            ui.add(icons::claude_fluffy_logo(24.0));
-            ui.label(
-                RichText::new("Ollama")
-                    .font(theme::display_font(16.0))
                     .color(theme::p().heading_fg),
             );
         } else {
@@ -832,22 +825,13 @@ pub fn render_home(
 
                     ui.add_space(if compact { 10.0 } else { 18.0 });
                     ui.vertical_centered(|ui| {
-                        if theme::is_orchord_theme() {
+                        if theme::is_orchord_theme() || theme::is_claude_theme() {
                             let icon_sz = if compact { 58.0 } else { 70.0 };
                             ui.add(icons::orchord_logo(icon_sz));
                             ui.add_space(if compact { 6.0 } else { 8.0 });
                             ui.label(
                                 RichText::new("Orchord")
                                     .font(theme::display_font(if compact { 30.0 } else { 36.0 }))
-                                    .color(theme::p().heading_fg),
-                            );
-                        } else if theme::is_claude_theme() {
-                            let icon_sz = if compact { 44.0 } else { 54.0 };
-                            ui.add(icons::claude_fluffy_logo(icon_sz));
-                            ui.add_space(if compact { 6.0 } else { 8.0 });
-                            ui.label(
-                                RichText::new("Ollama")
-                                    .font(theme::display_font(if compact { 28.0 } else { 32.0 }))
                                     .color(theme::p().heading_fg),
                             );
                         } else {
@@ -999,13 +983,9 @@ fn render_home_welcome_card(ui: &mut Ui, card_w: f32, compact: bool) -> PageActi
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.label(
-                                            RichText::new(if theme::is_classic_theme() {
-                                                "v0.2.28"
-                                            } else {
-                                                concat!("v", env!("CARGO_PKG_VERSION"))
-                                            })
-                                            .font(theme::stats_font(11.5))
-                                            .color(theme::p().text_muted),
+                                            RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                                                .font(theme::stats_font(11.5))
+                                                .color(theme::p().text_muted),
                                         );
                                     });
                                 });
@@ -1052,6 +1032,30 @@ fn render_home_welcome_card(ui: &mut Ui, card_w: f32, compact: bool) -> PageActi
                                         Icon::MyModels,
                                         "My Models",
                                         "Manage your downloaded models",
+                                    ),
+                                    (
+                                        NavTab::Her,
+                                        Icon::Her,
+                                        "Her",
+                                        "Autonomous persona mind & memory",
+                                    ),
+                                    (
+                                        NavTab::MobileRemote,
+                                        Icon::Mobile,
+                                        "Mobile",
+                                        "Pair mobile chat & hibernate PC",
+                                    ),
+                                    (
+                                        NavTab::Stats,
+                                        Icon::Stats,
+                                        "Stats",
+                                        "Usage telemetry & session metrics",
+                                    ),
+                                    (
+                                        NavTab::Settings,
+                                        Icon::Settings,
+                                        "Settings",
+                                        "Themes, UI mode & backends",
                                     ),
                                 ];
 

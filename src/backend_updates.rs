@@ -121,11 +121,37 @@ pub fn probe_exe_version(exe: &Path) -> Result<String, String> {
     })
 }
 
+fn system32_exe(name: &str) -> PathBuf {
+    let windir = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    windir.join("System32").join(name)
+}
+
+fn resolve_nvidia_smi_exe() -> Option<PathBuf> {
+    let s32 = system32_exe("nvidia-smi.exe");
+    if s32.exists() {
+        return Some(s32);
+    }
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        let p = PathBuf::from(pf)
+            .join("NVIDIA Corporation")
+            .join("NVSMI")
+            .join("nvidia-smi.exe");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 fn detect_ollama_path() -> Option<PathBuf> {
-    if let Ok(out) = Command::new("where")
-        .arg("ollama")
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
+    let where_exe = system32_exe("where.exe");
+    if where_exe.exists()
+        && let Ok(out) = Command::new(&where_exe)
+            .arg("ollama")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
         && out.status.success()
         && let Some(first) = String::from_utf8_lossy(&out.stdout).lines().next()
     {
@@ -144,10 +170,12 @@ fn detect_ollama_path() -> Option<PathBuf> {
 }
 
 fn is_ollama_running() -> bool {
-    if let Ok(out) = Command::new("tasklist")
-        .args(["/FI", "IMAGENAME eq ollama.exe", "/NH"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
+    let tasklist_exe = system32_exe("tasklist.exe");
+    if tasklist_exe.exists()
+        && let Ok(out) = Command::new(&tasklist_exe)
+            .args(["/FI", "IMAGENAME eq ollama.exe", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
         && out.status.success()
     {
         let txt = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
@@ -183,12 +211,11 @@ pub fn detect_all_backends(
     server: &Arc<Mutex<ServerHandle>>,
     custom_server_path: &str,
 ) -> Vec<DetectedBackendInfo> {
-    let (srv_running, active_exe) = {
+    let (srv_running, active_backend) = {
         let g = server.lock();
         let running = g.status != ServerStatus::Stopped;
-        (running, g.loaded_model_path.clone())
+        (running, g.active_backend_label.to_ascii_lowercase())
     };
-    let _ = active_exe;
 
     let mut list = Vec::new();
 
@@ -223,6 +250,13 @@ pub fn detect_all_backends(
             .map(|p| probe_exe_version(p).unwrap_or_else(|e| e))
             .unwrap_or_else(|| "Not installed".to_string());
         let has_backup = target_backup_dir(target).join("llama-server.exe").exists();
+        let this_running = srv_running
+            && match target {
+                BackendTarget::LlamaCppCuda => active_backend.contains("cuda"),
+                BackendTarget::LlamaCppVulkan => active_backend.contains("vulkan"),
+                BackendTarget::LlamaCppCpu => active_backend == "cpu",
+                _ => false,
+            };
         list.push(DetectedBackendInfo {
             target,
             name: name.to_string(),
@@ -230,7 +264,7 @@ pub fn detect_all_backends(
             installed_version,
             exe_path,
             install_source: source_lbl.to_string(),
-            is_running: installed && srv_running,
+            is_running: installed && this_running,
             latest_version: None,
             update_available: None,
             update_status: "Idle".to_string(),
@@ -255,7 +289,7 @@ pub fn detect_all_backends(
             installed_version: ver,
             exe_path: custom_server_path.trim().to_string(),
             install_source: "User-configured path".to_string(),
-            is_running: installed && srv_running,
+            is_running: installed && srv_running && active_backend.contains("custom"),
             latest_version: None,
             update_available: None,
             update_status: "Managed externally by user".to_string(),
@@ -430,8 +464,20 @@ pub fn stage_and_extract_zip(zip_path: &Path, extract_dir: &Path) -> Result<(), 
     let f = fs::File::open(zip_path).map_err(|e| format!("Open archive failed: {e}"))?;
     let mut archive = zip::ZipArchive::new(f).map_err(|e| format!("Invalid ZIP archive: {e}"))?;
 
+    const MAX_ZIP_ENTRIES: usize = 256;
+    const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "Archive rejected: too many entries ({} > {MAX_ZIP_ENTRIES})",
+            archive.len()
+        ));
+    }
+    let mut total_extracted: u64 = 0;
+
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let entry = archive.by_index(i).map_err(|e| e.to_string())?;
         let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
             continue;
         };
@@ -449,7 +495,15 @@ pub fn stage_and_extract_zip(zip_path: &Path, extract_dir: &Path) -> Result<(), 
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             let mut out_file = fs::File::create(&out_path).map_err(|e| e.to_string())?;
-            std::io::copy(&mut entry, &mut out_file).map_err(|e| e.to_string())?;
+            let mut limited = entry.take(MAX_ENTRY_BYTES + 1);
+            let copied = std::io::copy(&mut limited, &mut out_file).map_err(|e| e.to_string())?;
+            if copied > MAX_ENTRY_BYTES {
+                return Err("Archive entry exceeds 512 MiB safety limit (possible zip bomb)".to_string());
+            }
+            total_extracted = total_extracted.saturating_add(copied);
+            if total_extracted > MAX_TOTAL_BYTES {
+                return Err("Archive exceeds 2 GiB total extraction safety limit".to_string());
+            }
         }
     }
 
@@ -470,8 +524,9 @@ pub fn stage_and_extract_zip(zip_path: &Path, extract_dir: &Path) -> Result<(), 
         };
         for ent in fs::read_dir(&nested).map_err(|e| e.to_string())?.flatten() {
             let dst = extract_dir.join(ent.file_name());
-            let _ = fs::rename(ent.path(), dst);
+            fs::rename(ent.path(), dst).map_err(|e| format!("Flatten unpack failed: {e}"))?;
         }
+        let _ = fs::remove_dir_all(&nested);
     }
 
     if !extract_dir.join("llama-server.exe").exists() {
@@ -495,8 +550,21 @@ fn copy_dir_contents(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Safely backs up `target_dir` into `backup_dir`, copies `staged_dir` into `target_dir`,
-/// runs `health_check`, and automatically rolls back to `backup_dir` if install or health check fails.
+fn clear_dir_files(dir: &Path) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                let _ = fs::remove_dir_all(&p);
+            } else {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+/// Safely backs up `target_dir` into `backup_dir`, clears stale DLLs in `target_dir`, copies
+/// `staged_dir` into `target_dir`, runs `health_check`, and automatically rolls back on failure.
 pub fn replace_dir_with_backup_and_verify<F>(
     target_dir: &Path,
     staged_dir: &Path,
@@ -511,6 +579,7 @@ where
             let _ = fs::remove_dir_all(backup_dir);
         }
         copy_dir_contents(target_dir, backup_dir)?;
+        clear_dir_files(target_dir);
     }
 
     let install_res = copy_dir_contents(staged_dir, target_dir).and_then(|_| health_check(target_dir));
@@ -531,6 +600,9 @@ pub fn rollback_backend_dir(target_dir: &Path, backup_dir: &Path) -> Result<Stri
     if !backup_dir.join("llama-server.exe").exists() {
         return Err("No valid backup found for rollback.".to_string());
     }
+    if target_dir.exists() {
+        clear_dir_files(target_dir);
+    }
     copy_dir_contents(backup_dir, target_dir)?;
     probe_exe_version(&target_dir.join("llama-server.exe"))
 }
@@ -542,11 +614,13 @@ pub fn detect_gpu_backend_target() -> BackendTarget {
     {
         return BackendTarget::LlamaCppCuda;
     }
-    let has_nvidia_smi = Command::new("nvidia-smi")
-        .arg("-L")
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let has_nvidia_smi = resolve_nvidia_smi_exe().is_some_and(|exe| {
+        Command::new(&exe)
+            .arg("-L")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    });
     if has_nvidia_smi {
         return BackendTarget::LlamaCppCuda;
     }
@@ -633,9 +707,40 @@ async fn run_llama_backend_update(
             return;
         };
 
-        send_status(&format!("Downloading {}...", asset.name));
+        let safe_asset_name = Path::new(&asset.name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty() && !n.contains("..") && !n.contains(':'))
+            .map(|n| n.to_string());
+        let Some(safe_asset_name) = safe_asset_name else {
+            let _ = tx.send(UpdateProgressMsg::Finished {
+                target,
+                ok: false,
+                msg: format!("Rejected unsafe release asset filename: {}", asset.name),
+                new_version: None,
+            });
+            return;
+        };
+        let url_ok = asset.download_url.starts_with("https://github.com/")
+            || asset
+                .download_url
+                .starts_with("https://objects.githubusercontent.com/")
+            || asset
+                .download_url
+                .starts_with("https://release-assets.githubusercontent.com/");
+        if !url_ok {
+            let _ = tx.send(UpdateProgressMsg::Finished {
+                target,
+                ok: false,
+                msg: "Rejected non-GitHub HTTPS backend download URL".to_string(),
+                new_version: None,
+            });
+            return;
+        }
+
+        send_status(&format!("Downloading {safe_asset_name}..."));
         let _ = fs::create_dir_all(&stage_dir);
-        let zip_path = stage_dir.join(&asset.name);
+        let zip_path = stage_dir.join(&safe_asset_name);
 
         let client = match reqwest::Client::builder()
             .user_agent("LlamaClassicStudio/0.2")
@@ -688,15 +793,31 @@ async fn run_llama_backend_update(
             }
         };
         let mut stream = resp;
-        while let Ok(Some(chunk)) = stream.chunk().await {
-            if let Err(e) = out_file.write_all(&chunk) {
-                let _ = tx.send(UpdateProgressMsg::Finished {
-                    target,
-                    ok: false,
-                    msg: e.to_string(),
-                    new_version: None,
-                });
-                return;
+        loop {
+            match stream.chunk().await {
+                Ok(Some(chunk)) => {
+                    if let Err(e) = out_file.write_all(&chunk) {
+                        let _ = tx.send(UpdateProgressMsg::Finished {
+                            target,
+                            ok: false,
+                            msg: e.to_string(),
+                            new_version: None,
+                        });
+                        return;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    drop(out_file);
+                    let _ = fs::remove_file(&zip_path);
+                    let _ = tx.send(UpdateProgressMsg::Finished {
+                        target,
+                        ok: false,
+                        msg: format!("Download interrupted: {e}"),
+                        new_version: None,
+                    });
+                    return;
+                }
             }
         }
         drop(out_file);

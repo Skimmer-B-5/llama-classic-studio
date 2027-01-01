@@ -246,7 +246,7 @@ fn api_model_to_summary(m: HfApiModel) -> HfRepoSummary {
                 .filter(|&v| v >= 100_000_000)
         });
 
-    let (param_count_b, param_is_estimated) = if let Some(exact) = exact_total_params {
+    let (mut param_count_b, param_is_estimated) = if let Some(exact) = exact_total_params {
         let exact_b = exact as f64 / 1e9;
         if let Some(est) = inferred_total_b
             && est >= 12.0
@@ -275,6 +275,16 @@ fn api_model_to_summary(m: HfApiModel) -> HfRepoSummary {
                 }
             }
         }
+    }
+    // Guard against Hugging Face reporting a single tiny shard/mmproj tensor count (<1B) on huge
+    // multi-file frontier/MoE repos with IQ1/IQ2 quants (e.g., DeepSeek-V4/Hy4.1) that omit size from name.
+    if let Some(b) = param_count_b
+        && b < 1.2
+        && inferred_total_b.is_none()
+        && (gguf_file_count >= 8
+            || quants.iter().any(|q| q.starts_with("IQ1") || q.starts_with("IQ2")))
+    {
+        param_count_b = None;
     }
     let has_gguf_files = gguf_file_count > 0
         || (m.siblings.is_empty() && m.tags.iter().any(|t| t.eq_ignore_ascii_case("gguf")));
@@ -707,6 +717,26 @@ pub fn clear_inactive_downloads(tasks: &Arc<Mutex<Vec<DownloadTask>>>) {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn safe_join_relative(base: &Path, untrusted_rel: &str) -> Result<PathBuf, String> {
+    let mut out = base.to_path_buf();
+    let mut had_component = false;
+    for seg in untrusted_rel.split(['/', '\\']) {
+        let s = seg.trim();
+        if s.is_empty() || s == "." {
+            continue;
+        }
+        if s == ".." || s.contains(':') || s.contains('\0') {
+            return Err(format!("Unsafe path segment rejected: {untrusted_rel}"));
+        }
+        out.push(s);
+        had_component = true;
+    }
+    if !had_component {
+        return Err("Empty relative path rejected".to_string());
+    }
+    Ok(out)
+}
+
 fn spawn_download_worker(
     rt: &tokio::runtime::Runtime,
     tasks: Arc<Mutex<Vec<DownloadTask>>>,
@@ -717,9 +747,13 @@ fn spawn_download_worker(
     models_root: String,
     io_lock: Arc<tokio::sync::Mutex<()>>,
 ) {
-    let repo_dir: PathBuf = repo_id
-        .split('/')
-        .fold(PathBuf::from(&models_root), |acc, seg| acc.join(seg));
+    let repo_dir = match safe_join_relative(Path::new(&models_root), &repo_id) {
+        Ok(d) => d,
+        Err(e) => {
+            mark_failed_if_gen(&tasks, task_id, worker_gen, e);
+            return;
+        }
+    };
 
     rt.spawn(async move {
         // Ensure any previous worker on this task has completely flushed & closed its file handle.
@@ -742,7 +776,10 @@ fn spawn_download_worker(
 
         let mut pre_existing: u64 = 0;
         for rel_path in &file.shard_filenames {
-            let dest = repo_dir.join(rel_path);
+            let Ok(dest) = safe_join_relative(&repo_dir, rel_path) else {
+                mark_failed_if_gen(&tasks, task_id, worker_gen, format!("Unsafe shard path: {rel_path}"));
+                return;
+            };
             let part_path = part_path_for(&dest);
             if dest.exists() {
                 pre_existing += fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
@@ -770,16 +807,22 @@ fn spawn_download_worker(
             .zip(file.download_urls.iter())
             .enumerate()
         {
+            let dest = match safe_join_relative(&repo_dir, rel_path) {
+                Ok(p) => p,
+                Err(e) => {
+                    mark_failed_if_gen(&tasks, task_id, worker_gen, e);
+                    return;
+                }
+            };
             match poll_worker_control(&tasks, task_id, worker_gen) {
                 WorkerControl::Continue => {}
                 WorkerControl::Paused | WorkerControl::Superseded => return,
                 WorkerControl::Cancelled => {
-                    let _ = fs::remove_file(part_path_for(&repo_dir.join(rel_path)));
+                    let _ = fs::remove_file(part_path_for(&dest));
                     return;
                 }
             }
 
-            let dest = repo_dir.join(rel_path);
             if let Some(parent) = dest.parent()
                 && let Err(e) = fs::create_dir_all(parent)
             {
@@ -892,6 +935,33 @@ fn spawn_download_worker(
                 );
                 return;
             }
+            if append {
+                // Verify Content-Range starts at our exact existing byte offset before appending!
+                let range_ok = resp
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.strip_prefix("bytes "))
+                    .and_then(|s| s.split('-').next())
+                    .and_then(|n| n.trim().parse::<u64>().ok())
+                    .is_some_and(|start| start == existing);
+                if !range_ok {
+                    mark_failed_if_gen(
+                        &tasks,
+                        task_id,
+                        worker_gen,
+                        "Server returned mismatched Content-Range offset on resume".to_string(),
+                    );
+                    return;
+                }
+            }
+            let expected_final_shard_bytes = if expected_shard > 0 {
+                expected_shard
+            } else if let Some(clen) = resp.content_length() {
+                if append { existing + clen } else { clen }
+            } else {
+                0
+            };
 
             if file.shard_filenames.len() == 1
                 && let Some(clen) = resp.content_length()
@@ -999,6 +1069,18 @@ fn spawn_download_worker(
                 return;
             }
             drop(file_handle);
+            let actual_part_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+            if expected_final_shard_bytes > 0 && actual_part_len != expected_final_shard_bytes {
+                mark_failed_if_gen(
+                    &tasks,
+                    task_id,
+                    worker_gen,
+                    format!(
+                        "Truncated download ({actual_part_len} / {expected_final_shard_bytes} bytes) — click Resume to continue"
+                    ),
+                );
+                return;
+            }
             if let Err(e) = finalize_part_file(&part_path, &dest) {
                 mark_failed_if_gen(&tasks, task_id, worker_gen, e.to_string());
                 return;

@@ -12,7 +12,8 @@
 //! - Optional `ngrok` internet tunnel manager with `CREATE_NO_WINDOW` and guaranteed cleanup.
 
 use crate::server::{
-    enforce_low_vram_load_params, launch_server, stream_chat_completion, ServerHandle, ServerStatus,
+    effective_hkv_sink, effective_system_prompt, enforce_low_vram_load_params, launch_server,
+    stream_chat_completion, stream_chat_completion_fresh, ServerHandle, ServerStatus,
     StreamCancelHandle, StreamEvent,
 };
 use crate::storage::{delete_chat_file, save_chat, save_preferences, save_summary_record};
@@ -46,6 +47,8 @@ const FONT_FRAUNCES: &[u8] = include_bytes!("../assets/fonts/Fraunces-Soft72.ttf
 const FONT_IBM_MONO: &[u8] = include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf");
 const MAX_ACTIVE_CONNS: usize = 16;
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADER_COUNT: usize = 64;
 const MAX_PIN_FAILURES: u32 = 5;
 const PIN_LOCKOUT_SECS: u64 = 60;
 
@@ -264,8 +267,8 @@ impl RemoteCore {
 struct AuthState {
     pin: String,
     token: String,
-    failed_attempts: u32,
-    locked_until: Option<Instant>,
+    /// Per-client-IP failure counters & lockouts (prevents global internet-scanner DoS).
+    failures_by_client: HashMap<String, (u32, Option<Instant>)>,
 }
 
 pub struct RemoteSnapshotForPc {
@@ -286,6 +289,7 @@ pub struct RemoteHandle {
     core: Option<Arc<Mutex<RemoteCore>>>,
     ngrok_child: Option<Child>,
     listener_thread: Option<std::thread::JoinHandle<()>>,
+    active_conns: Arc<AtomicUsize>,
 }
 
 impl Default for RemoteHandle {
@@ -301,6 +305,7 @@ impl Default for RemoteHandle {
             core: None,
             ngrok_child: None,
             listener_thread: None,
+            active_conns: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -329,22 +334,62 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-fn generate_pin_and_token() -> (String, String) {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(1234567);
-    let pid = std::process::id() as u64;
-    let mut s = nanos ^ (pid.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    let mut next_u64 = || {
-        s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = s;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+#[cfg(windows)]
+fn os_csprng_bytes(buf: &mut [u8]) -> bool {
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut std::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
     };
-    let pin = format!("{:06}", next_u64() % 1_000_000);
-    let tok = format!("{:016x}{:016x}", next_u64(), next_u64());
+    status >= 0
+}
+
+#[cfg(not(windows))]
+fn os_csprng_bytes(buf: &mut [u8]) -> bool {
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(buf))
+        .is_ok()
+}
+
+fn generate_pin_and_token() -> (String, String) {
+    let mut entropy = [0u8; 40];
+    if !os_csprng_bytes(&mut entropy) {
+        // Emergency fallback mixed with SHA-256 if OS RNG call ever fails
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        h.update(nanos.to_le_bytes());
+        h.update(std::process::id().to_le_bytes());
+        h.update((&entropy as *const _ as usize).to_le_bytes());
+        let d1 = h.finalize();
+        entropy[..32].copy_from_slice(&d1);
+        let d2 = Sha256::digest(d1);
+        entropy[32..40].copy_from_slice(&d2[..8]);
+    }
+    let pin_raw = u64::from_le_bytes(entropy[0..8].try_into().unwrap_or([0; 8]));
+    let pin = format!("{:06}", pin_raw % 1_000_000);
+    let mut tok = String::with_capacity(64);
+    for b in &entropy[8..40] {
+        use std::fmt::Write;
+        let _ = write!(&mut tok, "{b:02x}");
+    }
     (pin, tok)
 }
 
@@ -442,17 +487,21 @@ fn spawn_ngrok_tunnel(
                 && let Ok(v) = resp.json::<Value>()
                 && let Some(arr) = v.get("tunnels").and_then(|t| t.as_array())
             {
+                let port_suffix = format!(":{port}");
+                let matches_our_port = |t: &Value| -> bool {
+                    let addr = t
+                        .get("config")
+                        .and_then(|c| c.get("addr"))
+                        .and_then(|a| a.as_str())
+                        .unwrap_or("");
+                    addr.ends_with(&port_suffix) || addr == port.to_string()
+                };
                 if let Some(u) = arr
                     .iter()
+                    .filter(|t| matches_our_port(t))
                     .find_map(|t| {
                         let pu = t.get("public_url").and_then(|s| s.as_str())?;
                         pu.starts_with("https://").then(|| pu.to_string())
-                    })
-                    .or_else(|| {
-                        arr.first()
-                            .and_then(|t| t.get("public_url"))
-                            .and_then(|s| s.as_str())
-                            .map(|s| s.to_string())
                     })
                 {
                     *pub_u.lock() = Some(u);
@@ -507,7 +556,8 @@ impl RemoteHandle {
         } else {
             "127.0.0.1".to_string()
         };
-        self.lan_url = format!("http://{lan_ip}:{}/?token={token}", cfg.port);
+        // Embed token in URL fragment (#token=...) so it is NEVER transmitted to HTTP proxies/ngrok logs!
+        self.lan_url = format!("http://{lan_ip}:{}/#token={token}", cfg.port);
         self.pin = pin.clone();
         self.token = token.clone();
         self.config = cfg.clone();
@@ -543,18 +593,26 @@ impl RemoteHandle {
         let auth = Arc::new(Mutex::new(AuthState {
             pin,
             token,
-            failed_attempts: 0,
-            locked_until: None,
+            failures_by_client: HashMap::new(),
         }));
-        let active_conns = Arc::new(AtomicUsize::new(0));
+        let active_conns = Arc::clone(&self.active_conns);
+        active_conns.store(0, Ordering::Release);
         let running = Arc::clone(&self.running);
         let core_srv = Arc::clone(&core);
 
         let handle = std::thread::spawn(move || {
+            struct ConnGuard(Arc<AtomicUsize>);
+            impl Drop for ConnGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Release);
+                }
+            }
             while running.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, addr)) => {
-                        if active_conns.load(Ordering::Relaxed) >= MAX_ACTIVE_CONNS {
+                        // CRITICAL on Windows: accepted sockets inherit FIONBIO nonblocking mode from listener!
+                        let _ = stream.set_nonblocking(false);
+                        if active_conns.load(Ordering::Acquire) >= MAX_ACTIVE_CONNS {
                             let _ = write_json_response(
                                 &mut { stream },
                                 "503 Service Unavailable",
@@ -562,16 +620,16 @@ impl RemoteHandle {
                             );
                             continue;
                         }
-                        active_conns.fetch_add(1, Ordering::Relaxed);
+                        active_conns.fetch_add(1, Ordering::AcqRel);
                         let c_ref = Arc::clone(&core_srv);
                         let a_ref = Arc::clone(&auth);
                         let r_ref = rt_handle.clone();
-                        let cnt = Arc::clone(&active_conns);
+                        let guard = ConnGuard(Arc::clone(&active_conns));
                         std::thread::spawn(move || {
+                            let _guard = guard;
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
                             handle_http_client(stream, addr.ip().to_string(), c_ref, a_ref, r_ref);
-                            cnt.fetch_sub(1, Ordering::Relaxed);
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -589,15 +647,26 @@ impl RemoteHandle {
         Ok(())
     }
 
-    /// Stops the HTTP server + ngrok tunnel and returns the latest cross-play state for PC.
+    /// Stops the HTTP server + ngrok tunnel, waits briefly for in-flight workers to drain,
+    /// and returns the latest cross-play state for PC.
     pub fn stop_and_take_snapshot(&mut self) -> Option<RemoteSnapshotForPc> {
         self.running.store(false, Ordering::Release);
         if let Some(mut c) = self.ngrok_child.take() {
             let _ = c.kill();
             let _ = c.wait();
         }
+        if let Some(core_arc) = self.core.as_ref() {
+            core_arc.lock().cancel_stream();
+        }
         if let Some(th) = self.listener_thread.take() {
             let _ = th.join();
+        }
+        // Drain active HTTP client workers briefly so no post-stop disk mutations race PC resume.
+        let drain_start = Instant::now();
+        while self.active_conns.load(Ordering::Acquire) > 0
+            && drain_start.elapsed() < Duration::from_secs(2)
+        {
+            std::thread::sleep(Duration::from_millis(20));
         }
         *self.public_url.lock() = None;
         if let Some(core_arc) = self.core.take() {
@@ -621,7 +690,7 @@ fn write_http_response(
     body: &[u8],
 ) -> std::io::Result<()> {
     let hdr = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(hdr.as_bytes())?;
@@ -650,6 +719,15 @@ fn is_bearer_authorized(headers: &HashMap<String, String>, auth: &AuthState) -> 
     constant_time_eq(tok.trim(), &auth.token)
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -657,9 +735,9 @@ fn percent_decode(s: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
-            && let Ok(val) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
         {
-            out.push(val);
+            out.push((hi << 4) | lo);
             i += 3;
             continue;
         }
@@ -667,6 +745,16 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).to_string()
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Option<String> {
+    let mut buf = Vec::with_capacity(256);
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let n = limited.read_until(b'\n', &mut buf).ok()?;
+    if n == 0 || buf.len() > max_bytes {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn handle_http_client(
@@ -680,10 +768,9 @@ fn handle_http_client(
         Ok(s) => s,
         Err(_) => return,
     });
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line).ok().unwrap_or(0) == 0 {
+    let Some(req_line) = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES) else {
         return;
-    }
+    };
     let parts: Vec<&str> = req_line.trim().split_whitespace().collect();
     if parts.len() < 2 {
         return;
@@ -694,20 +781,48 @@ fn handle_http_client(
 
     let mut headers: HashMap<String, String> = HashMap::new();
     let mut content_length = 0usize;
+    let mut header_count = 0usize;
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).ok().unwrap_or(0) == 0 {
-            break;
-        }
+        let Some(line) = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES) else {
+            return;
+        };
         let t = line.trim();
         if t.is_empty() {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_HEADER_COUNT {
+            let _ = write_json_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                &json!({ "error": "Too many headers" }),
+            );
+            return;
         }
         if let Some((k, v)) = t.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
             let vl = v.trim().to_string();
             if kl == "content-length" {
-                content_length = vl.parse::<usize>().unwrap_or(0).min(MAX_BODY_BYTES);
+                let parsed_len = match vl.parse::<usize>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        let _ = write_json_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            &json!({ "error": "Invalid Content-Length" }),
+                        );
+                        return;
+                    }
+                };
+                if parsed_len > MAX_BODY_BYTES {
+                    let _ = write_json_response(
+                        &mut stream,
+                        "413 Payload Too Large",
+                        &json!({ "error": "Request body exceeds 2 MB limit" }),
+                    );
+                    return;
+                }
+                content_length = parsed_len;
             }
             headers.insert(kl, vl);
         }
@@ -742,7 +857,7 @@ fn handle_http_client(
         };
         if let Some(b) = bytes_opt {
             let hdr = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: font/ttf\r\nContent-Length: {}\r\nCache-Control: public, max-age=604800\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: font/ttf\r\nContent-Length: {}\r\nCache-Control: public, max-age=604800\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
                 b.len()
             );
             let _ = stream.write_all(hdr.as_bytes());
@@ -752,12 +867,59 @@ fn handle_http_client(
         }
     }
 
-    // PIN Pairing endpoint with 5-attempt / 60s lockout
+    // PIN Pairing endpoint with per-client 5-attempt / 60s lockout + JSON Content-Type/Origin CSRF check
     if method == "POST" && path_only == "/api/auth/pin" {
+        let ct = headers
+            .get("content-type")
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !ct.starts_with("application/json") {
+            let _ = write_json_response(
+                &mut stream,
+                "415 Unsupported Media Type",
+                &json!({ "error": "application/json required" }),
+            );
+            return;
+        }
+        if let (Some(origin), Some(host_hdr)) = (headers.get("origin"), headers.get("host")) {
+            let origin_host = origin
+                .strip_prefix("https://")
+                .or_else(|| origin.strip_prefix("http://"))
+                .unwrap_or(origin)
+                .trim_end_matches('/');
+            if !origin_host.eq_ignore_ascii_case(host_hdr.trim()) {
+                let _ = write_json_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    &json!({ "error": "Cross-origin PIN request rejected" }),
+                );
+                return;
+            }
+        }
+        let client_key = if peer_ip == "127.0.0.1" || peer_ip == "::1" {
+            headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.split(',').next())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| peer_ip.clone())
+        } else {
+            peer_ip.clone()
+        };
         let parsed: Value = serde_json::from_slice(&body).unwrap_or_default();
         let submitted = parsed.get("pin").and_then(|v| v.as_str()).unwrap_or("").trim();
         let mut ag = auth.lock();
-        if let Some(until) = ag.locked_until {
+        if ag.failures_by_client.len() > 256 {
+            let now = Instant::now();
+            ag.failures_by_client
+                .retain(|_, (_, until)| until.is_some_and(|u| u > now));
+        }
+        let (fails, locked_until) = ag
+            .failures_by_client
+            .get(&client_key)
+            .copied()
+            .unwrap_or((0, None));
+        if let Some(until) = locked_until {
             if Instant::now() < until {
                 let _ = write_json_response(
                     &mut stream,
@@ -766,25 +928,29 @@ fn handle_http_client(
                 );
                 return;
             }
-            ag.locked_until = None;
-            ag.failed_attempts = 0;
+            ag.failures_by_client.remove(&client_key);
         }
         if constant_time_eq(submitted, &ag.pin) {
-            ag.failed_attempts = 0;
+            ag.failures_by_client.remove(&client_key);
             let tok = ag.token.clone();
             drop(ag);
             {
                 let mut cg = core.lock();
                 cg.connected_clients = cg.connected_clients.saturating_add(1);
-                cg.push_log(format!("Phone paired from {peer_ip}"));
+                cg.push_log(format!("Phone paired from {client_key}"));
             }
             let _ = write_json_response(&mut stream, "200 OK", &json!({ "token": tok }));
         } else {
-            ag.failed_attempts += 1;
-            if ag.failed_attempts >= MAX_PIN_FAILURES {
-                ag.locked_until = Some(Instant::now() + Duration::from_secs(PIN_LOCKOUT_SECS));
-            }
-            core.lock().push_log(format!("Rejected bad PIN from {peer_ip}"));
+            let next_fails = fails + 1;
+            let next_lock = if next_fails >= MAX_PIN_FAILURES {
+                Some(Instant::now() + Duration::from_secs(PIN_LOCKOUT_SECS))
+            } else {
+                None
+            };
+            ag.failures_by_client
+                .insert(client_key.clone(), (next_fails, next_lock));
+            core.lock()
+                .push_log(format!("Rejected bad PIN from {client_key}"));
             let _ = write_json_response(
                 &mut stream,
                 "401 Unauthorized",
@@ -873,7 +1039,14 @@ fn handle_http_client(
             let host = cg.prefs.server_host.clone();
             let port = cg.prefs.server_port;
             let cors = cg.prefs.server_cors;
-            let chat = &mut cg.chats[idx];
+            let Some(chat) = cg.chats.get_mut(idx) else {
+                let _ = write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": "No active chat" }),
+                );
+                return;
+            };
             if m.gguf.block_count > 0 {
                 chat.load_params.max_model_layers = m.gguf.block_count;
                 if chat.load_params.n_gpu_layers > m.gguf.block_count as i32 {
@@ -887,7 +1060,9 @@ fn handle_http_client(
             chat.inference_params.thinking_enabled = think;
             save_chat(chat);
             let mut lp = chat.load_params.clone();
+            let eff_sys = effective_system_prompt(chat);
             enforce_low_vram_load_params(&mut lp, vram_mb);
+            effective_hkv_sink(&mut lp, &eff_sys);
             let ip = chat.inference_params.clone();
             cg.dirty_for_pc = true;
             cg.push_log(format!("Mobile loading '{}'", m.display_name));
@@ -1114,16 +1289,22 @@ fn handle_http_client(
             match tmp_res {
                 Ok(record) => {
                     let mut cg = core.lock();
-                    save_summary_record(&record);
-                    let sid = record.summary_id.clone();
-                    cg.summaries.insert(sid.clone(), record);
                     if let Some(pos) = cg.chats.iter().position(|c| c.id == chat_id) {
+                        save_summary_record(&record);
+                        let sid = record.summary_id.clone();
+                        cg.summaries.insert(sid.clone(), record);
                         cg.chats[pos].latest_summary_id = Some(sid);
                         save_chat(&cg.chats[pos]);
                         cg.dirty_for_pc = true;
                         cg.push_log("Mobile generated LLM summary");
                         let detail = cg.chat_detail_json(&cg.chats[pos]);
                         let _ = write_json_response(&mut stream, "200 OK", &detail);
+                    } else {
+                        let _ = write_json_response(
+                            &mut stream,
+                            "404 Not Found",
+                            &json!({ "error": "Chat was deleted during summarization" }),
+                        );
                     }
                 }
                 Err(e) => {
@@ -1254,7 +1435,9 @@ fn handle_http_client(
                 let delta = parsed.get("delta").and_then(|v| v.as_i64()).unwrap_or(0) as isize;
                 if let Some(m) = cg.chats[pos].messages.iter_mut().find(|m| m.id == msg_id) {
                     let max_i = m.versions.len().saturating_sub(1) as isize;
-                    m.selected_version = (m.selected_version as isize + delta).clamp(0, max_i) as usize;
+                    m.selected_version = (m.selected_version as isize)
+                        .saturating_add(delta)
+                        .clamp(0, max_i) as usize;
                 }
                 save_chat(&cg.chats[pos]);
                 cg.dirty_for_pc = true;
@@ -1293,7 +1476,18 @@ fn stream_action_sse(
     action: &str,
     parsed: &Value,
 ) {
-    let (chat_clone, target_msg_id, continue_last, host, port, stream_id, cancel, gen_flag, init_json) = {
+    let (
+        chat_clone,
+        target_msg_id,
+        continue_last,
+        force_fresh,
+        host,
+        port,
+        stream_id,
+        cancel,
+        gen_flag,
+        init_json,
+    ) = {
         let mut cg = core.lock();
         if cg.server.lock().status != ServerStatus::Ready {
             let _ = write_json_response(
@@ -1312,7 +1506,7 @@ fn stream_action_sse(
         let port = cg.prefs.server_port;
         let now = chrono::Utc::now().timestamp_millis();
 
-        let (t_id, cont_last) = match action {
+        let (prompt_chat, t_id, cont_last, force_fresh) = match action {
             "send" => {
                 let text = parsed
                     .get("content")
@@ -1344,6 +1538,8 @@ fn stream_action_sse(
                     }],
                     selected_version: 0,
                 });
+                // Clone prompt snapshot BEFORE pushing empty assistant placeholder!
+                let prompt_snap = cg.chats[pos].clone();
                 let next_a = next_u + 1;
                 cg.chats[pos].messages.push(ChatMessage {
                     id: next_a,
@@ -1360,7 +1556,7 @@ fn stream_action_sse(
                     }],
                     selected_version: 0,
                 });
-                (next_a, false)
+                (prompt_snap, next_a, false, false)
             }
             "regenerate" => {
                 let req_id = parsed.get("msg_id").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -1372,6 +1568,9 @@ fn stream_action_sse(
                     let _ = write_json_response(stream, "404 Not Found", &json!({ "error": "Assistant msg not found" }));
                     return;
                 };
+                // Slice prompt snapshot strictly to turns BEFORE `mi` (zero future-turn or blank-msg leakage!)
+                let mut prompt_snap = cg.chats[pos].clone();
+                prompt_snap.messages.truncate(mi);
                 cg.chats[pos].messages[mi].versions.push(MessageVersion {
                     content: String::new(),
                     reasoning: None,
@@ -1384,7 +1583,7 @@ fn stream_action_sse(
                 });
                 let nv = cg.chats[pos].messages[mi].versions.len() - 1;
                 cg.chats[pos].messages[mi].selected_version = nv;
-                (req_id, false)
+                (prompt_snap, req_id, false, true)
             }
             "continue" => {
                 let Some(last_ai) = cg.chats[pos]
@@ -1396,7 +1595,7 @@ fn stream_action_sse(
                     let _ = write_json_response(stream, "400 Bad Request", &json!({ "error": "No assistant message to continue" }));
                     return;
                 };
-                (last_ai.id, true)
+                (cg.chats[pos].clone(), last_ai.id, true, false)
             }
             _ => return,
         };
@@ -1404,8 +1603,11 @@ fn stream_action_sse(
         // Always keep chat's thinking flag synced with universal per-model setting
         let lp = cg.server.lock().loaded_model_path.clone();
         let ln = cg.server.lock().loaded_model_name.clone();
+        let mut prompt_chat = prompt_chat;
         if !lp.is_empty() {
-            cg.chats[pos].inference_params.thinking_enabled = cg.is_model_thinking_enabled(&lp, &ln);
+            let tk = cg.is_model_thinking_enabled(&lp, &ln);
+            cg.chats[pos].inference_params.thinking_enabled = tk;
+            prompt_chat.inference_params.thinking_enabled = tk;
         }
         save_chat(&cg.chats[pos]);
 
@@ -1421,9 +1623,10 @@ fn stream_action_sse(
 
         let init = cg.chat_detail_json(&cg.chats[pos]);
         (
-            cg.chats[pos].clone(),
+            prompt_chat,
             t_id,
             cont_last,
+            force_fresh,
             host,
             port,
             sid,
@@ -1452,6 +1655,7 @@ fn stream_action_sse(
             chat_clone,
             target_msg_id,
             continue_last,
+            force_fresh,
             stream_id,
             cancel.clone(),
             tx,
@@ -1532,9 +1736,12 @@ fn stream_action_sse(
                         let snap = c.clone();
                         out = cg.chat_detail_json(&snap);
                     }
-                    cg.active_stream_chat_id = None;
-                    cg.active_cancel = None;
-                    cg.active_abort = None;
+                    if cg.next_stream_id == stream_id {
+                        cg.active_stream_chat_id = None;
+                        cg.active_cancel = None;
+                        cg.active_abort = None;
+                        gen_flag.store(false, Ordering::Release);
+                    }
                     cg.dirty_for_pc = true;
                     out
                 };
@@ -1542,7 +1749,12 @@ fn stream_action_sse(
                 break;
             }
             Some(StreamEvent::Error { message, .. }) => {
-                core.lock().cancel_stream();
+                {
+                    let mut cg = core.lock();
+                    if cg.next_stream_id == stream_id {
+                        cg.cancel_stream();
+                    }
+                }
                 let _ = write_sse_event(stream, &json!({ "type": "error", "message": message }));
                 break;
             }
@@ -1550,7 +1762,12 @@ fn stream_action_sse(
         }
     }
 
-    gen_flag.store(false, Ordering::Release);
+    {
+        let cg = core.lock();
+        if cg.next_stream_id == stream_id {
+            gen_flag.store(false, Ordering::Release);
+        }
+    }
     let _ = stream.write_all(b"data: [DONE]\n\n");
     let _ = stream.flush();
 }
@@ -1594,6 +1811,7 @@ fn spawn_remote_stream_task(
     chat: ChatSession,
     target_msg_id: u64,
     continue_last: bool,
+    force_fresh: bool,
     stream_id: u64,
     cancel: StreamCancelHandle,
     tx: mpsc::UnboundedSender<StreamEvent>,
@@ -1612,17 +1830,31 @@ fn spawn_remote_stream_task(
             });
             return;
         };
-        let h = stream_chat_completion(
-            &tmp_rt,
-            host,
-            port,
-            chat,
-            target_msg_id,
-            continue_last,
-            stream_id,
-            abort_cancel,
-            tx,
-        );
+        let h = if force_fresh {
+            stream_chat_completion_fresh(
+                &tmp_rt,
+                host,
+                port,
+                chat,
+                target_msg_id,
+                continue_last,
+                stream_id,
+                abort_cancel,
+                tx,
+            )
+        } else {
+            stream_chat_completion(
+                &tmp_rt,
+                host,
+                port,
+                chat,
+                target_msg_id,
+                continue_last,
+                stream_id,
+                abort_cancel,
+                tx,
+            )
+        };
         tmp_rt.block_on(async {
             while !h.is_finished() {
                 tokio::time::sleep(Duration::from_millis(60)).await;
@@ -1855,5 +2087,12 @@ mod tests {
                 .send();
         }
         let _ = handle.stop_and_take_snapshot();
+    }
+
+    #[test]
+    fn percent_decode_handles_multibyte_after_percent_without_panicking() {
+        assert_eq!(percent_decode("/api/chats/%€"), "/api/chats/%€");
+        assert_eq!(percent_decode("hello%20world+ok"), "hello world+ok");
+        assert_eq!(percent_decode("a%2Fb%"), "a/b%");
     }
 }

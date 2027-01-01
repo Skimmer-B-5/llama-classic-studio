@@ -36,6 +36,14 @@ const ACCENT_DOTS: { id: AccentSeed; label: string; color: string }[] = [
 
 export function App() {
   const [token, setToken] = useState<string>(() => {
+    // Prefer URL fragment (#token=...) so secrets are never sent to HTTP proxies/ngrok logs.
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    const hashTok = hashParams.get('token');
+    if (hashTok) {
+      localStorage.setItem(TOKEN_KEY, hashTok);
+      window.history.replaceState({}, '', `${window.location.pathname}${window.location.search}`);
+      return hashTok;
+    }
     const params = new URLSearchParams(window.location.search);
     const urlTok = params.get('token');
     if (urlTok) {

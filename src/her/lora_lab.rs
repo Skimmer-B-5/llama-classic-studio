@@ -103,10 +103,11 @@ pub fn export_persona_lora_pack(
                 }
             }
             "subtask_exemplar" => {
-                let auth = row
-                    .content
-                    .lines()
-                    .find_map(|l| l.strip_prefix("DO: ").or_else(|| l.strip_prefix("Authentic: ")));
+                let auth = row.content.lines().find_map(|l| {
+                    l.strip_prefix("Voice: ")
+                        .or_else(|| l.strip_prefix("DO: "))
+                        .or_else(|| l.strip_prefix("Authentic: "))
+                });
                 if let Some(a_txt) = auth {
                     push_pair(&row.title, a_txt);
                 }
@@ -121,13 +122,14 @@ pub fn export_persona_lora_pack(
     // 4. Era-cutoff boundary anchors so the LoRA reinforces chronological ignorance
     if let Some(y) = persona.anchor_year {
         let future = y + 6;
+        let now_yr = chrono::Utc::now().format("%Y").to_string();
         push_pair(
             &format!("What do you think about what happened in {future}?"),
             &format!("{future}? It's {y}. That hasn't happened — what are you talking about?"),
         );
         push_pair(
-            "Have you seen the latest news from 2026?",
-            &format!("2026? You're ahead of yourself by quite a bit. It's {y}."),
+            &format!("Have you seen the latest news from {now_yr}?"),
+            &format!("{now_yr}? You're ahead of yourself by quite a bit. It's {y}."),
         );
     }
 
@@ -140,10 +142,25 @@ pub fn export_persona_lora_pack(
     std::fs::write(&jsonl_path, jsonl_body.as_bytes())
         .map_err(|e| format!("Write dataset_sharegpt.jsonl failed: {e}"))?;
 
-    let (hf_bnb_base, hf_base_id) = if base_model_hint.to_ascii_lowercase().contains("qwen") {
+    let low_hint = base_model_hint.to_ascii_lowercase();
+    let (hf_bnb_base, hf_base_id) = if low_hint.contains("qwen") && low_hint.contains("8b") {
+        ("unsloth/Qwen3-8B-unsloth-bnb-4bit", "Qwen/Qwen3-8B")
+    } else if low_hint.contains("qwen") && low_hint.contains("14b") {
+        ("unsloth/Qwen3-14B-unsloth-bnb-4bit", "Qwen/Qwen3-14B")
+    } else if low_hint.contains("qwen") {
         ("unsloth/Qwen3-4B-unsloth-bnb-4bit", "Qwen/Qwen3-4B")
-    } else if base_model_hint.to_ascii_lowercase().contains("llama") {
+    } else if low_hint.contains("llama") && low_hint.contains("8b") {
+        ("unsloth/Meta-Llama-3.1-8B-Instruct-bnb-4bit", "meta-llama/Llama-3.1-8B-Instruct")
+    } else if low_hint.contains("llama") {
         ("unsloth/Llama-3.2-3B-Instruct-bnb-4bit", "meta-llama/Llama-3.2-3B-Instruct")
+    } else if low_hint.contains("mistral") || low_hint.contains("nemo") || low_hint.contains("12b") {
+        ("unsloth/Mistral-Nemo-Instruct-2407-bnb-4bit", "mistralai/Mistral-Nemo-Instruct-2407")
+    } else if low_hint.contains("gemma") && low_hint.contains("12b") {
+        ("unsloth/gemma-3-12b-it-unsloth-bnb-4bit", "google/gemma-3-12b-it")
+    } else if low_hint.contains("gemma") {
+        ("unsloth/gemma-3-4b-it-unsloth-bnb-4bit", "google/gemma-3-4b-it")
+    } else if low_hint.contains("phi") {
+        ("unsloth/Phi-4-mini-instruct-unsloth-bnb-4bit", "microsoft/Phi-4-mini-instruct")
     } else {
         ("unsloth/Qwen3-4B-unsloth-bnb-4bit", "Qwen/Qwen3-4B")
     };

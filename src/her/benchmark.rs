@@ -182,7 +182,7 @@ async fn run_single_probe(
     tx: &mpsc::UnboundedSender<BenchmarkEvent>,
 ) -> BenchmarkProbeResult {
     let port = pick_free_local_port();
-    let mut sys = System::new_all().ok();
+    let mut sys = System::new().ok();
     let mut peak_ram = current_ram_pct(&mut sys);
 
     let fa_s = fa_flag(flash_attn);
@@ -368,12 +368,34 @@ async fn run_single_probe(
 
     let req_url = format!("http://127.0.0.1:{port}/v1/chat/completions");
     let gen_start = Instant::now();
-    let resp_res = client
-        .post(&req_url)
-        .timeout(Duration::from_secs(60))
-        .json(&body)
-        .send()
-        .await;
+    let resp_res = tokio::select! {
+        res = client
+            .post(&req_url)
+            .timeout(Duration::from_secs(60))
+            .json(&body)
+            .send() => Some(res),
+        _ = async {
+            while !stop_flag.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        } => None,
+    };
+    let Some(resp_res) = resp_res else {
+        return BenchmarkProbeResult {
+            n_ctx,
+            n_gpu_layers,
+            flash_attn,
+            kv_type,
+            n_batch,
+            n_ubatch,
+            passed: false,
+            ttft_ms: 0,
+            decode_tps: 0.0,
+            prompt_tps: 0.0,
+            peak_ram_pct: peak_ram,
+            reason: "cancelled".to_string(),
+        };
+    };
     let ram_after = current_ram_pct(&mut sys);
     if ram_after > peak_ram {
         peak_ram = ram_after;
@@ -644,6 +666,17 @@ pub fn spawn_benchmark_job(
                 }
             }
 
+            if low_ok == 0 && max_layers > 0 && ctx_tiers.len() > 1 && *ctx > 4096 {
+                send_log(
+                    &tx,
+                    format!("ctx={ctx} fell back to pure CPU (ngl=0) — trying smaller ctx for GPU offload."),
+                );
+                if winning_ctx.is_none() {
+                    winning_ctx = Some(*ctx);
+                    best_for_ctx = Some(best);
+                }
+                continue;
+            }
             winning_ctx = Some(*ctx);
             best_for_ctx = Some(best);
             send_log(&tx, format!("LOCKED ctx={ctx} with stable max ngl={low_ok}."));
@@ -661,7 +694,11 @@ pub fn spawn_benchmark_job(
             if stop_flag.load(Ordering::Acquire) {
                 break;
             }
-            if fa == winner.flash_attn && kv == winner.kv_type && nb == winner.n_batch {
+            if fa == winner.flash_attn
+                && kv == winner.kv_type
+                && nb == winner.n_batch
+                && nub == winner.n_ubatch
+            {
                 continue; // already measured
             }
             let _ = tx.send(BenchmarkEvent::Progress {

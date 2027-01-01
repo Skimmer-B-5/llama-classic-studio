@@ -53,6 +53,7 @@ pub struct ChatUiState {
     pub visited_chat_scroll_ids: HashSet<String>,
     pub minimal_tinker_open: bool,
     pub minimal_sidebar_open: bool,
+    pub modal_blocks_typing: bool,
 }
 
 impl Default for ChatUiState {
@@ -101,6 +102,7 @@ impl Default for ChatUiState {
             visited_chat_scroll_ids: HashSet::new(),
             minimal_tinker_open: false,
             minimal_sidebar_open: true,
+            modal_blocks_typing: false,
         }
     }
 }
@@ -2540,6 +2542,7 @@ fn render_chat_composer(
                             ui.spacing_mut().item_spacing.x = inner_gap;
                             let composer_id = ui.make_persistent_id("chat_composer_input");
                             let can_autofocus = !ui.ctx().memory(|m| m.focused().is_some())
+                                && !state.modal_blocks_typing
                                 && state.editing_msg.is_none()
                                 && state.rewrite_target_msg_id.is_none();
                             if can_autofocus {
@@ -2739,8 +2742,8 @@ fn render_chat_composer(
                             [send_w, CTRL_H],
                             theme::p().accent_red,
                             Stroke::NONE,
-                            theme::p().text_on_accent,
-                            theme::p().text_on_accent,
+                            theme::p().text_on_danger,
+                            theme::p().text_on_danger,
                             btn_corner,
                         )
                         .clicked()
@@ -2786,7 +2789,15 @@ fn render_chat_composer(
                             )
                             .clicked()
                             {
-                                action = ChatAction::SendOrAppend;
+                                if state.input_text.trim().eq_ignore_ascii_case("/claude") {
+                                    state.input_text.clear();
+                                    action = ChatAction::ToggleClaudeEasterEgg;
+                                } else if state.input_text.trim().eq_ignore_ascii_case("/overlord") {
+                                    state.input_text.clear();
+                                    action = ChatAction::OpenOverlordEasterEgg;
+                                } else {
+                                    action = ChatAction::SendOrAppend;
+                                }
                             }
                         });
                     }
@@ -2909,11 +2920,7 @@ fn render_metrics_strip(ui: &mut Ui, chat: &ChatSession, state: &ChatUiState, co
 
 fn render_brand_lockup(ui: &mut Ui, avail_w: f32, logo_px: f32, font_sz: f32) {
     let title_font = theme::display_font(font_sz);
-    let title_text = if theme::is_claude_theme() {
-        "Ollama"
-    } else {
-        "Orchord"
-    };
+    let title_text = "Orchord";
     let title_w = ui.fonts_mut(|f| {
         f.layout_no_wrap(title_text.to_owned(), title_font.clone(), theme::p().heading_fg)
             .size()
@@ -2925,11 +2932,7 @@ fn render_brand_lockup(ui: &mut Ui, avail_w: f32, logo_px: f32, font_sz: f32) {
     ui.horizontal(|ui| {
         ui.add_space(side_pad);
         ui.spacing_mut().item_spacing.x = gap_px;
-        if theme::is_claude_theme() {
-            ui.add(icons::claude_fluffy_logo(logo_px));
-        } else {
-            ui.add(icons::orchord_logo(logo_px));
-        }
+        ui.add(icons::orchord_logo(logo_px));
         ui.label(
             RichText::new(title_text)
                 .font(title_font)
@@ -2950,7 +2953,7 @@ fn render_empty_chat_hints(ui: &mut Ui) {
         ui.add_space(mid_pad);
 
         ui.vertical_centered(|ui| {
-            ui.add(icons::claude_llama_mascot(84.0));
+            ui.add(icons::orchord_logo(76.0));
             ui.add_space(10.0);
             ui.label(
                 RichText::new("Prompt a local LLM in a multi-turn conversation")

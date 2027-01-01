@@ -233,20 +233,44 @@ impl StudioApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let idx = self.active_chat_index();
                             let lp = &self.chats[idx].load_params;
-                            let backend_ok =
-                                resolve_backend_exe(lp.backend_kind, &lp.custom_server_path)
-                                    .is_some();
-                            ui.label(
-                                RichText::new(format!(
+                            let (running_be, running_fa, running_kv) = {
+                                let g = self.server.lock();
+                                if g.status == ServerStatus::Ready || g.status == ServerStatus::Starting {
+                                    (
+                                        g.active_backend_label.clone(),
+                                        g.active_fa_label.clone(),
+                                        g.active_kv_label.clone(),
+                                    )
+                                } else {
+                                    (String::new(), String::new(), String::new())
+                                }
+                            };
+                            let status_line = if !running_be.is_empty() {
+                                format!(
+                                    "{running_be} active  •  FA: {running_fa}  •  KV: {running_kv}"
+                                )
+                            } else {
+                                let backend_ok =
+                                    resolve_backend_exe(lp.backend_kind, &lp.custom_server_path)
+                                        .is_some();
+                                let be_lbl = if lp.kv_cache_mode == KvCacheMode::HorizonKv {
+                                    "Vulkan HorizonKV (Rust)"
+                                } else {
+                                    lp.backend_kind.label()
+                                };
+                                format!(
                                     "{} {}  •  FA: {}  •  KV: {}/{}",
-                                    lp.backend_kind.label(),
+                                    be_lbl,
                                     if backend_ok { "ready" } else { "missing" },
                                     lp.flash_attn.as_cli(),
                                     lp.cache_type_k.as_cli(),
                                     lp.cache_type_v.as_cli()
-                                ))
-                                .size(11.0)
-                                .color(theme::p().text_muted),
+                                )
+                            };
+                            ui.label(
+                                RichText::new(status_line)
+                                    .size(11.0)
+                                    .color(theme::p().text_muted),
                             );
                         });
                     },
@@ -302,13 +326,9 @@ impl StudioApp {
 
                 ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
                     ui.label(
-                        RichText::new(if theme::is_classic_theme() {
-                            "0.2.28"
-                        } else {
-                            env!("CARGO_PKG_VERSION")
-                        })
-                        .font(theme::stats_font(10.5))
-                        .color(theme::p().text_muted),
+                        RichText::new(env!("CARGO_PKG_VERSION"))
+                            .font(theme::stats_font(10.5))
+                            .color(theme::p().text_muted),
                     );
                 });
             });
@@ -1170,13 +1190,22 @@ impl StudioApp {
                     });
             }
             NavTab::Her => {
+                let fill = if self.prefs.theme == AppTheme::OrchordMidnightBlue {
+                    Color32::TRANSPARENT
+                } else {
+                    theme::p().bg_main
+                };
                 egui::CentralPanel::default()
                     .frame(
                         Frame::new()
-                            .fill(theme::p().bg_main)
+                            .fill(fill)
                             .inner_margin(egui::Margin::symmetric(16, 12)),
                     )
                     .show(ui, |ui| {
+                        theme::paint_workspace_gradient(ui);
+                        if tab_opacity < 0.999 {
+                            ui.multiply_opacity(tab_opacity);
+                        }
                         let host = self.prefs.server_host.clone();
                         let port = self.prefs.server_port;
                         let active_idx = self.active_chat_index();
@@ -1214,6 +1243,10 @@ impl StudioApp {
                             self.set_model_thinking_enabled(&think_key, new_think);
                         }
                     });
+                if self.her_state.pending_stop_main_server {
+                    self.her_state.pending_stop_main_server = false;
+                    self.server.lock().stop();
+                }
                 if let Some((lora_path, scale)) = self.her_state.pending_reload_lora.take() {
                     self.reload_active_model_with_lora(lora_path, scale);
                 }
@@ -1239,9 +1272,18 @@ impl StudioApp {
                 }
             }
             NavTab::MobileRemote => {
+                let fill = if self.prefs.theme == AppTheme::OrchordMidnightBlue {
+                    Color32::TRANSPARENT
+                } else {
+                    theme::p().bg_main
+                };
                 egui::CentralPanel::default()
-                    .frame(Frame::new().fill(theme::p().bg_main).inner_margin(24.0))
+                    .frame(Frame::new().fill(fill).inner_margin(24.0))
                     .show(ui, |ui| {
+                        theme::paint_workspace_gradient(ui);
+                        if tab_opacity < 0.999 {
+                            ui.multiply_opacity(tab_opacity);
+                        }
                         self.render_mobile_remote_setup(ui);
                     });
             }
@@ -1384,7 +1426,7 @@ impl StudioApp {
 
                         if let Some(pub_u) = self.remote.public_url.lock().clone() {
                             ui.add_space(10.0);
-                            let full_pub = format!("{pub_u}/?token={}", self.remote.token);
+                            let full_pub = format!("{pub_u}/#token={}", self.remote.token);
                             ui.label(RichText::new("Public Internet Link (ngrok HTTPS):").font(theme::stats_font(11.0)).color(p.accent_green));
                             ui.horizontal_wrapped(|ui| {
                                 ui.add(egui::Label::new(RichText::new(&full_pub).font(theme::stats_font(11.5)).color(p.accent_green)).wrap());

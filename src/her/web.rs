@@ -651,6 +651,63 @@ fn derive_short_scholar_query(title_or_slug: &str) -> String {
     words.join(" ")
 }
 
+fn safe_floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// Rejects non-HTTP(S) schemes and loopback / link-local / RFC1918 private hosts (SSRF guard).
+pub fn validate_public_http_url(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .ok_or_else(|| "Blocked non-HTTP(S) URL scheme".to_string())?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(b) = host_port.strip_prefix('[') {
+        b.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host == "0.0.0.0"
+        || host == "::"
+        || host == "::1"
+    {
+        return Err(format!("Blocked local/internal SSRF target: {host}"));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let is_private = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_multicast()
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+        if is_private {
+            return Err(format!("Blocked private/internal IP target: {ip}"));
+        }
+    }
+    Ok(())
+}
+
 fn parse_ddg(html: &str, max_hits: usize) -> Vec<SearchResult> {
     let mut results = Vec::new();
     let low = html.to_ascii_lowercase();
@@ -674,7 +731,7 @@ fn parse_ddg(html: &str, max_hits: usize) -> Vec<SearchResult> {
         pos = inner_start + close_rel + 4;
 
         let mut snippet = String::new();
-        let scan_end = (pos + 1600).min(html.len());
+        let scan_end = safe_floor_char_boundary(&low, pos + 1600);
         if let Some(srel) = low[pos..scan_end].find("result__snippet")
             && let Some(gt) = html[pos + srel..].find('>')
         {
@@ -683,7 +740,7 @@ fn parse_ddg(html: &str, max_hits: usize) -> Vec<SearchResult> {
                 .find("</a")
                 .or_else(|| low[s_start..].find("</div"))
                 .map(|d| s_start + d)
-                .unwrap_or((s_start + 300).min(html.len()));
+                .unwrap_or_else(|| safe_floor_char_boundary(html, s_start + 300));
             snippet = collapse_ws(&strip_tags(&html[s_start..s_end]));
         }
 
@@ -716,7 +773,7 @@ fn parse_ddg_lite(html: &str, max_hits: usize) -> Vec<SearchResult> {
         pos = inner_start + close_rel + 4;
 
         let mut snippet = String::new();
-        let scan_end = (pos + 1400).min(html.len());
+        let scan_end = safe_floor_char_boundary(&low, pos + 1400);
         if let Some(srel) = low[pos..scan_end].find("result-snippet")
             && let Some(sgt) = html[pos + srel..].find('>')
         {
@@ -724,7 +781,7 @@ fn parse_ddg_lite(html: &str, max_hits: usize) -> Vec<SearchResult> {
             let s_end = low[s_start..]
                 .find("</td>")
                 .map(|d| s_start + d)
-                .unwrap_or((s_start + 300).min(html.len()));
+                .unwrap_or_else(|| safe_floor_char_boundary(html, s_start + 300));
             snippet = collapse_ws(&strip_tags(&html[s_start..s_end]));
         }
         if !url.is_empty() && !title.is_empty() {
@@ -1128,6 +1185,7 @@ async fn fallback_resolve_blocked_or_thin_url(
 /// Fetches a URL cleanly: handles PDF safely, extracts HTML+citation metadata,
 /// and resolves HTTP 403/401/429/paywalls/thin pages via DOI + OpenAlex + Crossref + search.
 pub async fn fetch_clean_excerpt(client: &Client, url: &str) -> Result<CleanPageExcerpt, String> {
+    validate_public_http_url(url)?;
     let resp = match client.get(url).send().await {
         Ok(r) => r,
         Err(e) => {
@@ -1735,5 +1793,16 @@ mod tests {
         let (h_off, l_off) = build_ddg_search_urls("real person biography", false);
         assert!(!h_off.contains("kp=-2"));
         assert!(!l_off.contains("kp=-2"));
+    }
+
+    #[test]
+    fn ssrf_validator_blocks_loopback_private_metadata_and_file_urls() {
+        assert!(validate_public_http_url("http://127.0.0.1:8787/api/state").is_err());
+        assert!(validate_public_http_url("http://localhost:8080/health").is_err());
+        assert!(validate_public_http_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_public_http_url("http://192.168.1.1/admin").is_err());
+        assert!(validate_public_http_url("http://10.0.0.5/").is_err());
+        assert!(validate_public_http_url("file:///C:/Windows/System32/drivers/etc/hosts").is_err());
+        assert!(validate_public_http_url("https://example.com/article").is_ok());
     }
 }

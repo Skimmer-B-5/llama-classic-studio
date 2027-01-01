@@ -263,9 +263,13 @@ pub fn execute_sandboxed_python_sync(
     timeout_secs: u64,
 ) -> Result<SynthRunOutput, String> {
     validate_python_code_static(code)?;
-    std::fs::create_dir_all(scratch_dir)
-        .map_err(|e| format!("Failed creating scratch sandbox dir: {e}"))?;
+    let _ = (scratch_dir, timeout_secs);
+    return Err(
+        "Local Python AST sandbox execution is disabled for security (host CPython AST blocklists are bypassable without an OS AppContainer/Job sandbox)."
+            .to_string(),
+    );
 
+    #[allow(unreachable_code)]
     let py_bin = find_python_binary()?;
 
     // Defense-in-depth Python AST wrapper executed as first pass before running script body.
@@ -625,30 +629,18 @@ mod tests {
         assert!(validate_python_code_static("open('../../secret.txt', 'r')").is_err());
         assert!(validate_python_code_static("import math\nimport json\nprint(json.dumps({'v': round(math.sqrt(144), 2)}))").is_ok());
 
-        if find_python_binary().is_ok() {
-            let dir = std::env::temp_dir().join(format!(
-                "orchord_synth_test_{}_{}",
-                std::process::id(),
-                now_unix_secs()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            let res = execute_sandboxed_python_sync(
-                &dir,
-                "import math, json\nprint(json.dumps({'ans': int(math.sqrt(144))}))",
-                8,
-            )
-            .expect("safe math script should execute cleanly in scratch");
-            assert_eq!(res.exit_code, 0);
-            assert!(res.stdout.contains("\"ans\": 12"));
-
-            // Also confirm Python runtime AST wrapper rejects obfuscated eval/import if static missed any
-            let runtime_rej = execute_sandboxed_python_sync(
-                &dir,
-                "x = open('../escape.txt', 'r')",
-                8,
-            );
-            assert!(runtime_rej.is_err());
-            let _ = std::fs::remove_dir_all(&dir);
-        }
+        // Host CPython execution is quarantined for security until an OS AppContainer/Job sandbox is wired
+        let dir = std::env::temp_dir().join(format!(
+            "orchord_synth_test_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let res = execute_sandboxed_python_sync(
+            &dir,
+            "import math, json\nprint(json.dumps({'ans': int(math.sqrt(144))}))",
+            8,
+        );
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("disabled for security"));
     }
 }

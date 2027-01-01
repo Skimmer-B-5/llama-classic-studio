@@ -971,11 +971,11 @@ pub fn render_message_body_styled(
         OutputRenderMode::Markdown => {
             let elements = parse_markdown_cached(text, max_w, rtl, prefer_serif);
             let total = elements.len();
-            for (idx, el) in elements.into_iter().enumerate() {
+            for (idx, el) in elements.iter().enumerate() {
                 let has_next = idx + 1 < total;
                 match el {
                     MdElement::Prose(prose) => {
-                        render_prose_block(ui, prose);
+                        render_prose_block(ui, prose.clone());
                         if has_next {
                             ui.add_space(para_gap);
                         }
@@ -983,8 +983,8 @@ pub fn render_message_body_styled(
                     MdElement::Code { lang, code } => {
                         render_code_block(
                             ui,
-                            &lang,
-                            &code,
+                            lang,
+                            code,
                             max_w,
                             &format!("{id_salt}_code_{idx}"),
                         );
@@ -993,7 +993,7 @@ pub fn render_message_body_styled(
                         }
                     }
                     MdElement::Metadata(yaml) => {
-                        render_metadata_block(ui, &yaml, max_w);
+                        render_metadata_block(ui, yaml, max_w);
                         if has_next {
                             ui.add_space(para_gap);
                         }
@@ -1001,8 +1001,8 @@ pub fn render_message_body_styled(
                     MdElement::Table { headers, rows } => {
                         render_table_block(
                             ui,
-                            headers,
-                            rows,
+                            headers.clone(),
+                            rows.clone(),
                             max_w,
                             &format!("{id_salt}_tbl_{idx}"),
                         );
@@ -1034,14 +1034,15 @@ fn parse_markdown_cached(
     max_width: f32,
     rtl: bool,
     prefer_serif: bool,
-) -> Vec<MdElement> {
+) -> std::sync::Arc<Vec<MdElement>> {
     use std::cell::RefCell;
     use std::collections::{HashMap, VecDeque};
     use std::hash::{Hash, Hasher};
+    use std::sync::Arc;
 
-    const MAX_ENTRIES: usize = 96;
+    const MAX_ENTRIES: usize = 512;
     struct CacheState {
-        map: HashMap<u64, (String, u32, u8, u32, u32, bool, bool, Vec<MdElement>)>,
+        map: HashMap<u64, (String, u32, u8, u32, u32, bool, bool, Arc<Vec<MdElement>>)>,
         order: VecDeque<u64>,
     }
     thread_local! {
@@ -1077,7 +1078,7 @@ fn parse_markdown_cached(
                 && entry.5 == rtl
                 && entry.6 == prefer_serif
             {
-                Some(entry.7.clone())
+                Some(Arc::clone(&entry.7))
             } else {
                 None
             }
@@ -1087,7 +1088,7 @@ fn parse_markdown_cached(
         return hit;
     }
 
-    let parsed = parse_markdown_elements_styled(text, max_width, rtl, prefer_serif);
+    let parsed = Arc::new(parse_markdown_elements_styled(text, max_width, rtl, prefer_serif));
     MD_CACHE.with(|cell| {
         let mut state = cell.borrow_mut();
         if state.map.len() >= MAX_ENTRIES
@@ -1106,7 +1107,7 @@ fn parse_markdown_cached(
                 lh_bits,
                 rtl,
                 prefer_serif,
-                parsed.clone(),
+                Arc::clone(&parsed),
             ),
         );
     });

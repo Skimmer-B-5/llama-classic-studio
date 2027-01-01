@@ -655,8 +655,18 @@ pub async fn ask_model_and_forge_persona_live(
     let web_client = web::build_client();
     let pre_hits = if !name_trim.is_empty() {
         on_think(&format!("Pre-grounding live web sources for '{name_trim}'...\n"));
-        let hits = web::search_web(&web_client, name_trim, 3).await.unwrap_or_default();
-        on_think(&format!("Found {} pre-grounding link(s).\n", hits.len()));
+        let raw_hits = web::search_web(&web_client, name_trim, 4).await.unwrap_or_default();
+        let hits: Vec<_> = raw_hits
+            .into_iter()
+            .filter(|h| {
+                crate::her::footprint::passes_world_event_cutoff(
+                    &format!("{} {}", h.title, h.snippet),
+                    req.anchor_year,
+                )
+            })
+            .take(3)
+            .collect();
+        on_think(&format!("Found {} era-safe pre-grounding link(s).\n", hits.len()));
         hits
     } else {
         Vec::new()
@@ -665,11 +675,12 @@ pub async fn ask_model_and_forge_persona_live(
     let grounding_block = if pre_hits.is_empty() {
         String::from("(offline or original character — rely on model intuition + features)")
     } else {
-        pre_hits
+        let joined = pre_hits
             .iter()
             .map(|h| format!("- {} ({}): {}", h.title, h.url, h.snippet))
             .collect::<Vec<_>>()
-            .join("\n")
+            .join("\n");
+        web::wrap_untrusted_web_data("forge_preground", &joined)
     };
 
     let hindsight_block = crate::her::footprint::build_hindsight_character_prompt(

@@ -109,17 +109,18 @@ impl VirtualPc {
         }
         let full = root.join(&normalized);
         let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        if full.exists() {
-            let full_canon = std::fs::canonicalize(&full).map_err(|e| e.to_string())?;
-            if !full_canon.starts_with(&root_canon) {
-                return Err(format!("Symlink escape rejected: '{rel}'"));
-            }
-        } else if let Some(parent) = full.parent()
-            && parent.exists()
-        {
-            let p_canon = std::fs::canonicalize(parent).map_err(|e| e.to_string())?;
-            if !p_canon.starts_with(&root_canon) {
-                return Err(format!("Parent escape rejected: '{rel}'"));
+        // Walk up ancestors until the first existing directory to prevent multi-level symlink escape!
+        let mut probe = full.as_path();
+        while !probe.exists() {
+            let Some(parent) = probe.parent() else {
+                break;
+            };
+            probe = parent;
+        }
+        if probe.exists() {
+            let probe_canon = std::fs::canonicalize(probe).map_err(|e| e.to_string())?;
+            if !probe_canon.starts_with(&root_canon) {
+                return Err(format!("Symlink/ancestor escape rejected: '{rel}'"));
             }
         }
         Ok(full)
@@ -210,12 +211,16 @@ pub fn validate_vpc_python_code(code: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Executes a validated Python script strictly inside `virtual_pc/` with 10s timeout & 64 KB output cap.
+/// Quarantined: host Python execution without an OS AppContainer/Job sandbox is disabled.
 pub fn run_vpc_python_script(vpc_root: &Path, rel_path: &str) -> Result<(i32, String, String), String> {
     let full = VirtualPc::resolve_jailed_path(vpc_root, rel_path)?;
     let code = std::fs::read_to_string(&full).map_err(|e| format!("Read script failed: {e}"))?;
     validate_vpc_python_code(&code)?;
+    Err("Virtual PC host Python execution is disabled for security (requires OS-level sandboxing).".to_string())
+}
 
+#[allow(dead_code)]
+fn _unused_vpc_python_runner_placeholder(vpc_root: &Path, full: &Path) -> Result<(i32, String, String), String> {
     let py = tools::preferred_python_command();
     let mut cmd = Command::new(&py);
     cmd.arg(&full)
@@ -736,16 +741,42 @@ impl Drop for PlaygroundWorldServer {
     }
 }
 
+/// Safely opens a local file or `http(s)://` URL WITHOUT passing through `cmd.exe /C start`
+/// (prevents Windows shell metacharacter injection on `&`, `|`, `^`, `%VAR%`).
 pub fn open_world_in_browser(url: &str) {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return;
+    }
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", "", url]).creation_flags(CREATE_NO_WINDOW);
-        let _ = cmd.spawn();
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: isize,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            ShellExecuteW(
+                0,
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            );
+        }
     }
     #[cfg(not(windows))]
     {
-        let _ = Command::new("xdg-open").arg(url).spawn();
+        let _ = Command::new("xdg-open").arg(trimmed).spawn();
     }
 }
 
