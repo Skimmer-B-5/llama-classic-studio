@@ -2,7 +2,8 @@
 //!
 //! Built following Material Design 3 tonal surface hierarchy (no glass/glow/gradient clutter)
 //! and inspired by the user's decluttered Orchord chat mockup. Leaves the Classic UI 100%
-//! untouched and surfaces only controls that genuinely need tinkering.
+//! untouched and surfaces only controls that genuinely need tinkering (KV Engine & Depth live
+//! inside the Quick Tinker menu, never slapped above the composer).
 
 use crate::icons::{self, Icon};
 use crate::markdown::render_message_body_styled;
@@ -62,6 +63,7 @@ pub fn render_minimal_material_chat(
         .get(active_idx)
         .map(|c| c.id.clone())
         .unwrap_or_default();
+    let _ = summaries; // Keep sidebar strictly names-only without summary tags
 
     // 1. Left Decluttered Material 3 Sidebar (collapsible)
     if state.minimal_sidebar_open {
@@ -71,9 +73,12 @@ pub fn render_minimal_material_chat(
             .frame(
                 Frame::new()
                     .fill(M3_SURFACE)
+                    .stroke(Stroke::new(1.0, M3_OUTLINE_VAR.gamma_multiply(0.45)))
                     .inner_margin(Margin::symmetric(12, 12)),
             )
             .show(ui, |ui| {
+                let sb_w = ui.available_width();
+
                 // Dominant top CTA: "+ New chat" (M3 Primary Container pill)
                 let new_btn = egui::Button::new(
                     RichText::new("+  New chat")
@@ -84,14 +89,11 @@ pub fn render_minimal_material_chat(
                 .fill(M3_PRIMARY_CONTAINER)
                 .stroke(Stroke::NONE)
                 .corner_radius(16.0);
-                if ui
-                    .add_sized([ui.available_width(), 44.0], new_btn)
-                    .clicked()
-                {
+                if ui.add_sized([sb_w, 42.0], new_btn).clicked() {
                     out = MinimalAction::Chat(ChatAction::NewChat);
                 }
 
-                ui.add_space(12.0);
+                ui.add_space(10.0);
 
                 // Quiet navigation rows: Search, New folder, More
                 let nav_row = |ui: &mut Ui, icon: Icon, label: &str| -> egui::Response {
@@ -101,7 +103,7 @@ pub fn render_minimal_material_chat(
                         label,
                         15.0,
                         13.0,
-                        [ui.available_width(), 34.0],
+                        [sb_w, 32.0],
                         Color32::TRANSPARENT,
                         Stroke::NONE,
                         M3_ON_SURFACE,
@@ -125,11 +127,10 @@ pub fn render_minimal_material_chat(
                     ));
                 }
 
-                // "... More" menu for all other Orchord sections & switching back to Classic UI
                 let more_resp = nav_row(ui, Icon::Tune, "More")
                     .on_hover_text("Open Her, Mobile Remote, My Models, Settings, or Classic UI");
                 egui::Popup::menu(&more_resp)
-                    .width(210.0)
+                    .width(214.0)
                     .gap(4.0)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .frame(
@@ -186,43 +187,64 @@ pub fn render_minimal_material_chat(
                     });
 
                 ui.add_space(10.0);
-                ui.label(
-                    RichText::new("Chats")
-                        .size(11.5)
-                        .color(M3_ON_SURFACE_VAR),
-                );
+                ui.label(RichText::new("Chats").size(11.5).color(M3_ON_SURFACE_VAR));
                 ui.add_space(6.0);
 
-                // Reserve bottom height for "Model downloads" CTA pill
+                // Reserve exact bottom height for "Model downloads" CTA pill
                 let list_h = (ui.available_height() - 56.0).max(80.0);
                 ScrollArea::vertical()
                     .id_salt("minimal_m3_chats_list")
                     .max_height(list_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        // Folders first
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        let inner_w = ui.available_width();
+
+                        // Folders first (clean chevron + truncated folder name + right-aligned count)
                         for folder in story_folders {
                             let count = chats
                                 .iter()
                                 .filter(|c| c.story_folder_id.as_deref() == Some(folder.id.as_str()))
                                 .count();
-                            let f_lbl = format!("{}  {}", folder.name, count);
-                            if ui
-                                .add_sized(
-                                    [ui.available_width(), 30.0],
-                                    egui::Button::new(
-                                        RichText::new(f_lbl)
-                                            .size(12.0)
+                            let f_resp = ui.allocate_ui_with_layout(
+                                vec2(inner_w, 28.0),
+                                Layout::right_to_left(Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{count}"))
+                                            .size(11.0)
                                             .color(M3_ON_SURFACE_VAR),
+                                    );
+                                    ui.add_space(6.0);
+                                    let left_w = ui.available_width().max(40.0);
+                                    ui.allocate_ui_with_layout(
+                                        vec2(left_w, 26.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.set_max_width(left_w);
+                                            ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                                            let chev = if folder.collapsed {
+                                                Icon::ChevronRight
+                                            } else {
+                                                Icon::ChevronDown
+                                            };
+                                            ui.add(icons::svg_image(chev, 13.0, M3_ON_SURFACE_VAR));
+                                            ui.add_space(4.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&folder.name)
+                                                        .size(12.0)
+                                                        .color(M3_ON_SURFACE_VAR),
+                                                )
+                                                .truncate()
+                                                .sense(egui::Sense::click()),
+                                            )
+                                        },
                                     )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE)
-                                    .corner_radius(10.0)
-                                    .truncate(),
-                                )
-                                .clicked()
-                            {
+                                    .inner
+                                },
+                            );
+                            if f_resp.inner.clicked() {
                                 out = MinimalAction::Chat(ChatAction::ToggleStoryFolder(
                                     folder.id.clone(),
                                 ));
@@ -231,12 +253,7 @@ pub fn render_minimal_material_chat(
                                 for c in chats.iter().filter(|c| {
                                     c.story_folder_id.as_deref() == Some(folder.id.as_str())
                                 }) {
-                                    if render_minimal_chat_row(
-                                        ui,
-                                        c,
-                                        c.id == active_chat_id,
-                                        summaries,
-                                    ) {
+                                    if render_minimal_chat_row(ui, c, c.id == active_chat_id, true) {
                                         out = MinimalAction::Chat(ChatAction::SelectChat(
                                             c.id.clone(),
                                         ));
@@ -245,9 +262,9 @@ pub fn render_minimal_material_chat(
                             }
                         }
 
-                        // Ungrouped chats
+                        // Ungrouped chats (names only — no Branch/Summary tags)
                         for c in chats.iter().filter(|c| c.story_folder_id.is_none()) {
-                            if render_minimal_chat_row(ui, c, c.id == active_chat_id, summaries) {
+                            if render_minimal_chat_row(ui, c, c.id == active_chat_id, false) {
                                 out = MinimalAction::Chat(ChatAction::SelectChat(c.id.clone()));
                             }
                         }
@@ -264,7 +281,7 @@ pub fn render_minimal_material_chat(
                     .stroke(Stroke::NONE)
                     .corner_radius(16.0);
                     if ui
-                        .add_sized([ui.available_width(), 42.0], dl_btn)
+                        .add_sized([sb_w, 42.0], dl_btn)
                         .on_hover_text("Browse Hugging Face GGUF models & active downloads")
                         .clicked()
                     {
@@ -274,7 +291,7 @@ pub fn render_minimal_material_chat(
             });
     }
 
-    // 2. Collapsible Right-Side "Quick-Tinker" Drawer (closed by default; ONLY essential knobs!)
+    // 2. Collapsible Right-Side "Quick Tinker" Drawer (closed by default; KV Engine & Depth live here)
     if state.minimal_tinker_open
         && let Some(chat) = chats.get_mut(active_idx)
     {
@@ -549,146 +566,147 @@ pub fn render_minimal_material_chat(
 
     // 3. Central Decluttered Canvas (Quiet Header + Rounded Reading Card + Floating M3 Composer)
     egui::CentralPanel::default()
-        .frame(Frame::new().fill(M3_SURFACE).inner_margin(Margin::symmetric(14, 10)))
+        .frame(Frame::new().fill(M3_SURFACE).inner_margin(Margin::symmetric(16, 10)))
         .show(ui, |ui| {
             let Some(chat) = chats.get_mut(active_idx) else {
                 return;
             };
+            let full_w = ui.available_width().max(320.0);
 
-            // Quiet Top Header Bar
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                if icons::subtle_icon_button(
-                    ui,
-                    Icon::DockLeft,
-                    16.0,
-                    M3_ON_SURFACE_VAR,
-                    "Toggle chats sidebar",
-                )
-                .clicked()
-                {
-                    state.minimal_sidebar_open = !state.minimal_sidebar_open;
-                }
-
-                // Loaded status dot + clean model selector
-                let dot_col = match srv_status {
-                    ServerStatus::Ready => M3_OK_DOT,
-                    ServerStatus::Starting => theme::p().accent_amber,
-                    ServerStatus::Error => theme::p().accent_red,
-                    ServerStatus::Stopped => M3_ON_SURFACE_VAR,
-                };
-                let (dot_r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), egui::Sense::hover());
-                ui.painter().circle_filled(dot_r.center(), 4.5, dot_col);
-
-                let model_lbl = if loaded_name.is_empty() {
-                    "Select a model".to_string()
-                } else {
-                    compact_model_badge_name(loaded_name)
-                };
-                egui::ComboBox::from_id_salt("minimal_m3_model_picker")
-                    .selected_text(RichText::new(model_lbl).size(13.5).strong().color(M3_ON_SURFACE))
-                    .width(230.0)
-                    .show_ui(ui, |ui| {
-                        for m in local_models.iter().filter(|m| !m.is_mmproj && !m.is_embedding) {
-                            let sel = m.path == loaded_path;
-                            if ui
-                                .selectable_label(sel, compact_model_badge_name(&m.display_name))
-                                .on_hover_text(&m.display_name)
-                                .clicked()
-                            {
-                                out = MinimalAction::LoadModel(m.clone());
-                            }
-                        }
-                    });
-
-                if !loaded_path.is_empty()
-                    && icons::subtle_icon_button(
-                        ui,
-                        Icon::Eject,
-                        15.0,
-                        M3_ON_SURFACE_VAR,
-                        "Unload model & clear HKV session cache",
-                    )
-                    .clicked()
-                {
-                    out = MinimalAction::UnloadModel;
-                }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
+            // Quiet Top Header Bar (exact single-row alignment)
+            ui.allocate_ui_with_layout(
+                vec2(full_w, 34.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
                     if icons::subtle_icon_button(
                         ui,
-                        Icon::Settings,
+                        Icon::DockLeft,
                         16.0,
-                        if state.minimal_tinker_open {
-                            M3_PRIMARY_CONTAINER
-                        } else {
-                            M3_ON_SURFACE_VAR
-                        },
-                        "Quick Tinker (KV Engine, Depth, Essentials)",
-                    )
-                    .clicked()
-                    {
-                        state.minimal_tinker_open = !state.minimal_tinker_open;
-                    }
-                    if icons::subtle_icon_button(
-                        ui,
-                        Icon::Home,
-                        15.5,
                         M3_ON_SURFACE_VAR,
-                        "Switch to Classic Studio UI",
+                        "Toggle chats sidebar",
                     )
                     .clicked()
                     {
-                        out = MinimalAction::SwitchToClassicUi;
+                        state.minimal_sidebar_open = !state.minimal_sidebar_open;
                     }
-                    if icons::subtle_icon_button(
-                        ui,
-                        Icon::Stats,
-                        15.5,
-                        M3_ON_SURFACE_VAR,
-                        "Usage & Stats",
-                    )
-                    .clicked()
-                    {
-                        out = MinimalAction::Navigate(NavTab::Stats);
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Summary")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(M3_ON_SURFACE),
-                            )
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE),
+
+                    let dot_col = match srv_status {
+                        ServerStatus::Ready => M3_OK_DOT,
+                        ServerStatus::Starting => theme::p().accent_amber,
+                        ServerStatus::Error => theme::p().accent_red,
+                        ServerStatus::Stopped => M3_ON_SURFACE_VAR,
+                    };
+                    let (dot_r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot_r.center(), 4.5, dot_col);
+
+                    let model_lbl = if loaded_name.is_empty() {
+                        "Select a model".to_string()
+                    } else {
+                        compact_model_badge_name(loaded_name)
+                    };
+                    egui::ComboBox::from_id_salt("minimal_m3_model_picker")
+                        .selected_text(RichText::new(model_lbl).size(13.5).strong().color(M3_ON_SURFACE))
+                        .width(230.0)
+                        .show_ui(ui, |ui| {
+                            for m in local_models.iter().filter(|m| !m.is_mmproj && !m.is_embedding) {
+                                let sel = m.path == loaded_path;
+                                if ui
+                                    .selectable_label(sel, compact_model_badge_name(&m.display_name))
+                                    .on_hover_text(&m.display_name)
+                                    .clicked()
+                                {
+                                    out = MinimalAction::LoadModel(m.clone());
+                                }
+                            }
+                        });
+
+                    if !loaded_path.is_empty()
+                        && icons::subtle_icon_button(
+                            ui,
+                            Icon::Eject,
+                            15.0,
+                            M3_ON_SURFACE_VAR,
+                            "Unload model & clear HKV session cache",
                         )
-                        .on_hover_text("Summarize this conversation")
                         .clicked()
                     {
-                        out = MinimalAction::Chat(ChatAction::OpenSummarizeModal);
+                        out = MinimalAction::UnloadModel;
                     }
-                });
-            });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if icons::subtle_icon_button(
+                            ui,
+                            Icon::Settings,
+                            16.0,
+                            if state.minimal_tinker_open {
+                                M3_PRIMARY_CONTAINER
+                            } else {
+                                M3_ON_SURFACE_VAR
+                            },
+                            "Quick Tinker (KV Engine, Response Depth, Essentials)",
+                        )
+                        .clicked()
+                        {
+                            state.minimal_tinker_open = !state.minimal_tinker_open;
+                        }
+                        if icons::subtle_icon_button(
+                            ui,
+                            Icon::Home,
+                            15.5,
+                            M3_ON_SURFACE_VAR,
+                            "Switch to Classic Studio UI",
+                        )
+                        .clicked()
+                        {
+                            out = MinimalAction::SwitchToClassicUi;
+                        }
+                        if icons::subtle_icon_button(
+                            ui,
+                            Icon::Stats,
+                            15.5,
+                            M3_ON_SURFACE_VAR,
+                            "Usage & Stats",
+                        )
+                        .clicked()
+                        {
+                            out = MinimalAction::Navigate(NavTab::Stats);
+                        }
+                        // Paper icon for Summary (no yellow button)
+                        if icons::subtle_icon_button(
+                            ui,
+                            Icon::Description,
+                            16.0,
+                            M3_ON_SURFACE_VAR,
+                            "Summarize conversation",
+                        )
+                        .clicked()
+                        {
+                            out = MinimalAction::Chat(ChatAction::OpenSummarizeModal);
+                        }
+                    });
+                },
+            );
 
             ui.add_space(10.0);
 
-            // Floating M3 Composer + quiet telemetry footer anchored at bottom
-            let full_w = ui.available_width();
-            let col_w = (full_w - 48.0).clamp(320.0, 680.0);
+            // Exact symmetric vertical + horizontal math so canvas, composer, and footer NEVER clip or misalign
+            let col_w = (full_w - 64.0).clamp(320.0, 720.0);
             let col_pad = ((full_w - col_w) * 0.5).max(0.0);
-            let composer_h = 148.0;
-            let canvas_h = (ui.available_height() - composer_h).max(160.0);
+            let rewrite_reserve = if state.rewrite_target_msg_id.is_some() { 50.0 } else { 0.0 };
+            let composer_and_footer_h = 160.0 + rewrite_reserve;
+            let canvas_outer_h = (ui.available_height() - composer_and_footer_h).max(160.0);
+            let canvas_inner_h = (canvas_outer_h - 32.0).max(120.0);
 
-            // Rounded M3 Reading Canvas (#18171D, 20px radius, zero outline clutter)
+            // Rounded M3 Reading Canvas (#18171D, 20px radius)
             Frame::new()
                 .fill(M3_SURFACE_LOW)
                 .corner_radius(20.0)
-                .inner_margin(Margin::symmetric(0, 18))
+                .inner_margin(Margin::symmetric(0, 16))
                 .show(ui, |ui| {
-                    ui.set_min_size(vec2(full_w, canvas_h));
-                    ui.set_max_size(vec2(full_w, canvas_h));
+                    ui.set_min_size(vec2(full_w, canvas_inner_h));
+                    ui.set_max_size(vec2(full_w, canvas_inner_h));
 
                     ScrollArea::vertical()
                         .id_salt(("minimal_chat_scroll", chat.id.as_str()))
@@ -697,7 +715,7 @@ pub fn render_minimal_material_chat(
                         .show(ui, |ui| {
                             ui.set_width(full_w);
                             if chat.messages.is_empty() {
-                                ui.add_space((canvas_h * 0.34).max(32.0));
+                                ui.add_space((canvas_inner_h * 0.34).max(32.0));
                                 ui.vertical_centered(|ui| {
                                     ui.label(
                                         RichText::new("Orchord")
@@ -707,7 +725,7 @@ pub fn render_minimal_material_chat(
                                     ui.add_space(6.0);
                                     ui.label(
                                         RichText::new(
-                                            "Decluttered Material 3 chat · Only what needs tinkering.",
+                                            "Decluttered Material 3 chat · Open Quick Tinker for Depth & KV controls.",
                                         )
                                         .size(13.0)
                                         .color(M3_ON_SURFACE_VAR),
@@ -720,154 +738,179 @@ pub fn render_minimal_material_chat(
                                     let is_last = idx + 1 == total;
                                     let Some(ver) = msg.current() else { continue };
                                     ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 0.0;
                                         ui.add_space(col_pad);
-                                        ui.allocate_ui(vec2(col_w, 0.0), |ui| {
-                                            ui.set_max_width(col_w);
-                                            let is_editing = state
-                                                .editing_msg
-                                                .as_ref()
-                                                .is_some_and(|(id, _)| *id == msg.id);
+                                        ui.allocate_ui_with_layout(
+                                            vec2(col_w, 0.0),
+                                            Layout::top_down(Align::LEFT),
+                                            |ui| {
+                                                ui.set_width(col_w);
+                                                ui.set_max_width(col_w);
+                                                let is_editing = state
+                                                    .editing_msg
+                                                    .as_ref()
+                                                    .is_some_and(|(id, _)| *id == msg.id);
 
-                                            if is_editing {
-                                                let mut cancel_edit = false;
-                                                if let Some((_, ref mut buf)) = state.editing_msg {
-                                                    ui.add(
-                                                        TextEdit::multiline(buf)
-                                                            .desired_width(col_w)
-                                                            .desired_rows(4),
-                                                    );
-                                                    ui.horizontal(|ui| {
-                                                        if ui.button("Save").clicked() {
-                                                            edit_commit = Some((msg.id, buf.clone()));
-                                                        }
-                                                        if ui.button("Cancel").clicked() {
-                                                            cancel_edit = true;
-                                                        }
-                                                    });
-                                                }
-                                                if cancel_edit {
-                                                    state.editing_msg = None;
-                                                }
-                                            } else if msg.role == Role::User {
-                                                ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                                                    Frame::new()
-                                                        .fill(M3_SURFACE_HIGH)
-                                                        .corner_radius(18.0)
-                                                        .inner_margin(Margin::symmetric(16, 11))
-                                                        .show(ui, |ui| {
-                                                            ui.set_max_width((col_w * 0.82).max(200.0));
-                                                            ui.add(
-                                                                egui::Label::new(
-                                                                    RichText::new(&ver.content)
-                                                                        .size(15.0)
-                                                                        .color(M3_ON_SURFACE),
-                                                                )
-                                                                .wrap(),
-                                                            );
+                                                if is_editing {
+                                                    let mut cancel_edit = false;
+                                                    if let Some((_, ref mut buf)) = state.editing_msg {
+                                                        ui.add(
+                                                            TextEdit::multiline(buf)
+                                                                .desired_width(col_w)
+                                                                .desired_rows(4),
+                                                        );
+                                                        ui.add_space(4.0);
+                                                        ui.horizontal(|ui| {
+                                                            if ui.button("Save").clicked() {
+                                                                edit_commit = Some((msg.id, buf.clone()));
+                                                            }
+                                                            if ui.button("Cancel").clicked() {
+                                                                cancel_edit = true;
+                                                            }
                                                         });
-                                                });
-                                            } else {
-                                                let (combined_think, visible_body) =
-                                                    extract_think_blocks(&ver.content, ver.reasoning.as_deref());
-                                                if let Some(th) = combined_think {
-                                                    let key = (chat.id.clone(), msg.id);
-                                                    let collapsed = state.collapsed_thinks.contains(&key);
-                                                    if ui
-                                                        .add(
-                                                            egui::Button::new(
-                                                                RichText::new(if collapsed {
-                                                                    "▸ Thought process"
-                                                                } else {
-                                                                    "▾ Thought process"
-                                                                })
-                                                                .size(11.5)
-                                                                .color(M3_ON_SURFACE_VAR),
-                                                            )
-                                                            .fill(Color32::TRANSPARENT)
-                                                            .stroke(Stroke::NONE),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        if collapsed {
-                                                            state.collapsed_thinks.remove(&key);
-                                                        } else {
-                                                            state.collapsed_thinks.insert(key);
-                                                        }
                                                     }
-                                                    if !collapsed {
+                                                    if cancel_edit {
+                                                        state.editing_msg = None;
+                                                    }
+                                                } else if msg.role == Role::User {
+                                                    // Right-aligned bubble on the reading column, LEFT-aligned wrapped text inside!
+                                                    let max_bubble_w = (col_w * 0.78).max(200.0);
+                                                    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
                                                         Frame::new()
-                                                            .fill(M3_SURFACE_CONTAINER)
-                                                            .corner_radius(12.0)
-                                                            .inner_margin(10.0)
+                                                            .fill(M3_SURFACE_HIGH)
+                                                            .corner_radius(18.0)
+                                                            .inner_margin(Margin::symmetric(16, 11))
                                                             .show(ui, |ui| {
-                                                                ui.add(
-                                                                    egui::Label::new(
-                                                                        RichText::new(&th)
-                                                                            .size(12.5)
-                                                                            .italics()
-                                                                            .color(M3_ON_SURFACE_VAR),
-                                                                    )
-                                                                    .wrap(),
-                                                                );
+                                                                ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                                                                    ui.set_max_width(max_bubble_w - 32.0);
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            RichText::new(&ver.content)
+                                                                                .size(14.5)
+                                                                                .color(M3_ON_SURFACE),
+                                                                        )
+                                                                        .wrap()
+                                                                        .selectable(true),
+                                                                    );
+                                                                });
                                                             });
-                                                        ui.add_space(6.0);
+                                                    });
+                                                } else {
+                                                    let (combined_think, visible_body) =
+                                                        extract_think_blocks(&ver.content, ver.reasoning.as_deref());
+                                                    if let Some(th) = combined_think {
+                                                        let key = (chat.id.clone(), msg.id);
+                                                        let collapsed = state.collapsed_thinks.contains(&key);
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    RichText::new(if collapsed {
+                                                                        "▸ Thought process"
+                                                                    } else {
+                                                                        "▾ Thought process"
+                                                                    })
+                                                                    .size(11.5)
+                                                                    .color(M3_ON_SURFACE_VAR),
+                                                                )
+                                                                .fill(Color32::TRANSPARENT)
+                                                                .stroke(Stroke::NONE),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            if collapsed {
+                                                                state.collapsed_thinks.remove(&key);
+                                                            } else {
+                                                                state.collapsed_thinks.insert(key);
+                                                            }
+                                                        }
+                                                        if !collapsed {
+                                                            Frame::new()
+                                                                .fill(M3_SURFACE_CONTAINER)
+                                                                .corner_radius(12.0)
+                                                                .inner_margin(10.0)
+                                                                .show(ui, |ui| {
+                                                                    ui.set_max_width((col_w - 20.0).max(160.0));
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            RichText::new(&th)
+                                                                                .size(12.5)
+                                                                                .italics()
+                                                                                .color(M3_ON_SURFACE_VAR),
+                                                                        )
+                                                                        .wrap()
+                                                                        .selectable(true),
+                                                                    );
+                                                                });
+                                                            ui.add_space(6.0);
+                                                        }
+                                                    }
+                                                    let body_text = if visible_body.is_empty() && is_streaming && is_last {
+                                                        "..."
+                                                    } else {
+                                                        visible_body.as_str()
+                                                    };
+                                                    let body_id = format!("minimal_msg_{}_{}", chat.id, msg.id);
+                                                    ui.scope(|ui| {
+                                                        ui.set_width(col_w);
+                                                        ui.set_max_width(col_w);
+                                                        render_message_body_styled(
+                                                            ui,
+                                                            body_text,
+                                                            render_mode,
+                                                            chat.rtl,
+                                                            &body_id,
+                                                            true,
+                                                        );
+                                                    });
+
+                                                    // Quiet inline action bar on the latest assistant message
+                                                    if !is_streaming && is_last {
+                                                        ui.add_space(10.0);
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 12.0;
+                                                            let quiet_act = |ui: &mut Ui, icon: Icon, lbl: &str| {
+                                                                icons::icon_text_button(
+                                                                    ui,
+                                                                    icon,
+                                                                    lbl,
+                                                                    13.5,
+                                                                    12.0,
+                                                                    [0.0, 26.0],
+                                                                    Color32::TRANSPARENT,
+                                                                    Stroke::NONE,
+                                                                    M3_ON_SURFACE_VAR,
+                                                                    M3_ON_SURFACE_VAR,
+                                                                    8,
+                                                                )
+                                                            };
+                                                            if quiet_act(ui, Icon::Replay, "Regenerate").clicked() {
+                                                                out = MinimalAction::Chat(ChatAction::RegenerateFrom(msg.id));
+                                                            }
+                                                            if quiet_act(ui, Icon::Play, "Continue").clicked() {
+                                                                out = MinimalAction::Chat(ChatAction::ContinueLast);
+                                                            }
+                                                            if quiet_act(ui, Icon::Branch, "Branch").clicked() {
+                                                                out = MinimalAction::Chat(ChatAction::BranchFromMessage(msg.id));
+                                                            }
+                                                            if icons::subtle_icon_button(ui, Icon::Copy, 14.0, M3_ON_SURFACE_VAR, "Copy").clicked() {
+                                                                ui.ctx().copy_text(visible_body.clone());
+                                                            }
+                                                            if icons::subtle_icon_button(ui, Icon::Edit, 14.0, M3_ON_SURFACE_VAR, "Edit").clicked() {
+                                                                state.editing_msg = Some((msg.id, ver.content.clone()));
+                                                            }
+                                                            if icons::subtle_icon_button(ui, Icon::WandSparkles, 14.0, M3_ON_SURFACE_VAR, "Rewrite from prompt").clicked() {
+                                                                state.rewrite_target_msg_id = Some(msg.id);
+                                                                state.rewrite_instruction.clear();
+                                                                state.rewrite_preset = quick_rewrites.first().cloned();
+                                                            }
+                                                            if icons::subtle_icon_button(ui, Icon::Delete, 14.0, M3_ON_SURFACE_VAR, "Delete").clicked() {
+                                                                out = MinimalAction::Chat(ChatAction::DeleteMessage(msg.id));
+                                                            }
+                                                        });
                                                     }
                                                 }
-                                                let body_text = if visible_body.is_empty() && is_streaming && is_last {
-                                                    "..."
-                                                } else {
-                                                    visible_body.as_str()
-                                                };
-                                                let body_id = format!("minimal_msg_{}_{}", chat.id, msg.id);
-                                                render_message_body_styled(ui, body_text, render_mode, chat.rtl, &body_id, true);
-
-                                                // Quiet inline action bar matching mockup (Regenerate · Continue · Branch · icons)
-                                                if !is_streaming && is_last {
-                                                    ui.add_space(10.0);
-                                                    ui.horizontal(|ui| {
-                                                        ui.spacing_mut().item_spacing.x = 14.0;
-                                                        let quiet_act = |ui: &mut Ui, icon: Icon, lbl: &str| {
-                                                            icons::icon_text_button(
-                                                                ui,
-                                                                icon,
-                                                                lbl,
-                                                                13.5,
-                                                                12.0,
-                                                                [0.0, 26.0],
-                                                                Color32::TRANSPARENT,
-                                                                Stroke::NONE,
-                                                                M3_ON_SURFACE_VAR,
-                                                                M3_ON_SURFACE_VAR,
-                                                                8,
-                                                            )
-                                                        };
-                                                        if quiet_act(ui, Icon::Replay, "Regenerate").clicked() {
-                                                            out = MinimalAction::Chat(ChatAction::RegenerateFrom(msg.id));
-                                                        }
-                                                        if quiet_act(ui, Icon::Play, "Continue").clicked() {
-                                                            out = MinimalAction::Chat(ChatAction::ContinueLast);
-                                                        }
-                                                        if quiet_act(ui, Icon::Branch, "Branch").clicked() {
-                                                            out = MinimalAction::Chat(ChatAction::BranchFromMessage(msg.id));
-                                                        }
-                                                        if icons::subtle_icon_button(ui, Icon::Copy, 14.0, M3_ON_SURFACE_VAR, "Copy").clicked() {
-                                                            ui.ctx().copy_text(visible_body.clone());
-                                                        }
-                                                        if icons::subtle_icon_button(ui, Icon::Edit, 14.0, M3_ON_SURFACE_VAR, "Edit").clicked() {
-                                                            state.editing_msg = Some((msg.id, ver.content.clone()));
-                                                        }
-                                                        if icons::subtle_icon_button(ui, Icon::WandSparkles, 14.0, M3_ON_SURFACE_VAR, "Rewrite from prompt").clicked() {
-                                                            state.rewrite_target_msg_id = Some(msg.id);
-                                                            state.rewrite_instruction.clear();
-                                                            state.rewrite_preset = quick_rewrites.first().cloned();
-                                                        }
-                                                        if icons::subtle_icon_button(ui, Icon::Delete, 14.0, M3_ON_SURFACE_VAR, "Delete").clicked() {
-                                                            out = MinimalAction::Chat(ChatAction::DeleteMessage(msg.id));
-                                                        }
-                                                    });
-                                                }
-                                            }
-                                        });
+                                            },
+                                        );
                                     });
                                     ui.add_space(18.0);
                                 }
@@ -892,6 +935,7 @@ pub fn render_minimal_material_chat(
             if let Some(rw_id) = state.rewrite_target_msg_id {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
                     ui.add_space(col_pad);
                     Frame::new()
                         .fill(M3_SURFACE_HIGH)
@@ -899,240 +943,189 @@ pub fn render_minimal_material_chat(
                         .corner_radius(14.0)
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
-                            ui.set_width(col_w - 24.0);
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    TextEdit::singleline(&mut state.rewrite_instruction)
-                                        .hint_text("Rewrite instruction...")
-                                        .desired_width((col_w - 170.0).max(140.0)),
-                                );
-                                if ui.button("Rewrite").clicked() {
-                                    out = MinimalAction::Chat(ChatAction::RewriteMessageFromPrompt {
-                                        msg_id: rw_id,
-                                        instruction: state.rewrite_instruction.clone(),
-                                        preset: state.rewrite_preset.clone(),
-                                    });
-                                    state.rewrite_target_msg_id = None;
-                                }
-                                if ui.button("Cancel").clicked() {
-                                    state.rewrite_target_msg_id = None;
-                                }
-                            });
+                            ui.allocate_ui_with_layout(
+                                vec2(col_w - 24.0, 26.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.add(
+                                        TextEdit::singleline(&mut state.rewrite_instruction)
+                                            .hint_text("Rewrite instruction...")
+                                            .desired_width((col_w - 170.0).max(140.0)),
+                                    );
+                                    if ui.button("Rewrite").clicked() {
+                                        out = MinimalAction::Chat(ChatAction::RewriteMessageFromPrompt {
+                                            msg_id: rw_id,
+                                            instruction: state.rewrite_instruction.clone(),
+                                            preset: state.rewrite_preset.clone(),
+                                        });
+                                        state.rewrite_target_msg_id = None;
+                                    }
+                                    if ui.button("Cancel").clicked() {
+                                        state.rewrite_target_msg_id = None;
+                                    }
+                                },
+                            );
                         });
                 });
             }
 
-            ui.add_space(12.0);
+            ui.add_space(10.0);
 
-            // Floating Rounded Material 3 Composer Card (#25242B, 24px radius)
+            // Floating Rounded Material 3 Composer Card (#25242B, 24px radius, VERTICALLY stacked!)
+            let comp_inner_w = (col_w - 36.0).max(240.0);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(col_pad);
                 Frame::new()
                     .fill(M3_SURFACE_HIGH)
-                    .corner_radius(24.0)
+                    .corner_radius(22.0)
                     .inner_margin(Margin::symmetric(18, 12))
                     .show(ui, |ui| {
-                        ui.set_width(col_w - 36.0);
-                        let enter_send = ui.input(|i| {
-                            i.key_pressed(egui::Key::Enter)
-                                && !i.modifiers.shift
-                                && !i.modifiers.ctrl
-                        });
-                        let comp_resp = ui.add(
-                            TextEdit::multiline(&mut state.input_text)
-                                .frame(Frame::NONE)
-                                .hint_text(
-                                    RichText::new("Message model")
-                                        .size(14.0)
-                                        .color(M3_ON_SURFACE_VAR),
-                                )
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(2),
-                        );
-                        if comp_resp.has_focus()
-                            && enter_send
-                            && !state.input_text.trim().is_empty()
-                            && !is_streaming
-                        {
-                            if state.input_text.ends_with('\n') {
-                                state.input_text.pop();
-                            }
-                            out = MinimalAction::Chat(ChatAction::SendOrAppend);
-                        }
+                        ui.allocate_ui_with_layout(
+                            vec2(comp_inner_w, 0.0),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.set_width(comp_inner_w);
+                                ui.set_max_width(comp_inner_w);
 
-                        ui.add_space(6.0);
-                        // Bottom controls row INSIDE the composer card
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 12.0;
-
-                            if icons::subtle_icon_button(
-                                ui,
-                                Icon::Attach,
-                                15.0,
-                                M3_ON_SURFACE_VAR,
-                                "Attach image",
-                            )
-                            .clicked()
-                                && let Some(p) = rfd::FileDialog::new()
-                                    .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
-                                    .pick_file()
-                                && let Some(att) = attach_image_from_path(&p)
-                            {
-                                state.pending_attachments.push(att);
-                            }
-
-                            let role_lbl = if state.input_role == Role::User {
-                                "User"
-                            } else {
-                                "Assistant"
-                            };
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(role_lbl)
-                                            .size(12.5)
-                                            .strong()
-                                            .color(M3_ON_SURFACE),
-                                    )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE),
-                                )
-                                .clicked()
-                            {
-                                state.input_role = if state.input_role == Role::User {
-                                    Role::Assistant
-                                } else {
-                                    Role::User
-                                };
-                            }
-
-                            // "Depth: <Stage>" button opening anchored 7-stage magnetic slider popup
-                            let depth_lbl = format!(
-                                "Depth: {}",
-                                chat.inference_params.response_depth.label()
-                            );
-                            let depth_btn = ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(depth_lbl)
-                                            .size(12.5)
-                                            .strong()
-                                            .color(M3_ON_SURFACE),
-                                    )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE),
-                                )
-                                .on_hover_text(
-                                    "Click to slide across 7 magnetic response length & variety stages (prompt-guided, no token cutoff)",
-                                );
-                            egui::Popup::menu(&depth_btn)
-                                .width(276.0)
-                                .gap(8.0)
-                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                                .frame(
-                                    Frame::new()
-                                        .fill(M3_SURFACE_CONTAINER)
-                                        .stroke(Stroke::new(1.0, M3_OUTLINE_VAR))
-                                        .corner_radius(16.0)
-                                        .inner_margin(12.0),
-                                )
-                                .show(|ui| {
-                                    let mut lvl = chat.inference_params.response_depth;
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("Response Depth")
-                                                .size(12.0)
-                                                .strong()
-                                                .color(M3_PRIMARY_CONTAINER),
-                                        );
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} ({}/7)",
-                                                    lvl.label(),
-                                                    lvl.index() + 1
-                                                ))
-                                                .size(11.5)
-                                                .color(M3_ON_SURFACE),
-                                            );
-                                        });
-                                    });
-                                    ui.add_space(4.0);
-                                    let (ch, co) = render_magnetic_depth_slider_ex(ui, &mut lvl, false, 250.0);
-                                    if ch || co {
-                                        out = MinimalAction::Chat(ChatAction::SetResponseDepth {
-                                            level: lvl,
-                                            persist: co,
-                                        });
-                                    }
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} · prompt-guided",
-                                            lvl.target_hint()
-                                        ))
-                                        .size(10.5)
-                                        .color(M3_ON_SURFACE_VAR),
-                                    );
+                                let enter_send = ui.input(|i| {
+                                    i.key_pressed(egui::Key::Enter)
+                                        && !i.modifiers.shift
+                                        && !i.modifiers.ctrl
                                 });
-
-                            // "Think: on/off" toggle
-                            let think_on = chat.inference_params.thinking_enabled;
-                            let think_lbl = if think_on { "Think: on" } else { "Think: off" };
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(think_lbl)
-                                            .size(12.5)
-                                            .strong()
-                                            .color(if think_on {
-                                                M3_PRIMARY_CONTAINER
-                                            } else {
-                                                M3_ON_SURFACE
-                                            }),
-                                    )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE),
-                                )
-                                .on_hover_text("Toggle model reasoning / <think> mode")
-                                .clicked()
-                            {
-                                out = MinimalAction::ToggleThinking(!think_on);
-                            }
-
-                            // Right side: token count + lavender rounded-square Send/Stop button
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let send_lbl = if is_streaming { "■" } else { "↑" };
-                                let send_btn = egui::Button::new(
-                                    RichText::new(send_lbl)
-                                        .size(16.0)
-                                        .strong()
-                                        .color(M3_ON_PRIMARY_CONTAINER),
-                                )
-                                .fill(M3_PRIMARY_CONTAINER)
-                                .stroke(Stroke::NONE)
-                                .corner_radius(14.0);
-                                if ui.add_sized([40.0, 38.0], send_btn).clicked() {
-                                    out = MinimalAction::Chat(if is_streaming {
-                                        ChatAction::StopGeneration
-                                    } else {
-                                        ChatAction::SendOrAppend
-                                    });
+                                let comp_resp = ui.add(
+                                    TextEdit::multiline(&mut state.input_text)
+                                        .frame(Frame::NONE)
+                                        .hint_text(
+                                            RichText::new("Message model")
+                                                .size(14.0)
+                                                .color(M3_ON_SURFACE_VAR),
+                                        )
+                                        .desired_width(comp_inner_w)
+                                        .desired_rows(2),
+                                );
+                                if comp_resp.has_focus()
+                                    && enter_send
+                                    && !state.input_text.trim().is_empty()
+                                    && !is_streaming
+                                {
+                                    if state.input_text.ends_with('\n') {
+                                        state.input_text.pop();
+                                    }
+                                    out = MinimalAction::Chat(ChatAction::SendOrAppend);
                                 }
 
-                                let toks = state
-                                    .accurate_input_tokens
-                                    .unwrap_or_else(|| estimate_tokens(&state.input_text));
-                                ui.label(
-                                    RichText::new(format!("{toks} tokens"))
-                                        .size(11.5)
-                                        .color(M3_ON_SURFACE_VAR),
+                                ui.add_space(6.0);
+                                // Clean bottom controls bar INSIDE composer (no Depth dial or HKV slapped here)
+                                ui.allocate_ui_with_layout(
+                                    vec2(comp_inner_w, 36.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 12.0;
+
+                                        if icons::subtle_icon_button(
+                                            ui,
+                                            Icon::Attach,
+                                            15.0,
+                                            M3_ON_SURFACE_VAR,
+                                            "Attach image",
+                                        )
+                                        .clicked()
+                                            && let Some(p) = rfd::FileDialog::new()
+                                                .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                                                .pick_file()
+                                            && let Some(att) = attach_image_from_path(&p)
+                                        {
+                                            state.pending_attachments.push(att);
+                                        }
+
+                                        let role_lbl = if state.input_role == Role::User {
+                                            "User"
+                                        } else {
+                                            "Assistant"
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(role_lbl)
+                                                        .size(12.5)
+                                                        .strong()
+                                                        .color(M3_ON_SURFACE),
+                                                )
+                                                .fill(Color32::TRANSPARENT)
+                                                .stroke(Stroke::NONE),
+                                            )
+                                            .clicked()
+                                        {
+                                            state.input_role = if state.input_role == Role::User {
+                                                Role::Assistant
+                                            } else {
+                                                Role::User
+                                            };
+                                        }
+
+                                        let think_on = chat.inference_params.thinking_enabled;
+                                        let think_lbl = if think_on { "Think: on" } else { "Think: off" };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(think_lbl)
+                                                        .size(12.5)
+                                                        .strong()
+                                                        .color(if think_on {
+                                                            M3_PRIMARY_CONTAINER
+                                                        } else {
+                                                            M3_ON_SURFACE_VAR
+                                                        }),
+                                                )
+                                                .fill(Color32::TRANSPARENT)
+                                                .stroke(Stroke::NONE),
+                                            )
+                                            .on_hover_text("Toggle model reasoning / <think> mode")
+                                            .clicked()
+                                        {
+                                            out = MinimalAction::ToggleThinking(!think_on);
+                                        }
+
+                                        // Right side: token count + lavender rounded-square Send/Stop button
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.spacing_mut().item_spacing.x = 10.0;
+                                            let send_lbl = if is_streaming { "■" } else { "↑" };
+                                            let send_btn = egui::Button::new(
+                                                RichText::new(send_lbl)
+                                                    .size(15.5)
+                                                    .strong()
+                                                    .color(M3_ON_PRIMARY_CONTAINER),
+                                            )
+                                            .fill(M3_PRIMARY_CONTAINER)
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(13.0);
+                                            if ui.add_sized([36.0, 36.0], send_btn).clicked() {
+                                                out = MinimalAction::Chat(if is_streaming {
+                                                    ChatAction::StopGeneration
+                                                } else {
+                                                    ChatAction::SendOrAppend
+                                                });
+                                            }
+
+                                            let toks = state
+                                                .accurate_input_tokens
+                                                .unwrap_or_else(|| estimate_tokens(&state.input_text));
+                                            ui.label(
+                                                RichText::new(format!("{toks} tokens"))
+                                                    .size(11.5)
+                                                    .color(M3_ON_SURFACE_VAR),
+                                            );
+                                        });
+                                    },
                                 );
-                            });
-                        });
+                            },
+                        );
                     });
             });
 
-            // Quiet centered telemetry footer line under composer
+            // Truly centered quiet telemetry footer below composer
             ui.add_space(6.0);
             let tps_str = chat
                 .messages
@@ -1149,33 +1142,30 @@ pub fn render_minimal_material_chat(
             }) as f32
                 / 1000.0;
             let ctx_k = chat.load_params.n_ctx as f32 / 1000.0;
-            let kv_tag = if chat.load_params.kv_cache_mode == KvCacheMode::HorizonKv {
-                "HorizonKV"
-            } else {
-                "Standard KV"
-            };
-            ui.vertical_centered(|ui| {
-                ui.horizontal(|ui| {
-                    let meta = format!(
-                        "{tps_str} · {used_k:.1}k / {ctx_k:.0}k context · {kv_tag} ·"
-                    );
-                    let approx = meta.len() as f32 * 5.8 + 46.0;
-                    ui.add_space(((full_w - approx) * 0.5).max(0.0));
-                    ui.label(RichText::new(meta).size(11.0).color(M3_ON_SURFACE_VAR));
+            let footer_text = format!(
+                "{tps_str} · {used_k:.1}k / {ctx_k:.0}k context · Quick Tinker"
+            );
+            ui.allocate_ui_with_layout(
+                vec2(full_w, 18.0),
+                Layout::top_down(Align::Center),
+                |ui| {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("details").size(11.0).color(M3_PRIMARY_CONTAINER),
+                                RichText::new(footer_text)
+                                    .size(11.0)
+                                    .color(M3_ON_SURFACE_VAR),
                             )
                             .fill(Color32::TRANSPARENT)
                             .stroke(Stroke::NONE),
                         )
+                        .on_hover_text("Click to open Quick Tinker (Response Depth, KV Engine, Essentials)")
                         .clicked()
                     {
                         state.minimal_tinker_open = !state.minimal_tinker_open;
                     }
-                });
-            });
+                },
+            );
         });
 
     out
@@ -1185,40 +1175,33 @@ fn render_minimal_chat_row(
     ui: &mut Ui,
     chat: &ChatSession,
     active: bool,
-    summaries: &HashMap<String, ConversationSummaryRecord>,
+    indented: bool,
 ) -> bool {
     let fill = if active {
         M3_SURFACE_HIGHEST
     } else {
         Color32::TRANSPARENT
     };
-    let subtitle = if chat.latest_summary_id.as_ref().is_some_and(|id| summaries.contains_key(id)) {
-        Some("Summary")
-    } else if chat.continuation_of.is_some() {
-        Some("Continued from previous")
-    } else if chat.branched_from.is_some() {
-        Some("Branched chat")
-    } else {
-        None
-    };
-
+    let left_pad = if indented { 18 } else { 10 };
     let resp = Frame::new()
         .fill(fill)
-        .corner_radius(12.0)
-        .inner_margin(Margin::symmetric(10, 7))
+        .corner_radius(10.0)
+        .inner_margin(Margin {
+            left: left_pad,
+            right: 10,
+            top: 7,
+            bottom: 7,
+        })
         .show(ui, |ui| {
             ui.set_width((ui.available_width() - 4.0).max(80.0));
             ui.add(
                 egui::Label::new(
                     RichText::new(&chat.title)
                         .size(12.5)
-                        .color(M3_ON_SURFACE),
+                        .color(if active { M3_ON_SURFACE } else { M3_ON_SURFACE_VAR }),
                 )
                 .truncate(),
             );
-            if let Some(sub) = subtitle {
-                ui.label(RichText::new(sub).size(10.5).color(M3_ON_SURFACE_VAR));
-            }
         })
         .response
         .interact(egui::Sense::click());

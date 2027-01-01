@@ -178,7 +178,6 @@ pub fn render_chat_story_strip(
 ) -> ChatAction {
     let mut action = ChatAction::None;
     let avail_w = ui.available_width().max(120.0);
-    let compact = avail_w < 680.0;
 
     Frame::new()
         .fill(theme::p().bg_history)
@@ -188,51 +187,27 @@ pub fn render_chat_story_strip(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
 
-                // Single unified Summary button (modal provides View, Edit, Regenerate, and Continue in New Chat)
-                let sum_lbl = if strip.has_saved_summary {
-                    if compact {
-                        "Summary".to_string()
-                    } else if strip.saved_summary_tokens > 0 {
-                        format!("Summary ({}t)", strip.saved_summary_tokens)
-                    } else {
-                        "Summary".to_string()
-                    }
+                // Clean neutral paper-icon Summary button (no bright yellow fill)
+                let sum_tip = if strip.has_saved_summary && strip.saved_summary_tokens > 0 {
+                    format!(
+                        "Summary ({} tokens) — View, Edit, Regenerate, or Continue in a New Chat",
+                        strip.saved_summary_tokens
+                    )
                 } else {
-                    "Summary".to_string()
+                    "Summarize conversation — View, Edit, Regenerate, or Continue in a New Chat"
+                        .to_string()
                 };
-                if icons::icon_text_button(
+                if icons::icon_button(
                     ui,
                     Icon::Description,
-                    &sum_lbl,
-                    13.0,
-                    11.5,
-                    [if compact { 82.0 } else { 116.0 }, 24.0],
-                    if strip.has_saved_summary {
-                        theme::p().accent_teal_bg
-                    } else {
-                        theme::p().accent_blue_pill_bg
-                    },
-                    Stroke::new(
-                        1.0,
-                        if strip.has_saved_summary {
-                            theme::p().accent_teal
-                        } else {
-                            theme::p().accent_blue_border
-                        },
-                    ),
-                    if strip.has_saved_summary {
-                        theme::p().accent_teal_fg
-                    } else {
-                        theme::p().accent_blue_pill_fg
-                    },
-                    if strip.has_saved_summary {
-                        theme::p().accent_teal_fg
-                    } else {
-                        theme::p().accent_blue_pill_fg
-                    },
-                    4,
+                    15.0,
+                    [28.0, 24.0],
+                    theme::p().bg_input,
+                    Stroke::new(1.0, theme::p().border),
+                    theme::p().text_secondary,
+                    5,
                 )
-                .on_hover_text("Open Summary dossier: View, Edit, Regenerate, or Continue in a New Chat.")
+                .on_hover_text(sum_tip)
                 .clicked()
                 {
                     action = ChatAction::OpenSummarizeModal;
@@ -969,73 +944,7 @@ fn render_sidebar_chat_row(
                 },
             );
 
-            // Relationship & Summary status sub-tags (neutral pill styling)
-            let is_legacy_branch = chat.branched_from.is_none()
-                && chat.continuation_of.is_none()
-                && chat.title.starts_with("Branched from ");
-            let has_badges = chat.continuation_of.is_some()
-                || chat.branched_from.is_some()
-                || is_legacy_branch
-                || summary_rec.is_some();
-            if has_badges {
-                ui.add_space(2.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
-                    if let Some(pid) = &chat.continuation_of {
-                        let ptitle = title_by_id
-                            .get(pid)
-                            .map(String::as_str)
-                            .unwrap_or("original");
-                        theme::pill_badge_bordered(
-                            ui,
-                            "Continued",
-                            theme::p().tag_bg,
-                            theme::p().tag_border,
-                            theme::p().tag_fg,
-                        );
-                        ui.label(
-                            RichText::new(format!("from {}", truncate_chars(ptitle, 18)))
-                                .size(10.0)
-                                .color(theme::p().text_muted),
-                        );
-                    }
-                    if let Some(bid) = &chat.branched_from {
-                        let btitle = title_by_id
-                            .get(bid)
-                            .map(String::as_str)
-                            .unwrap_or("original");
-                        theme::pill_badge_bordered(
-                            ui,
-                            "Branch",
-                            theme::p().tag_bg,
-                            theme::p().tag_border,
-                            theme::p().tag_fg,
-                        );
-                        ui.label(
-                            RichText::new(format!("of {}", truncate_chars(btitle, 18)))
-                                .size(10.0)
-                                .color(theme::p().text_muted),
-                        );
-                    } else if is_legacy_branch {
-                        theme::pill_badge_bordered(
-                            ui,
-                            "Branch",
-                            theme::p().tag_bg,
-                            theme::p().tag_border,
-                            theme::p().tag_fg,
-                        );
-                    }
-                    if summary_rec.is_some() {
-                        theme::pill_badge_bordered(
-                            ui,
-                            "Summary",
-                            theme::p().tag_bg,
-                            theme::p().tag_border,
-                            theme::p().tag_fg,
-                        );
-                    }
-                });
-            }
+            // Keep sidebar rows ultra-clean: names only (branch/summary metadata stays in the info popover).
         });
 
     action

@@ -1171,7 +1171,11 @@ impl StudioApp {
             }
             NavTab::Her => {
                 egui::CentralPanel::default()
-                    .frame(Frame::new().fill(theme::p().bg_main).inner_margin(0.0))
+                    .frame(
+                        Frame::new()
+                            .fill(theme::p().bg_main)
+                            .inner_margin(egui::Margin::symmetric(16, 12)),
+                    )
                     .show(ui, |ui| {
                         let host = self.prefs.server_host.clone();
                         let port = self.prefs.server_port;

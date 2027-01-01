@@ -1089,133 +1089,139 @@ pub fn render_her_view(
     }
 
     // ---------- TOP HEADER BAR ----------
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new("Her")
-                .font(theme::display_font(18.0))
-                .color(p.heading_fg),
-        );
-
-        let selected_name = state
-            .active_persona()
-            .map(|pr| pr.name.clone())
-            .unwrap_or_else(|| "Select Persona".into());
-        let mut switch_to: Option<i64> = None;
-        egui::ComboBox::from_id_salt("her_v3_persona_dd")
-            .selected_text(selected_name)
-            .width(175.0)
-            .show_ui(ui, |ui| {
-                for pr in &state.personas {
-                    let selected = Some(pr.id) == state.selected_persona_id;
-                    if ui.selectable_label(selected, &pr.name).clicked() && !selected {
-                        switch_to = Some(pr.id);
-                    }
-                }
-            });
-        if let Some(nid) = switch_to {
-            reset_persona_transient_state(state, nid);
-        }
-
-        if let Some(pr) = state.active_persona() {
-            let (badge, is_live) = era_badge_text(pr);
-            theme::pill_badge(
-                ui,
-                &badge,
-                if is_live { p.accent_green_bg } else { p.accent_purple_bg },
-                if is_live { p.accent_green } else { p.accent_purple_fg },
+    let hdr_w = ui.available_width().max(320.0);
+    ui.allocate_ui_with_layout(
+        egui::vec2(hdr_w, 34.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(
+                RichText::new("Her")
+                    .font(theme::display_font(18.0))
+                    .color(p.heading_fg),
             );
-        }
 
-        if theme::outline_button_sized(ui, "Load File", [78.0, 26.0])
-            .on_hover_text("Load any document (.txt, .md, .pdf, .srt, .vtt, .html, .csv, .jsonl), a persona .json pack, or a .gguf LoRA adapter.")
-            .clicked()
-        {
-            open_universal_file_loader(state);
-        }
-        if theme::outline_button_sized(ui, "Vault", [58.0, 26.0])
-            .on_hover_text("Open the persona vault folder in Windows Explorer.")
-            .clicked()
-            && let Some(ref store) = state.store
-        {
-            let target = state
-                .selected_persona_id
-                .map(|id| store.persona_vault_dir(id))
-                .unwrap_or_else(|| store.vault_root_dir().to_path_buf());
-            open_folder_in_explorer(&target);
-        }
-
-        ui.separator();
-        for t in [
-            HerTab::Terminal,
-            HerTab::Benchmark,
-            HerTab::CreateAndLora,
-            HerTab::FootprintAndMind,
-        ] {
-            if theme::segmented_button(ui, t.label(), state.tab == t)
-                .on_hover_text(t.hover())
-                .clicked()
-            {
-                state.tab = t;
+            let selected_name = state
+                .active_persona()
+                .map(|pr| pr.name.clone())
+                .unwrap_or_else(|| "Select Persona".into());
+            let mut switch_to: Option<i64> = None;
+            egui::ComboBox::from_id_salt("her_v3_persona_dd")
+                .selected_text(selected_name)
+                .width(168.0)
+                .show_ui(ui, |ui| {
+                    for pr in &state.personas {
+                        let selected = Some(pr.id) == state.selected_persona_id;
+                        if ui.selectable_label(selected, &pr.name).clicked() && !selected {
+                            switch_to = Some(pr.id);
+                        }
+                    }
+                });
+            if let Some(nid) = switch_to {
+                reset_persona_transient_state(state, nid);
             }
-        }
 
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if theme::tinted_outline_button_sized(
-                ui,
-                if universal_thinking_enabled { "Think: ON" } else { "Think: OFF" },
-                if universal_thinking_enabled { p.accent_blue_pill_bg } else { p.bg_panel },
-                if universal_thinking_enabled { p.accent_blue_pill_fg } else { p.text_primary },
-                if universal_thinking_enabled { p.accent_blue } else { p.border_strong },
-                [82.0, 24.0],
-            )
-            .on_hover_text("Universal per-model Thinking switch (synced with the top model selector, Chat, and Summarizer).")
-            .clicked()
-            {
-                toggle_think_out = Some(!universal_thinking_enabled);
-            }
-            ui.add_space(6.0);
-            let model_short: String = if loaded_model_name.trim().is_empty() {
-                "No model".into()
-            } else {
-                loaded_model_name.chars().take(18).collect()
-            };
-            let act_lbl = if state.chat_streaming {
-                "Speaking"
-            } else if state.forge_loading {
-                "Harvesting"
-            } else if state.vpc_busy {
-                "Building"
-            } else if state.autotrain_running {
-                "Studying"
-            } else {
-                "Idle"
-            };
-            let pill_txt = format!("{model_short} · {act_lbl}");
-            let emb_lbl = state
-                .store
-                .as_ref()
-                .map(|s| s.embedder_label().to_string())
-                .unwrap_or_else(|| "unavailable".into());
-            ui.horizontal(|ui| {
+            if let Some(pr) = state.active_persona() {
+                let (badge, is_live) = era_badge_text(pr);
                 theme::pill_badge(
                     ui,
-                    &pill_txt,
-                    if srv_status == ServerStatus::Ready {
-                        p.accent_green_bg
-                    } else {
-                        p.tag_bg
-                    },
-                    if srv_status == ServerStatus::Ready {
-                        p.accent_green
-                    } else {
-                        p.text_muted
-                    },
+                    &badge,
+                    if is_live { p.accent_green_bg } else { p.accent_purple_bg },
+                    if is_live { p.accent_green } else { p.accent_purple_fg },
                 );
-            })
-            .response
-            .on_hover_text(format!("Model: {loaded_model_name}\nEmbedder: {emb_lbl}\nState: {act_lbl}"));
-        });
-    });
+            }
+
+            if theme::outline_button_sized(ui, "Load File", [76.0, 26.0])
+                .on_hover_text("Load any document (.txt, .md, .pdf, .srt, .vtt, .html, .csv, .jsonl), a persona .json pack, or a .gguf LoRA adapter.")
+                .clicked()
+            {
+                open_universal_file_loader(state);
+            }
+            if theme::outline_button_sized(ui, "Vault", [56.0, 26.0])
+                .on_hover_text("Open the persona vault folder in Windows Explorer.")
+                .clicked()
+                && let Some(ref store) = state.store
+            {
+                let target = state
+                    .selected_persona_id
+                    .map(|id| store.persona_vault_dir(id))
+                    .unwrap_or_else(|| store.vault_root_dir().to_path_buf());
+                open_folder_in_explorer(&target);
+            }
+
+            ui.separator();
+            for t in [
+                HerTab::Terminal,
+                HerTab::Benchmark,
+                HerTab::CreateAndLora,
+                HerTab::FootprintAndMind,
+            ] {
+                if theme::segmented_button(ui, t.label(), state.tab == t)
+                    .on_hover_text(t.hover())
+                    .clicked()
+                {
+                    state.tab = t;
+                }
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if theme::tinted_outline_button_sized(
+                    ui,
+                    if universal_thinking_enabled { "Think: ON" } else { "Think: OFF" },
+                    if universal_thinking_enabled { p.accent_blue_pill_bg } else { p.bg_panel },
+                    if universal_thinking_enabled { p.accent_blue_pill_fg } else { p.text_primary },
+                    if universal_thinking_enabled { p.accent_blue } else { p.border_strong },
+                    [82.0, 26.0],
+                )
+                .on_hover_text("Universal per-model Thinking switch (synced with the top model selector, Chat, and Summarizer).")
+                .clicked()
+                {
+                    toggle_think_out = Some(!universal_thinking_enabled);
+                }
+                let model_short: String = if loaded_model_name.trim().is_empty() {
+                    "No model".into()
+                } else {
+                    loaded_model_name.chars().take(18).collect()
+                };
+                let act_lbl = if state.chat_streaming {
+                    "Speaking"
+                } else if state.forge_loading {
+                    "Harvesting"
+                } else if state.vpc_busy {
+                    "Building"
+                } else if state.autotrain_running {
+                    "Studying"
+                } else {
+                    "Idle"
+                };
+                let pill_txt = format!("{model_short} · {act_lbl}");
+                let emb_lbl = state
+                    .store
+                    .as_ref()
+                    .map(|s| s.embedder_label().to_string())
+                    .unwrap_or_else(|| "unavailable".into());
+                ui.horizontal(|ui| {
+                    theme::pill_badge(
+                        ui,
+                        &pill_txt,
+                        if srv_status == ServerStatus::Ready {
+                            p.accent_green_bg
+                        } else {
+                            p.tag_bg
+                        },
+                        if srv_status == ServerStatus::Ready {
+                            p.accent_green
+                        } else {
+                            p.text_muted
+                        },
+                    );
+                })
+                .response
+                .on_hover_text(format!("Model: {loaded_model_name}\nEmbedder: {emb_lbl}\nState: {act_lbl}"));
+            });
+        },
+    );
 
     if let Some(ref banner) = state.status_banner {
         ui.add_space(4.0);
@@ -1486,9 +1492,15 @@ fn render_terminal_chat(
                 });
         }
 
+        ui.add_space(8.0);
+        ui.separator();
         ui.add_space(6.0);
-        let reserve_h = if state.show_system_prompt { 150.0 } else { 140.0 };
-        let chat_h = (ui.available_height() - reserve_h).max(160.0);
+
+        // Centered reading & composer column (eliminates ragged left-jammed bubbles & bottom void)
+        let feed_col_w = (inner_w - 24.0).clamp(320.0, 780.0);
+        let feed_pad = ((inner_w - feed_col_w) * 0.5).max(0.0);
+        let reserve_h = 98.0;
+        let chat_h = (ui.available_height() - reserve_h).max(180.0);
 
         let mut delete_idx: Option<usize> = None;
         let mut save_edit: Option<(usize, String)> = None;
@@ -1511,199 +1523,271 @@ fn render_terminal_chat(
             .id_salt(("her_v3_chat_feed", pid))
             .max_height(chat_h)
             .min_scrolled_height(chat_h)
+            .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                ui.set_max_width(inner_w);
+                ui.set_width(inner_w);
                 if state.chat_messages.is_empty() {
-                    ui.label(
-                        RichText::new("Speak directly — retrieved real quotes and era-locked memories guide their voice automatically.")
-                            .color(p.text_muted),
-                    );
+                    ui.add_space((chat_h * 0.34).max(32.0));
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(&persona_label)
+                                .font(theme::display_font(22.0))
+                                .color(p.heading_fg),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Speak directly — retrieved real quotes and era-locked memories guide their voice automatically.")
+                                .size(12.5)
+                                .color(p.text_muted),
+                        );
+                    });
                 }
                 for (i, msg) in state.chat_messages.iter().enumerate() {
                     let cur = msg.cur();
                     let is_this_streaming = chat_streaming_now && streaming_idx_now == Some(i);
                     let is_editing = state.editing_msg_idx == Some(i);
-                    let frame = if msg.is_user {
-                        Frame::new()
-                            .fill(p.bg_panel)
-                            .stroke(Stroke::new(1.0, p.border_subtle))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(10.0)
-                    } else {
-                        theme::ai_surface_frame()
-                    };
-                    frame.show(ui, |ui| {
-                        ui.set_max_width((inner_w - 22.0).max(160.0));
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(if msg.is_user { "You" } else { persona_label.as_str() })
-                                    .font(theme::display_font(12.5))
-                                    .color(if msg.is_user { p.accent_blue_pill_fg } else { p.heading_fg }),
-                            );
-                            if !msg.is_user {
-                                let mut stats = Vec::new();
-                                if let Some(pt) = cur.prompt_tokens {
-                                    stats.push(format!("{pt} in"));
-                                }
-                                if let Some(ct) = cur.completion_tokens {
-                                    stats.push(format!("{ct} out"));
-                                }
-                                if let Some(tps) = cur.tps {
-                                    stats.push(format!("{tps:.1} tok/s"));
-                                }
-                                if !stats.is_empty() {
-                                    ui.label(
-                                        RichText::new(stats.join(" · "))
-                                            .font(theme::stats_font(10.5))
-                                            .color(p.text_muted),
-                                    );
-                                }
-                            }
-                            if msg.versions.len() > 1 {
-                                ui.add_enabled_ui(msg.active_version > 0 && !is_this_streaming, |ui| {
-                                    if theme::outline_button_sized(ui, "<", [22.0, 20.0]).clicked() {
-                                        switch_ver = Some((i, -1));
-                                    }
-                                });
-                                ui.label(
-                                    RichText::new(format!("{}/{}", msg.active_version + 1, msg.versions.len()))
-                                        .font(theme::stats_font(10.5))
-                                        .color(p.text_muted),
-                                );
-                                ui.add_enabled_ui(msg.active_version + 1 < msg.versions.len() && !is_this_streaming, |ui| {
-                                    if theme::outline_button_sized(ui, ">", [22.0, 20.0]).clicked() {
-                                        switch_ver = Some((i, 1));
-                                    }
-                                });
-                            }
-                        });
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_space(feed_pad);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(feed_col_w, 0.0),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.set_width(feed_col_w);
+                                ui.set_max_width(feed_col_w);
 
-                        let (emb_think, stripped) = separate_thinking_and_answer(
-                            &cur.text,
-                            if cur.reasoning.trim().is_empty() { None } else { Some(cur.reasoning.as_str()) },
-                        );
-                        if !msg.is_user && emb_think.is_some() {
-                            let t_txt = emb_think.unwrap_or_default();
-                            let auto_open = is_this_streaming && stripped.trim().is_empty();
-                            let is_open = auto_open || state.expanded_think_msgs.contains(&i);
-                            ui.add_space(3.0);
-                            Frame::new()
-                                .fill(p.bg_input)
-                                .stroke(Stroke::new(1.0, p.border_subtle))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(6.0)
-                                .show(ui, |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(format!(
-                                                    "{} Thinking ({} chars)",
-                                                    if is_open { "v" } else { ">" },
-                                                    t_txt.len()
-                                                ))
-                                                .font(theme::stats_font(10.5))
-                                                .color(p.accent_blue_pill_fg),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .clicked()
-                                    {
-                                        toggle_think = Some(i);
-                                    }
-                                    if is_open {
-                                        ScrollArea::vertical()
-                                            .id_salt(("her_v3_th", pid, i))
-                                            .max_height(120.0)
-                                            .stick_to_bottom(is_this_streaming)
-                                            .show(ui, |ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(t_txt.trim())
+                                if msg.is_user && !is_editing {
+                                    // Crisp user card aligned to the exact same feed_col_w rails as persona cards & composer
+                                    Frame::new()
+                                        .fill(p.bg_panel)
+                                        .stroke(Stroke::new(1.0, p.border_subtle))
+                                        .corner_radius(CornerRadius::same(12))
+                                        .inner_margin(egui::Margin::symmetric(16, 11))
+                                        .show(ui, |ui| {
+                                            let card_inner_w = (feed_col_w - 32.0).max(200.0);
+                                            ui.set_width(card_inner_w);
+                                            ui.set_max_width(card_inner_w);
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("You")
+                                                        .font(theme::display_font(12.0))
+                                                        .color(p.accent_blue_pill_fg),
+                                                );
+                                                if !is_this_streaming {
+                                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                                        if !chat_streaming_now
+                                                            && crate::icons::subtle_icon_button(ui, crate::icons::Icon::Delete, 13.0, p.text_muted, "Delete").clicked()
+                                                        {
+                                                            delete_idx = Some(i);
+                                                        }
+                                                        if crate::icons::subtle_icon_button(ui, crate::icons::Icon::Edit, 13.0, p.text_muted, "Edit").clicked() {
+                                                            start_edit = Some((i, cur.text.clone()));
+                                                        }
+                                                        if crate::icons::subtle_icon_button(ui, crate::icons::Icon::Copy, 13.0, p.text_muted, "Copy").clicked() {
+                                                            copy_msg = Some(cur.text.clone());
+                                                        }
+                                                    });
+                                                }
+                                            });
+                                            ui.add_space(4.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&cur.text)
+                                                        .size(14.0)
+                                                        .color(p.text_primary),
+                                                )
+                                                .wrap()
+                                                .selectable(true),
+                                            );
+                                        });
+                                } else {
+                                    // Full-column persona response card (or inline editor)
+                                    let frame = if msg.is_user {
+                                        Frame::new()
+                                            .fill(p.bg_panel)
+                                            .stroke(Stroke::new(1.0, p.border_subtle))
+                                            .corner_radius(CornerRadius::same(10))
+                                            .inner_margin(egui::Margin::symmetric(14, 10))
+                                    } else {
+                                        Frame::new()
+                                            .fill(p.bg_input.gamma_multiply(0.55))
+                                            .stroke(Stroke::new(1.0, p.border_subtle))
+                                            .corner_radius(CornerRadius::same(12))
+                                            .inner_margin(egui::Margin::symmetric(16, 12))
+                                    };
+                                    frame.show(ui, |ui| {
+                                        let card_inner_w = (feed_col_w - 32.0).max(200.0);
+                                        ui.set_width(card_inner_w);
+                                        ui.set_max_width(card_inner_w);
+
+                                        // Crisp single-row header: Name + stats on left, subtle monochrome icons on right
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(if msg.is_user { "You" } else { persona_label.as_str() })
+                                                    .font(theme::display_font(12.5))
+                                                    .color(if msg.is_user { p.accent_blue_pill_fg } else { p.heading_fg }),
+                                            );
+                                            if !msg.is_user {
+                                                let mut stats = Vec::new();
+                                                if let Some(pt) = cur.prompt_tokens {
+                                                    stats.push(format!("{pt} in"));
+                                                }
+                                                if let Some(ct) = cur.completion_tokens {
+                                                    stats.push(format!("{ct} out"));
+                                                }
+                                                if let Some(tps) = cur.tps {
+                                                    stats.push(format!("{tps:.1} tok/s"));
+                                                }
+                                                if !stats.is_empty() {
+                                                    ui.label(
+                                                        RichText::new(stats.join(" · "))
                                                             .font(theme::stats_font(10.5))
                                                             .color(p.text_muted),
-                                                    )
-                                                    .wrap(),
+                                                    );
+                                                }
+                                            }
+                                            if msg.versions.len() > 1 {
+                                                ui.add_enabled_ui(msg.active_version > 0 && !is_this_streaming, |ui| {
+                                                    if theme::outline_button_sized(ui, "<", [20.0, 18.0]).clicked() {
+                                                        switch_ver = Some((i, -1));
+                                                    }
+                                                });
+                                                ui.label(
+                                                    RichText::new(format!("{}/{}", msg.active_version + 1, msg.versions.len()))
+                                                        .font(theme::stats_font(10.5))
+                                                        .color(p.text_muted),
                                                 );
+                                                ui.add_enabled_ui(msg.active_version + 1 < msg.versions.len() && !is_this_streaming, |ui| {
+                                                    if theme::outline_button_sized(ui, ">", [20.0, 18.0]).clicked() {
+                                                        switch_ver = Some((i, 1));
+                                                    }
+                                                });
+                                            }
+
+                                            if !is_editing && !is_this_streaming {
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                                    if !chat_streaming_now
+                                                        && crate::icons::subtle_icon_button(ui, crate::icons::Icon::Delete, 13.0, p.text_muted, "Delete").clicked()
+                                                    {
+                                                        delete_idx = Some(i);
+                                                    }
+                                                    if !msg.is_user && !chat_streaming_now && srv_status == ServerStatus::Ready {
+                                                        if i + 1 == total_msgs
+                                                            && crate::icons::subtle_icon_button(ui, crate::icons::Icon::Continue, 13.0, p.text_muted, "Continue").clicked()
+                                                        {
+                                                            continue_idx = Some(i);
+                                                        }
+                                                        if crate::icons::subtle_icon_button(ui, crate::icons::Icon::Replay, 13.0, p.text_muted, "Regenerate").clicked() {
+                                                            regen_idx = Some(i);
+                                                        }
+                                                    }
+                                                    if crate::icons::subtle_icon_button(ui, crate::icons::Icon::Edit, 13.0, p.text_muted, "Edit").clicked() {
+                                                        start_edit = Some((i, cur.text.clone()));
+                                                    }
+                                                    if crate::icons::subtle_icon_button(ui, crate::icons::Icon::Copy, 13.0, p.text_muted, "Copy").clicked() {
+                                                        copy_msg = Some(cur.text.clone());
+                                                    }
+                                                });
+                                            }
+                                        });
+
+                                        let (emb_think, stripped) = separate_thinking_and_answer(
+                                            &cur.text,
+                                            if cur.reasoning.trim().is_empty() { None } else { Some(cur.reasoning.as_str()) },
+                                        );
+                                        if !msg.is_user && emb_think.is_some() {
+                                            let t_txt = emb_think.unwrap_or_default();
+                                            let auto_open = is_this_streaming && stripped.trim().is_empty();
+                                            let is_open = auto_open || state.expanded_think_msgs.contains(&i);
+                                            ui.add_space(4.0);
+                                            Frame::new()
+                                                .fill(p.bg_input)
+                                                .stroke(Stroke::new(1.0, p.border_subtle))
+                                                .corner_radius(CornerRadius::same(6))
+                                                .inner_margin(6.0)
+                                                .show(ui, |ui| {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new(format!(
+                                                                    "{} Thinking ({} chars)",
+                                                                    if is_open { "v" } else { ">" },
+                                                                    t_txt.len()
+                                                                ))
+                                                                .font(theme::stats_font(10.5))
+                                                                .color(p.accent_blue_pill_fg),
+                                                            )
+                                                            .frame(false),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        toggle_think = Some(i);
+                                                    }
+                                                    if is_open {
+                                                        ScrollArea::vertical()
+                                                            .id_salt(("her_v3_th", pid, i))
+                                                            .max_height(120.0)
+                                                            .stick_to_bottom(is_this_streaming)
+                                                            .show(ui, |ui| {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(t_txt.trim())
+                                                                            .font(theme::stats_font(10.5))
+                                                                            .color(p.text_muted),
+                                                                    )
+                                                                    .wrap(),
+                                                                );
+                                                            });
+                                                    }
+                                                });
+                                        }
+
+                                        ui.add_space(4.0);
+                                        if is_editing {
+                                            ui.add(
+                                                egui::TextEdit::multiline(&mut state.editing_msg_draft)
+                                                    .desired_width(card_inner_w)
+                                                    .desired_rows(3),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                if theme::primary_blue_button(ui, "Save").clicked() {
+                                                    save_edit = Some((i, state.editing_msg_draft.clone()));
+                                                }
+                                                if theme::outline_button_sized(ui, "Cancel", [62.0, 22.0]).clicked() {
+                                                    cancel_edit = true;
+                                                }
                                             });
-                                    }
-                                });
-                        }
-
-                        if is_editing {
-                            ui.add_space(4.0);
-                            ui.add(
-                                egui::TextEdit::multiline(&mut state.editing_msg_draft)
-                                    .desired_width((inner_w - 30.0).max(160.0))
-                                    .desired_rows(3),
-                            );
-                            ui.horizontal(|ui| {
-                                if theme::primary_blue_button(ui, "Save").clicked() {
-                                    save_edit = Some((i, state.editing_msg_draft.clone()));
+                                        } else {
+                                            let shown = if !stripped.trim().is_empty() {
+                                                stripped.as_str()
+                                            } else if is_this_streaming {
+                                                ""
+                                            } else {
+                                                cur.text.as_str()
+                                            };
+                                            if !shown.is_empty() {
+                                                render_message_body_styled(
+                                                    ui,
+                                                    shown,
+                                                    OutputRenderMode::Markdown,
+                                                    false,
+                                                    &format!("her_v3_m_{i}_{}", msg.active_version),
+                                                    !msg.is_user,
+                                                );
+                                            } else if is_this_streaming {
+                                                ui.label(RichText::new("Speaking...").font(theme::stats_font(11.0)).color(p.text_muted));
+                                            }
+                                        }
+                                    });
                                 }
-                                if theme::outline_button_sized(ui, "Cancel", [62.0, 22.0]).clicked() {
-                                    cancel_edit = true;
-                                }
-                            });
-                        } else {
-                            let shown = if !stripped.trim().is_empty() {
-                                stripped.as_str()
-                            } else if is_this_streaming {
-                                ""
-                            } else {
-                                cur.text.as_str()
-                            };
-                            if !shown.is_empty() {
-                                render_message_body_styled(
-                                    ui,
-                                    shown,
-                                    OutputRenderMode::Markdown,
-                                    false,
-                                    &format!("her_v3_m_{i}_{}", msg.active_version),
-                                    !msg.is_user,
-                                );
-                            } else if is_this_streaming {
-                                ui.label(RichText::new("Speaking...").font(theme::stats_font(11.0)).color(p.text_muted));
-                            }
-                        }
-
-                        if !is_editing && !is_this_streaming {
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                if theme::outline_button_sized(ui, "Copy", [44.0, 20.0]).clicked() {
-                                    copy_msg = Some(cur.text.clone());
-                                }
-                                if theme::outline_button_sized(ui, "Edit", [40.0, 20.0]).clicked() {
-                                    start_edit = Some((i, cur.text.clone()));
-                                }
-                                if !msg.is_user && !chat_streaming_now && srv_status == ServerStatus::Ready {
-                                    if theme::outline_button_sized(ui, "Regenerate", [78.0, 20.0]).clicked() {
-                                        regen_idx = Some(i);
-                                    }
-                                    if i + 1 == total_msgs
-                                        && theme::outline_button_sized(ui, "Continue", [64.0, 20.0]).clicked()
-                                    {
-                                        continue_idx = Some(i);
-                                    }
-                                }
-                                if !chat_streaming_now
-                                    && theme::tinted_outline_button_sized(
-                                        ui,
-                                        "Delete",
-                                        p.accent_red_bg,
-                                        p.accent_red,
-                                        p.accent_red,
-                                        [50.0, 20.0],
-                                    )
-                                    .clicked()
-                                {
-                                    delete_idx = Some(i);
-                                }
-                            });
-                        }
+                            },
+                        );
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(10.0);
                 }
             });
 
@@ -1755,55 +1839,64 @@ fn render_terminal_chat(
             state.editing_msg_idx = None;
         }
 
-        // Composer
-        ui.add_space(6.0);
+        // Composer (aligned strictly to the exact same feed_col_w / feed_pad as messages)
+        ui.add_space(8.0);
         let mut send = false;
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 88.0).max(120.0);
-            let comp_id = ui.make_persistent_id(("her_v3_composer", pid));
-            let resp = ui.add_sized(
-                [w, 54.0],
-                egui::TextEdit::multiline(&mut state.chat_input)
-                    .id(comp_id)
-                    .desired_width(w)
-                    .desired_rows(2)
-                    .hint_text("Message persona (Enter sends, Shift+Enter new line)..."),
-            );
-            if resp.has_focus()
-                && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift)
-                && !state.chat_input.trim().is_empty()
-                && !state.chat_streaming
-                && srv_status == ServerStatus::Ready
-            {
-                send = true;
-            }
-            if state.chat_streaming {
-                if theme::tinted_outline_button_sized(
-                    ui,
-                    "Stop",
-                    p.accent_red_bg,
-                    p.accent_red,
-                    p.accent_red,
-                    [76.0, 54.0],
-                )
-                .clicked()
-                {
-                    state.stop_chat_stream();
-                }
-            } else {
-                ui.add_enabled_ui(
-                    !state.chat_input.trim().is_empty() && srv_status == ServerStatus::Ready,
-                    |ui| {
-                        if theme::primary_blue_button_sized(ui, "Send", [76.0, 54.0]).clicked() {
-                            send = true;
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(feed_pad);
+            ui.allocate_ui_with_layout(
+                egui::vec2(feed_col_w, 52.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let w = (feed_col_w - 86.0).max(160.0);
+                    let comp_id = ui.make_persistent_id(("her_v3_composer", pid));
+                    let resp = ui.add_sized(
+                        [w, 50.0],
+                        egui::TextEdit::multiline(&mut state.chat_input)
+                            .id(comp_id)
+                            .desired_width(w)
+                            .desired_rows(2)
+                            .hint_text("Message persona (Enter sends, Shift+Enter new line)..."),
+                    );
+                    if resp.has_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift)
+                        && !state.chat_input.trim().is_empty()
+                        && !state.chat_streaming
+                        && srv_status == ServerStatus::Ready
+                    {
+                        send = true;
+                    }
+                    if state.chat_streaming {
+                        if theme::tinted_outline_button_sized(
+                            ui,
+                            "Stop",
+                            p.accent_red_bg,
+                            p.accent_red,
+                            p.accent_red,
+                            [76.0, 50.0],
+                        )
+                        .clicked()
+                        {
+                            state.stop_chat_stream();
                         }
-                    },
-                );
-            }
+                    } else {
+                        ui.add_enabled_ui(
+                            !state.chat_input.trim().is_empty() && srv_status == ServerStatus::Ready,
+                            |ui| {
+                                if theme::primary_blue_button_sized(ui, "Send", [76.0, 50.0]).clicked() {
+                                    send = true;
+                                }
+                            },
+                        );
+                    }
+                },
+            );
         });
 
-        // Bottom metrics strip
-        ui.add_space(4.0);
+        // Bottom metrics strip (aligned with composer column)
+        ui.add_space(6.0);
         let last_ai = state.chat_messages.iter().rev().find(|m| !m.is_user).map(|m| m.cur());
         let z1_len = state
             .active_persona()
@@ -1817,21 +1910,29 @@ fn render_terminal_chat(
             Some(ex) => (ex, false),
             None => (est_toks, true),
         };
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            for (k, v) in [
-                ("ttft:", last_ai.and_then(|v| v.ttft_secs).map(|s| format!("{s:.2}s")).unwrap_or_else(|| "-".into())),
-                ("gen t:", last_ai.and_then(|v| v.gen_secs).map(|s| format!("{s:.2}s")).unwrap_or_else(|| "-".into())),
-                ("speed:", last_ai.and_then(|v| v.tps).map(|s| format!("{s:.1} tok/s")).unwrap_or_else(|| "-".into())),
-                ("stop:", last_ai.and_then(|v| v.stop_reason.clone()).unwrap_or_else(|| "-".into())),
-                ("ctx filled:", format_her_ctx_fill(ctx_used, active_n_ctx.max(2048), is_est)),
-            ] {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    ui.label(RichText::new(k).font(theme::stats_font(10.0)).color(p.text_muted));
-                    ui.label(RichText::new(v).font(theme::stats_font(10.5)).color(p.text_secondary));
-                });
-            }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(feed_pad);
+            ui.allocate_ui_with_layout(
+                egui::vec2(feed_col_w, 18.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    for (k, v) in [
+                        ("ttft:", last_ai.and_then(|v| v.ttft_secs).map(|s| format!("{s:.2}s")).unwrap_or_else(|| "-".into())),
+                        ("gen t:", last_ai.and_then(|v| v.gen_secs).map(|s| format!("{s:.2}s")).unwrap_or_else(|| "-".into())),
+                        ("speed:", last_ai.and_then(|v| v.tps).map(|s| format!("{s:.1} tok/s")).unwrap_or_else(|| "-".into())),
+                        ("stop:", last_ai.and_then(|v| v.stop_reason.clone()).unwrap_or_else(|| "-".into())),
+                        ("ctx filled:", format_her_ctx_fill(ctx_used, active_n_ctx.max(2048), is_est)),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.label(RichText::new(k).font(theme::stats_font(10.0)).color(p.text_muted));
+                            ui.label(RichText::new(v).font(theme::stats_font(10.5)).color(p.text_secondary));
+                        });
+                    }
+                },
+            );
         });
 
         // Dispatch Send / Regenerate / Continue
