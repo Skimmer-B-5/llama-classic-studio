@@ -367,6 +367,10 @@ impl StudioApp {
         let mut load = self.chats[idx].load_params.clone();
         let detected_vram_mb = self.telemetry.lock().vram_total_mb;
         crate::server::enforce_low_vram_load_params(&mut load, detected_vram_mb);
+        if load.kv_cache_mode == KvCacheMode::HorizonKv {
+            let eff_sys = effective_system_prompt(&self.chats[idx]);
+            load.hkv_sink = crate::server::effective_hkv_sink(&load, &eff_sys);
+        }
         let inf = self.chats[idx].inference_params.clone();
         launch_server(
             Arc::clone(&self.server),
@@ -1300,8 +1304,14 @@ impl StudioApp {
                 self.chats.insert(0, c);
             }
             ChatAction::SelectChat(id) => {
+                let first_visit = self.chat_ui.visited_chat_scroll_ids.insert(id.clone());
                 self.prefs.active_chat_id = id;
                 save_preferences(&self.prefs);
+                // First time opening this chat in the session starts cleanly at the bottom;
+                // returning to a previously scrolled chat preserves its own independent scroll offset.
+                if first_visit {
+                    self.chat_ui.scroll_to_bottom = true;
+                }
                 let active_path = self.server.lock().loaded_model_path.clone();
                 let active_name = self.server.lock().loaded_model_name.clone();
                 let think = if !active_path.is_empty() {
@@ -1540,7 +1550,7 @@ impl StudioApp {
                         self.chat_ui.scroll_to_bottom = true;
                         let (stream_id, cancel) =
                             self.prepare_new_stream(snapshot.id.clone(), asst_id);
-                        let abort = stream_chat_completion(
+                        let abort = crate::server::stream_chat_completion_fresh(
                             &self.rt,
                             self.prefs.server_host.clone(),
                             self.prefs.server_port,
@@ -1577,7 +1587,7 @@ impl StudioApp {
 
                         let (stream_id, cancel) =
                             self.prepare_new_stream(snapshot.id.clone(), msg_id);
-                        let abort = stream_chat_completion(
+                        let abort = crate::server::stream_chat_completion_fresh(
                             &self.rt,
                             self.prefs.server_host.clone(),
                             self.prefs.server_port,
@@ -1639,7 +1649,7 @@ impl StudioApp {
 
                         let (stream_id, cancel) =
                             self.prepare_new_stream(snapshot.id.clone(), target_id);
-                        let abort = stream_chat_completion(
+                        let abort = crate::server::stream_chat_completion_fresh(
                             &self.rt,
                             self.prefs.server_host.clone(),
                             self.prefs.server_port,
@@ -1677,7 +1687,7 @@ impl StudioApp {
 
                         let (stream_id, cancel) =
                             self.prepare_new_stream(snapshot.id.clone(), asst_id);
-                        let abort = stream_chat_completion(
+                        let abort = crate::server::stream_chat_completion_fresh(
                             &self.rt,
                             self.prefs.server_host.clone(),
                             self.prefs.server_port,
@@ -1818,6 +1828,29 @@ impl StudioApp {
                 lp.gpu_offload_enabled = true;
                 save_chat(&self.chats[idx]);
                 self.set_toast("Applied 4GB VRAM Speed Profile");
+            }
+            ChatAction::SetResponseDepth { level, persist } => {
+                let idx = self.active_chat_index();
+                self.chats[idx].inference_params.response_depth = level;
+                if persist {
+                    save_chat(&self.chats[idx]);
+                }
+            }
+            ChatAction::SwitchUiLayout(mode) => {
+                self.prefs.ui_layout_mode = mode;
+                save_preferences(&self.prefs);
+                self.set_toast(format!("Switched UI to {}", mode.label()));
+            }
+            ChatAction::ClearHkvDiskCache => {
+                let (removed, freed) = crate::server::clear_hkv_disk_cache();
+                let mb = freed as f64 / (1024.0 * 1024.0);
+                if removed == 0 {
+                    self.set_toast("HorizonKV disk cache is already empty");
+                } else {
+                    self.set_toast(format!(
+                        "Cleared {removed} HorizonKV cache file(s), freed {mb:.1} MiB"
+                    ));
+                }
             }
             ChatAction::SavePreset(name) => {
                 let idx = self.active_chat_index();

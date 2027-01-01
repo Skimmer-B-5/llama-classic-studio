@@ -397,8 +397,42 @@ pub fn render_settings_panel(
                                 "Tokens to generate",
                                 "n_predict",
                                 &mut chat.inference_params.n_predict,
-                                "Maximum reply length per turn (-1 = unlimited). Increase: permits longer answers; Decrease: cuts responses off earlier.",
+                                "Maximum reply ceiling per turn (-1 = unlimited). Use the 7-stage Response Depth slider below to ask the model for shorter/longer replies naturally without mid-sentence cutoffs.",
                             );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Response Depth & Variety")
+                                        .size(12.0)
+                                        .color(theme::p().accent_blue_pill_fg),
+                                )
+                                .on_hover_text(
+                                    "7-stage magnetic slider. Minimal asks the model to write only 1-2 short sentences; higher stages invite deeper, higher-variety answers without hard token cutoffs.",
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} ({}/7)",
+                                            chat.inference_params.response_depth.label(),
+                                            chat.inference_params.response_depth.index() + 1
+                                        ))
+                                        .font(theme::stats_font(11.0))
+                                        .color(theme::p().text_primary),
+                                    );
+                                });
+                            });
+                            if render_magnetic_depth_slider(ui, &mut chat.inference_params.response_depth, false) {
+                                dirty = true;
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · prompt-guided (no token cutoff)",
+                                    chat.inference_params.response_depth.target_hint()
+                                ))
+                                .size(10.5)
+                                .color(theme::p().text_muted),
+                            );
+                            ui.add_space(4.0);
                             dirty |= param_row_u32(
                                 ui,
                                 "CPU Threads",
@@ -763,76 +797,238 @@ pub fn render_settings_panel(
                                 "Physical GPU chunk size per step. Increase: higher prompt throughput when VRAM allows; Decrease: lower peak VRAM compute spike.",
                             );
 
-                            let fa_tip = "Fuses attention kernels to cut KV VRAM & boost speed. On/Auto: much smaller KV footprint & faster attention; Off: disables fused kernel (uses more VRAM).";
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Flash Attention").size(12.0).color(theme::p().text_secondary))
-                                    .on_hover_text(fa_tip);
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    egui::ComboBox::from_id_salt("flash_attn_combo")
-                                        .width(72.0)
-                                        .selected_text(chat.load_params.flash_attn.as_cli())
-                                        .show_ui(ui, |ui| {
-                                            for m in [FlashAttnMode::On, FlashAttnMode::Auto, FlashAttnMode::Off] {
-                                                if ui
-                                                    .selectable_value(&mut chat.load_params.flash_attn, m, m.as_cli())
-                                                    .changed()
-                                                {
-                                                    dirty = true;
-                                                }
+                            ui.add_space(8.0);
+                            // Mutually Exclusive KV Cache Engine Selector (Standard KV vs HorizonKV O(1) Rust)
+                            Frame::new()
+                                .fill(theme::p().bg_input)
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if chat.load_params.kv_cache_mode == KvCacheMode::HorizonKv {
+                                        theme::p().accent_green
+                                    } else {
+                                        theme::p().border
+                                    },
+                                ))
+                                .corner_radius(6.0)
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("KV Cache Engine")
+                                                .size(12.0)
+                                                .strong()
+                                                .color(theme::p().accent_blue_pill_fg),
+                                        )
+                                        .on_hover_text(
+                                            "Only one KV cache engine can be enabled at a time. Standard KV is exact full-context llama.cpp attention; HorizonKV uses O(1) VRAM sparse paging + Rust AVX2+FMA retrieval for 64K-256K context on 4 GB GPUs.",
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.label(
+                                                RichText::new("1 active at a time")
+                                                    .size(10.0)
+                                                    .color(theme::p().text_muted),
+                                            );
+                                        });
+                                    });
+                                    ui.add_space(4.0);
+                                    let is_std = chat.load_params.kv_cache_mode == KvCacheMode::Standard;
+                                    let is_hkv = chat.load_params.kv_cache_mode == KvCacheMode::HorizonKv;
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if theme::segmented_button(ui, "Standard KV", is_std)
+                                            .on_hover_text(
+                                                "Classic llama.cpp full-attention KV cache (CUDA / Vulkan / CPU). Exact attention, VRAM grows linearly with n_ctx.",
+                                            )
+                                            .clicked()
+                                            && !is_std
+                                        {
+                                            chat.load_params.kv_cache_mode = KvCacheMode::Standard;
+                                            if chat.load_params.n_ctx > 32768 {
+                                                chat.load_params.n_ctx = 8192;
                                             }
-                                        })
-                                        .response
-                                        .on_hover_text(fa_tip);
-                                    theme::param_key_pill(ui, "flash_attn");
-                                });
-                            });
+                                            dirty = true;
+                                        }
+                                        if theme::segmented_button(ui, "HorizonKV (O(1) Rust)", is_hkv)
+                                            .on_hover_text(
+                                                "Constant-VRAM O(1) sparse KV paging via Vulkan + llama_hkv_rs.dll (AVX2+FMA). Enables 64K-256K context on 4 GB VRAM. Lossy on global counting tasks and writes cold .blk files to disk.",
+                                            )
+                                            .clicked()
+                                            && !is_hkv
+                                        {
+                                            chat.load_params.kv_cache_mode = KvCacheMode::HorizonKv;
+                                            chat.load_params.flash_attn = FlashAttnMode::On;
+                                            if matches!(chat.load_params.cache_type_k, KvCacheType::F16 | KvCacheType::F32) {
+                                                chat.load_params.cache_type_k = KvCacheType::Q8_0;
+                                            }
+                                            if matches!(chat.load_params.cache_type_v, KvCacheType::F16 | KvCacheType::F32) {
+                                                chat.load_params.cache_type_v = KvCacheType::Q8_0;
+                                            }
+                                            if chat.load_params.n_ctx <= 8192 {
+                                                chat.load_params.n_ctx = 65536;
+                                            }
+                                            dirty = true;
+                                        }
+                                    });
 
-                            let kv_k_tip = "Storage precision of Key KV cache. F16/F32: highest precision & largest VRAM use; Q8_0: halves Key VRAM with minimal quality impact; Q4_0: smallest VRAM for larger n_ctx.";
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("KV Cache K").size(12.0).color(theme::p().text_secondary))
-                                    .on_hover_text(kv_k_tip);
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    egui::ComboBox::from_id_salt("kv_k_combo")
-                                        .width(82.0)
-                                        .selected_text(chat.load_params.cache_type_k.as_cli())
-                                        .show_ui(ui, |ui| {
-                                            for kv in [KvCacheType::Q8_0, KvCacheType::Q4_0, KvCacheType::F16, KvCacheType::F32] {
+                                    if is_hkv {
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(
+                                                "Active: Vulkan HorizonKV + Rust AVX2+FMA (Flash Attn ON, Q8_0 KV, -np 1). Click Apply & Reload Model.",
+                                            )
+                                            .size(10.5)
+                                            .color(theme::p().accent_green),
+                                        );
+                                        ui.add_space(4.0);
+                                        dirty |= param_row_u32(
+                                            ui,
+                                            "Hot Window (VRAM)",
+                                            "hkv_hot",
+                                            &mut chat.load_params.hkv_hot,
+                                            "Recent tokens kept hot in VRAM before cold block eviction (2048 for 4B, 1024 for 8B/12B).",
+                                        );
+                                        dirty |= param_row_u32(
+                                            ui,
+                                            "Retrieved Slots",
+                                            "hkv_ret",
+                                            &mut chat.load_params.hkv_ret,
+                                            "Cold KV token slots paged back into VRAM per refresh (1024 for 4B/12B, 512 for 8B).",
+                                        );
+                                        dirty |= param_row_u32(
+                                            ui,
+                                            "RAM LRU Cache (MiB)",
+                                            "hkv_ram_mb",
+                                            &mut chat.load_params.hkv_ram_mb,
+                                            "Host RAM flat-arena LRU budget across layers (256 MiB for 4B, 128 MiB for 8B/12B on 8 GB RAM).",
+                                        );
+                                        dirty |= param_row_u32(
+                                            ui,
+                                            "Refresh Interval N",
+                                            "hkv_refresh_n",
+                                            &mut chat.load_params.hkv_refresh_n,
+                                            "Max decode steps between forced cold refreshes (4 = balanced fast decode; 1 = every token).",
+                                        );
+                                        dirty |= param_row_f32(
+                                            ui,
+                                            "Cosine Drift Tau",
+                                            "hkv_drift_tau",
+                                            &mut chat.load_params.hkv_drift_tau,
+                                            0.01,
+                                            "Query cosine drift threshold triggering immediate early refresh (0.38 recommended).",
+                                        );
+                                        if ui
+                                            .checkbox(
+                                                &mut chat.load_params.hkv_use_disk,
+                                                "Page cold KV blocks to NVMe disk",
+                                            )
+                                            .on_hover_text(
+                                                "Stores cold Q8_0 KV blocks in AppData/hkv_cache (~16.6 MiB/1K tokens on 4B, ~66 MiB/1K on 8B). Uncheck to keep cold blocks in host RAM only.",
+                                            )
+                                            .changed()
+                                        {
+                                            dirty = true;
+                                        }
+                                        let disk_mb = crate::server::hkv_disk_cache_bytes() as f64 / (1024.0 * 1024.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!("HKV disk cache: {disk_mb:.1} MiB"))
+                                                    .size(10.5)
+                                                    .color(theme::p().text_muted),
+                                            );
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                 if ui
-                                                    .selectable_value(&mut chat.load_params.cache_type_k, kv, kv.label())
-                                                    .changed()
+                                                    .small_button("Clear HKV Cache")
+                                                    .on_hover_text("Deletes saved .blk files in AppData/hkv_cache to reclaim SSD space.")
+                                                    .clicked()
                                                 {
-                                                    dirty = true;
+                                                    action = ChatAction::ClearHkvDiskCache;
                                                 }
-                                            }
-                                        })
-                                        .response
+                                            });
+                                        });
+                                    }
+                                });
+
+                            if chat.load_params.kv_cache_mode == KvCacheMode::Standard {
+                                ui.add_space(4.0);
+                                let fa_tip = "Fuses attention kernels to cut KV VRAM & boost speed. On/Auto: much smaller KV footprint & faster attention; Off: disables fused kernel (uses more VRAM).";
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Flash Attention").size(12.0).color(theme::p().text_secondary))
+                                        .on_hover_text(fa_tip);
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        egui::ComboBox::from_id_salt("flash_attn_combo")
+                                            .width(72.0)
+                                            .selected_text(chat.load_params.flash_attn.as_cli())
+                                            .show_ui(ui, |ui| {
+                                                for m in [FlashAttnMode::On, FlashAttnMode::Auto, FlashAttnMode::Off] {
+                                                    if ui
+                                                        .selectable_value(&mut chat.load_params.flash_attn, m, m.as_cli())
+                                                        .changed()
+                                                    {
+                                                        dirty = true;
+                                                    }
+                                                }
+                                            })
+                                            .response
+                                            .on_hover_text(fa_tip);
+                                        theme::param_key_pill(ui, "flash_attn");
+                                    });
+                                });
+
+                                let kv_k_tip = "Storage precision of Key KV cache. F16/F32: highest precision & largest VRAM use; Q8_0: halves Key VRAM with minimal quality impact; Q4_0: smallest VRAM for larger n_ctx.";
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("KV Cache K").size(12.0).color(theme::p().text_secondary))
                                         .on_hover_text(kv_k_tip);
-                                    theme::param_key_pill(ui, "cache_type_k");
-                                });
-                            });
-                            let kv_v_tip = "Storage precision of Value KV cache. F16/F32: max fidelity & VRAM; Q8_0: ~50% smaller VRAM (requires Flash Attention); Q4_0: max context savings.";
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("KV Cache V").size(12.0).color(theme::p().text_secondary))
-                                    .on_hover_text(kv_v_tip);
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    egui::ComboBox::from_id_salt("kv_v_combo")
-                                        .width(82.0)
-                                        .selected_text(chat.load_params.cache_type_v.as_cli())
-                                        .show_ui(ui, |ui| {
-                                            for kv in [KvCacheType::Q8_0, KvCacheType::Q4_0, KvCacheType::F16, KvCacheType::F32] {
-                                                if ui
-                                                    .selectable_value(&mut chat.load_params.cache_type_v, kv, kv.label())
-                                                    .changed()
-                                                {
-                                                    dirty = true;
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        egui::ComboBox::from_id_salt("kv_k_combo")
+                                            .width(82.0)
+                                            .selected_text(chat.load_params.cache_type_k.as_cli())
+                                            .show_ui(ui, |ui| {
+                                                for kv in [KvCacheType::Q8_0, KvCacheType::Q4_0, KvCacheType::F16, KvCacheType::F32] {
+                                                    if ui
+                                                        .selectable_value(&mut chat.load_params.cache_type_k, kv, kv.label())
+                                                        .changed()
+                                                    {
+                                                        dirty = true;
+                                                    }
                                                 }
-                                            }
-                                        })
-                                        .response
-                                        .on_hover_text(kv_v_tip);
-                                    theme::param_key_pill(ui, "cache_type_v");
+                                            })
+                                            .response
+                                            .on_hover_text(kv_k_tip);
+                                        theme::param_key_pill(ui, "cache_type_k");
+                                    });
                                 });
-                            });
+                                let kv_v_tip = "Storage precision of Value KV cache. F16/F32: max fidelity & VRAM; Q8_0: ~50% smaller VRAM (requires Flash Attention); Q4_0: max context savings.";
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("KV Cache V").size(12.0).color(theme::p().text_secondary))
+                                        .on_hover_text(kv_v_tip);
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        egui::ComboBox::from_id_salt("kv_v_combo")
+                                            .width(82.0)
+                                            .selected_text(chat.load_params.cache_type_v.as_cli())
+                                            .show_ui(ui, |ui| {
+                                                for kv in [KvCacheType::Q8_0, KvCacheType::Q4_0, KvCacheType::F16, KvCacheType::F32] {
+                                                    if ui
+                                                        .selectable_value(&mut chat.load_params.cache_type_v, kv, kv.label())
+                                                        .changed()
+                                                    {
+                                                        dirty = true;
+                                                    }
+                                                }
+                                            })
+                                            .response
+                                            .on_hover_text(kv_v_tip);
+                                        theme::param_key_pill(ui, "cache_type_v");
+                                    });
+                                });
+
+                                dirty |= param_row_u32(
+                                    ui,
+                                    "Prefix Cache Reuse",
+                                    "cache_reuse",
+                                    &mut chat.load_params.cache_reuse,
+                                    "Min shared prefix tokens needed to reuse KV cache across turns (0 = off). Nonzero small values speed up multi-turn chats; Increasing raises threshold before reusing cache.",
+                                );
+                            }
 
                             dirty |= param_row_u32(
                                 ui,
@@ -840,13 +1036,6 @@ pub fn render_settings_panel(
                                 "n_cpu_moe",
                                 &mut chat.load_params.n_cpu_moe,
                                 "Mixture-of-Experts routed experts kept on CPU (0 = auto). Increase: saves VRAM on large MoE models; Decrease: speeds generation if experts fit on GPU.",
-                            );
-                            dirty |= param_row_u32(
-                                ui,
-                                "Prefix Cache Reuse",
-                                "cache_reuse",
-                                &mut chat.load_params.cache_reuse,
-                                "Min shared prefix tokens needed to reuse KV cache across turns (0 = off). Nonzero small values speed up multi-turn chats; Increasing raises threshold before reusing cache.",
                             );
 
                             ui.add_space(4.0);

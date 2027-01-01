@@ -440,6 +440,39 @@ fn render_tab_body(
                 });
                 ui.add_space(14.0);
 
+                // Separate UI Mode Switcher (Classic Studio vs Minimal Material 3 Decluttered)
+                Frame::new()
+                    .fill(theme::p().bg_input)
+                    .stroke(Stroke::new(1.0, theme::p().border_subtle))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("Chat UI Layout")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(theme::p().text_primary),
+                            );
+                            ui.add_space(8.0);
+                            for mode in [UiLayoutMode::Classic, UiLayoutMode::Minimal] {
+                                let active = prefs.ui_layout_mode == mode;
+                                if theme::segmented_button(ui, mode.label(), active)
+                                    .on_hover_text(match mode {
+                                        UiLayoutMode::Classic => "Full Classic Orchord Studio layout (unchanged).",
+                                        UiLayoutMode::Minimal => "Separate decluttered Material 3 chat UI with only essential controls (KV engine, 7-stage Depth slider, Thinking, Quick-Tinker drawer).",
+                                    })
+                                    .clicked()
+                                    && !active
+                                {
+                                    prefs.ui_layout_mode = mode;
+                                    action = SettingsAction::SavePrefs;
+                                }
+                            }
+                        });
+                    });
+                ui.add_space(14.0);
+
                 let mut theme_cards = vec![
                     (
                         AppTheme::OrchordMidnight,

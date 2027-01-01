@@ -985,6 +985,8 @@ impl eframe::App for StudioApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let _ = self.remote.stop_and_take_snapshot();
         self.her_state.shutdown_background();
+        self.server.lock().stop();
+        let _ = crate::server::clear_hkv_disk_cache();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1162,25 +1164,88 @@ impl eframe::App for StudioApp {
             }
         }
 
-        self.render_bottom_bar(ui, srv_status, &loaded_name, downloading_now, completed_now);
-        self.render_nav_rail(ui);
-        self.render_top_chrome(
-            ui,
-            &tel,
-            srv_status,
-            &loaded_path,
-            &loaded_name,
-            loading_stage.as_deref(),
-        );
-        self.render_workspace_body(
-            ui,
-            &tel,
-            srv_status,
-            &loaded_path,
-            &loaded_name,
-            &srv_logs,
-            srv_err.as_deref(),
-        );
+        if self.prefs.ui_layout_mode == UiLayoutMode::Minimal && self.nav == NavTab::Chat {
+            let idx = self.active_chat_index();
+            let all_models = Arc::clone(&self.local_models);
+            let quick_rewrites = Arc::clone(&self.quick_rewrite_presets_arc);
+            let min_act = crate::ui_minimal::render_minimal_material_chat(
+                ui,
+                &mut self.chats,
+                idx,
+                &self.story_folders,
+                &self.summaries,
+                &all_models,
+                &loaded_path,
+                &loaded_name,
+                srv_status,
+                self.active_abort.is_some(),
+                self.prefs.render_mode,
+                &mut self.chat_ui,
+                &quick_rewrites,
+            );
+            match min_act {
+                crate::ui_minimal::MinimalAction::None => {}
+                crate::ui_minimal::MinimalAction::Chat(act) => {
+                    self.handle_chat_action(&ctx, act);
+                }
+                crate::ui_minimal::MinimalAction::Navigate(tab) => {
+                    self.handle_page_action(PageAction::Navigate(tab));
+                }
+                crate::ui_minimal::MinimalAction::OpenSearchModal => {
+                    self.show_fts_modal = true;
+                    self.fts_focus_pending = true;
+                    if let Some(ref mut fts) = self.fts_index {
+                        let _ = fts.sync_chats(&self.chats);
+                        let _ = fts.sync_summaries(&self.summaries, &self.chats);
+                        self.fts_results = fts.search(&self.fts_query, 40);
+                    }
+                }
+                crate::ui_minimal::MinimalAction::OpenDownloads => {
+                    self.show_downloads_drawer = true;
+                    self.handle_page_action(PageAction::Navigate(NavTab::Search));
+                }
+                crate::ui_minimal::MinimalAction::LoadModel(model) => {
+                    self.load_model(model);
+                }
+                crate::ui_minimal::MinimalAction::UnloadModel => {
+                    self.server.lock().stop();
+                    self.set_toast("Model unloaded and HorizonKV session cache cleared");
+                }
+                crate::ui_minimal::MinimalAction::ToggleThinking(enabled) => {
+                    let p = if !loaded_path.is_empty() {
+                        loaded_path.clone()
+                    } else {
+                        self.chats[idx].last_model_path.clone()
+                    };
+                    self.set_model_thinking_enabled(&p, enabled);
+                }
+                crate::ui_minimal::MinimalAction::SwitchToClassicUi => {
+                    self.prefs.ui_layout_mode = UiLayoutMode::Classic;
+                    save_preferences(&self.prefs);
+                    self.set_toast("Switched back to Classic Studio UI");
+                }
+            }
+        } else {
+            self.render_bottom_bar(ui, srv_status, &loaded_name, downloading_now, completed_now);
+            self.render_nav_rail(ui);
+            self.render_top_chrome(
+                ui,
+                &tel,
+                srv_status,
+                &loaded_path,
+                &loaded_name,
+                loading_stage.as_deref(),
+            );
+            self.render_workspace_body(
+                ui,
+                &tel,
+                srv_status,
+                &loaded_path,
+                &loaded_name,
+                &srv_logs,
+                srv_err.as_deref(),
+            );
+        }
         self.render_downloads_window(&ctx);
         let (sum_source, sum_saved) = if self.summary_ui.open {
             (

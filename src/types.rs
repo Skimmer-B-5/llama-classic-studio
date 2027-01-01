@@ -18,6 +18,22 @@ pub enum NavTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UiLayoutMode {
+    #[default]
+    Classic,
+    Minimal,
+}
+
+impl UiLayoutMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic Studio",
+            Self::Minimal => "Minimal Material (Decluttered)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum AppTheme {
     #[default]
     OrchordMidnight,
@@ -231,6 +247,146 @@ impl BackendKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum KvCacheMode {
+    #[default]
+    Standard,
+    HorizonKv,
+}
+
+#[allow(dead_code)]
+impl KvCacheMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Standard => "Standard KV",
+            Self::HorizonKv => "HorizonKV (O(1) Rust)",
+        }
+    }
+
+    pub fn short_badge(&self) -> &'static str {
+        match self {
+            Self::Standard => "Std KV",
+            Self::HorizonKv => "HorizonKV",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ResponseDepthLevel {
+    Minimal = 0,
+    Brief = 1,
+    Concise = 2,
+    #[default]
+    Balanced = 3,
+    Detailed = 4,
+    Expansive = 5,
+    Maximum = 6,
+}
+
+impl ResponseDepthLevel {
+    pub const ALL: [ResponseDepthLevel; 7] = [
+        Self::Minimal,
+        Self::Brief,
+        Self::Concise,
+        Self::Balanced,
+        Self::Detailed,
+        Self::Expansive,
+        Self::Maximum,
+    ];
+
+    pub fn index(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_index(idx: u8) -> Self {
+        match idx {
+            0 => Self::Minimal,
+            1 => Self::Brief,
+            2 => Self::Concise,
+            3 => Self::Balanced,
+            4 => Self::Detailed,
+            5 => Self::Expansive,
+            _ => Self::Maximum,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Minimal => "Minimal",
+            Self::Brief => "Brief",
+            Self::Concise => "Concise",
+            Self::Balanced => "Balanced",
+            Self::Detailed => "Detailed",
+            Self::Expansive => "Expansive",
+            Self::Maximum => "Maximum",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Minimal => "Min",
+            Self::Brief => "Brf",
+            Self::Concise => "Con",
+            Self::Balanced => "Bal",
+            Self::Detailed => "Det",
+            Self::Expansive => "Exp",
+            Self::Maximum => "Max",
+        }
+    }
+
+    pub fn target_hint(self) -> &'static str {
+        match self {
+            Self::Minimal => "1-2 sentences · tightest",
+            Self::Brief => "2-4 sentences · punchy",
+            Self::Concise => "1-2 short paragraphs",
+            Self::Balanced => "Natural default",
+            Self::Detailed => "Thorough + examples",
+            Self::Expansive => "Multi-angle · high variety",
+            Self::Maximum => "Deep-dive · max variety",
+        }
+    }
+
+    /// Soft prompt instruction asking the model to write less or explore more naturally,
+    /// rather than truncating tokens mid-sentence.
+    pub fn prompt_directive(self) -> Option<&'static str> {
+        match self {
+            Self::Minimal => Some(
+                "Keep your response minimal: answer in 1 to 2 short, direct sentences only. Lead with the core answer immediately and omit filler, preamble, and elaboration.",
+            ),
+            Self::Brief => Some(
+                "Keep your response brief and compact: 2 to 4 crisp sentences focused directly on the main point, avoiding unnecessary background.",
+            ),
+            Self::Concise => Some(
+                "Keep your response concise: 1 to 2 tight, well-focused paragraphs covering only the most useful information.",
+            ),
+            Self::Balanced => None,
+            Self::Detailed => Some(
+                "Give a detailed, well-structured response with concrete reasoning, useful examples, and clear nuance.",
+            ),
+            Self::Expansive => Some(
+                "Give an expansive, richly varied response exploring multiple angles, vivid phrasing, concrete examples, and deeper context.",
+            ),
+            Self::Maximum => Some(
+                "Give a comprehensive, high-variety deep-dive covering full reasoning, alternative perspectives, subtle edge cases, rich examples, and expressive detail.",
+            ),
+        }
+    }
+
+    /// Gentle temperature offset so lower levels stay tighter/focused and higher levels
+    /// produce richer lexical & conceptual variety (never breaks greedy temp == 0.0).
+    pub fn temperature_delta(self) -> f32 {
+        match self {
+            Self::Minimal => -0.18,
+            Self::Brief => -0.10,
+            Self::Concise => -0.04,
+            Self::Balanced => 0.0,
+            Self::Detailed => 0.05,
+            Self::Expansive => 0.10,
+            Self::Maximum => 0.16,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoadParams {
@@ -246,6 +402,22 @@ pub struct LoadParams {
     pub flash_attn: FlashAttnMode,
     pub cache_type_k: KvCacheType,
     pub cache_type_v: KvCacheType,
+    #[serde(default)]
+    pub kv_cache_mode: KvCacheMode,
+    #[serde(default = "default_hkv_sink")]
+    pub hkv_sink: u32,
+    #[serde(default = "default_hkv_hot")]
+    pub hkv_hot: u32,
+    #[serde(default = "default_hkv_ret")]
+    pub hkv_ret: u32,
+    #[serde(default = "default_hkv_ram_mb")]
+    pub hkv_ram_mb: u32,
+    #[serde(default = "default_hkv_refresh_n")]
+    pub hkv_refresh_n: u32,
+    #[serde(default = "default_hkv_drift_tau")]
+    pub hkv_drift_tau: f32,
+    #[serde(default = "default_true")]
+    pub hkv_use_disk: bool,
     pub n_cpu_moe: u32,
     pub cache_reuse: u32,
     pub cont_batching: bool,
@@ -269,6 +441,24 @@ pub struct LoadParams {
 fn default_lora_scale() -> f32 {
     1.0
 }
+fn default_hkv_sink() -> u32 {
+    128
+}
+fn default_hkv_hot() -> u32 {
+    2048
+}
+fn default_hkv_ret() -> u32 {
+    1024
+}
+fn default_hkv_ram_mb() -> u32 {
+    256
+}
+fn default_hkv_refresh_n() -> u32 {
+    4
+}
+fn default_hkv_drift_tau() -> f32 {
+    0.38
+}
 
 impl Default for LoadParams {
     fn default() -> Self {
@@ -285,6 +475,14 @@ impl Default for LoadParams {
             flash_attn: FlashAttnMode::On,
             cache_type_k: KvCacheType::Q8_0,
             cache_type_v: KvCacheType::Q8_0,
+            kv_cache_mode: KvCacheMode::Standard,
+            hkv_sink: default_hkv_sink(),
+            hkv_hot: default_hkv_hot(),
+            hkv_ret: default_hkv_ret(),
+            hkv_ram_mb: default_hkv_ram_mb(),
+            hkv_refresh_n: default_hkv_refresh_n(),
+            hkv_drift_tau: default_hkv_drift_tau(),
+            hkv_use_disk: true,
             n_cpu_moe: 0,
             cache_reuse: 256,
             cont_batching: true,
@@ -344,6 +542,8 @@ pub struct InferenceParams {
     pub thinking_enabled: bool,
     #[serde(default)]
     pub thinking_one_shot: bool,
+    #[serde(default)]
+    pub response_depth: ResponseDepthLevel,
 }
 
 fn default_true() -> bool {
@@ -379,6 +579,7 @@ impl Default for InferenceParams {
             structured_output_spec: String::new(),
             thinking_enabled: true,
             thinking_one_shot: false,
+            response_depth: ResponseDepthLevel::Balanced,
         }
     }
 }
@@ -800,6 +1001,8 @@ pub struct AppPreferences {
     pub chat_line_height_mult: f32,
     #[serde(default)]
     pub model_thinking_enabled: BTreeMap<String, bool>,
+    #[serde(default)]
+    pub ui_layout_mode: UiLayoutMode,
 }
 
 fn default_chat_font_size() -> f32 {
@@ -848,6 +1051,7 @@ impl Default for AppPreferences {
             chat_font_size: default_chat_font_size(),
             chat_line_height_mult: default_chat_line_height_mult(),
             model_thinking_enabled: BTreeMap::new(),
+            ui_layout_mode: UiLayoutMode::Classic,
         }
     }
 }

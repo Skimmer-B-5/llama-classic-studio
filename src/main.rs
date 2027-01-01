@@ -18,6 +18,7 @@ mod system_info;
 mod theme;
 mod types;
 mod ui_chat;
+mod ui_minimal;
 mod ui_pages;
 mod ui_settings;
 mod ui_summary;

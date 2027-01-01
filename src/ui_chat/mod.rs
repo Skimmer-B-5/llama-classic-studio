@@ -50,6 +50,9 @@ pub struct ChatUiState {
     pub kv_cache_used_tokens: Option<usize>,
     pub kv_cache_total_tokens: Option<usize>,
     pub last_kv_poll_at: Option<std::time::Instant>,
+    pub visited_chat_scroll_ids: HashSet<String>,
+    pub minimal_tinker_open: bool,
+    pub minimal_sidebar_open: bool,
 }
 
 impl Default for ChatUiState {
@@ -95,6 +98,9 @@ impl Default for ChatUiState {
             kv_cache_used_tokens: None,
             kv_cache_total_tokens: None,
             last_kv_poll_at: None,
+            visited_chat_scroll_ids: HashSet::new(),
+            minimal_tinker_open: false,
+            minimal_sidebar_open: true,
         }
     }
 }
@@ -125,6 +131,12 @@ pub enum ChatAction {
     ReloadModelByPath(String),
     ReloadWithCurrentModel,
     ApplyFourGbFastProfile,
+    SetResponseDepth {
+        level: ResponseDepthLevel,
+        persist: bool,
+    },
+    ClearHkvDiskCache,
+    SwitchUiLayout(UiLayoutMode),
     SavePreset(String),
     OverridePreset,
     DiscardPresetChanges,
@@ -759,7 +771,7 @@ fn render_chat_messages(
     let scroll_avail_w = ui.available_width().max(120.0);
 
     ScrollArea::vertical()
-        .id_salt("chat_messages_scroll")
+        .id_salt(("chat_messages_scroll", chat.id.as_str()))
         .auto_shrink([false, false])
         .stick_to_bottom(true)
         .show_viewport(ui, |ui, viewport| {
@@ -2124,6 +2136,97 @@ fn render_chat_footer(
                             }
                         }
 
+                        // Compact 7-Stage Magnetic Response Depth Slider + Active KV Mode Pill
+                        // NOTE: Stage label is placed in a FIXED-WIDTH slot to the RIGHT of the
+                        // slider so changing from "Brief" to "Expansive" NEVER shifts the rail!
+                        {
+                            let mut cur_depth = chat.inference_params.response_depth;
+                            let is_hkv = chat.load_params.kv_cache_mode == KvCacheMode::HorizonKv;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.label(
+                                    RichText::new("Depth")
+                                        .size(11.0)
+                                        .color(theme::p().text_muted),
+                                )
+                                .on_hover_text(
+                                    "7-stage magnetic response length & variety slider. Guides the model via prompt rather than cutting off tokens mid-sentence.",
+                                );
+
+                                let slider_w = (comp_w - 256.0).clamp(126.0, 250.0);
+                                let (changed, committed) =
+                                    render_magnetic_depth_slider_ex(ui, &mut cur_depth, true, slider_w);
+                                if changed || committed {
+                                    action = ChatAction::SetResponseDepth {
+                                        level: cur_depth,
+                                        persist: committed,
+                                    };
+                                }
+
+                                let stage_fg = match cur_depth {
+                                    ResponseDepthLevel::Minimal | ResponseDepthLevel::Brief => {
+                                        theme::p().accent_amber
+                                    }
+                                    ResponseDepthLevel::Balanced | ResponseDepthLevel::Concise => {
+                                        theme::p().accent_blue_pill_fg
+                                    }
+                                    _ => theme::p().accent_green,
+                                };
+                                ui.allocate_ui_with_layout(
+                                    vec2(72.0, 20.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(cur_depth.label())
+                                                .size(11.0)
+                                                .strong()
+                                                .color(stage_fg),
+                                        )
+                                        .on_hover_text(cur_depth.target_hint());
+                                    },
+                                );
+
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let kv_lbl = if is_hkv {
+                                        "HorizonKV · Rust"
+                                    } else {
+                                        "Standard KV"
+                                    };
+                                    let (kv_bg, kv_fg, kv_border) = if is_hkv {
+                                        (
+                                            theme::p().accent_green_bg,
+                                            theme::p().accent_green,
+                                            theme::p().accent_green,
+                                        )
+                                    } else {
+                                        (
+                                            theme::p().bg_input,
+                                            theme::p().text_muted,
+                                            theme::p().border,
+                                        )
+                                    };
+                                    let kv_btn = egui::Button::new(
+                                        RichText::new(kv_lbl).size(10.5).color(kv_fg),
+                                    )
+                                    .fill(kv_bg)
+                                    .stroke(Stroke::new(1.0, kv_border))
+                                    .corner_radius(10.0);
+                                    if ui
+                                        .add(kv_btn)
+                                        .on_hover_text(
+                                            "Active KV cache engine (Standard KV or HorizonKV O(1) Rust — mutually exclusive). Click to open GPU & KV Settings.",
+                                        )
+                                        .clicked()
+                                    {
+                                        state.show_settings_panel = true;
+                                        state.open_tools = true;
+                                        state.open_gpu_settings = true;
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                        }
+
                         // Composer Row
                         let comp_act =
                             render_chat_composer(ui, comp_w, server_status, is_streaming, state);
@@ -2148,6 +2251,185 @@ fn render_chat_footer(
         });
 
     action
+}
+
+pub fn render_magnetic_depth_slider(
+    ui: &mut Ui,
+    depth: &mut ResponseDepthLevel,
+    compact: bool,
+) -> bool {
+    let w = ui.available_width().max(126.0);
+    let (changed, committed) = render_magnetic_depth_slider_ex(ui, depth, compact, w);
+    changed || committed
+}
+
+/// Returns `(value_changed_now, should_persist_to_disk)` so dragging updates smoothly at 60 FPS
+/// without stalling on disk I/O every frame, and persists cleanly on click or drag release.
+pub fn render_magnetic_depth_slider_ex(
+    ui: &mut Ui,
+    depth: &mut ResponseDepthLevel,
+    compact: bool,
+    width: f32,
+) -> (bool, bool) {
+    let mut changed = false;
+    let mut committed = false;
+    let total_w = width.max(126.0);
+    let track_h = if compact { 22.0 } else { 28.0 };
+    let (rect, resp) = ui.allocate_exact_size(vec2(total_w, track_h), egui::Sense::click_and_drag());
+
+    let pad_x = 10.0;
+    let left_x = rect.left() + pad_x;
+    let right_x = (rect.right() - pad_x).max(left_x + 1.0);
+    let span = right_x - left_x;
+    let cy = rect.center().y;
+
+    let stage_x = |idx: u8| -> f32 { left_x + span * (idx as f32 / 6.0) };
+
+    let mut hovered_idx: Option<u8> = None;
+    if let Some(pos) = resp.hover_pos() {
+        let t = ((pos.x - left_x) / span).clamp(0.0, 1.0);
+        hovered_idx = Some((t * 6.0).round() as u8);
+    }
+
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    if (resp.clicked() || resp.dragged())
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let t = ((pos.x - left_x) / span).clamp(0.0, 1.0);
+        let snapped = ResponseDepthLevel::from_index((t * 6.0).round() as u8);
+        if snapped != *depth {
+            *depth = snapped;
+            changed = true;
+        }
+        if resp.clicked() {
+            committed = true;
+        }
+    }
+    if resp.drag_stopped() {
+        committed = true;
+    }
+
+    let active_idx = depth.index();
+    let anim_idx = ui.ctx().animate_value_with_time(
+        resp.id.with("mag_thumb_idx"),
+        active_idx as f32,
+        0.10,
+    );
+    let thumb_x = left_x + span * (anim_idx / 6.0).clamp(0.0, 1.0);
+    let accent = match *depth {
+        ResponseDepthLevel::Minimal | ResponseDepthLevel::Brief => theme::p().accent_amber,
+        ResponseDepthLevel::Concise | ResponseDepthLevel::Balanced => theme::p().accent_blue,
+        _ => theme::p().accent_green,
+    };
+
+    let painter = ui.painter();
+    let rail_h = 4.0;
+    let rail_rect = egui::Rect::from_min_max(
+        egui::pos2(left_x, cy - rail_h * 0.5),
+        egui::pos2(right_x, cy + rail_h * 0.5),
+    );
+    painter.rect_filled(rail_rect, 2.0, theme::p().border_strong);
+
+    if thumb_x > left_x {
+        let fill_rect = egui::Rect::from_min_max(
+            egui::pos2(left_x, cy - rail_h * 0.5),
+            egui::pos2(thumb_x, cy + rail_h * 0.5),
+        );
+        painter.rect_filled(fill_rect, 2.0, accent);
+    }
+
+    // 7 distinct magnetic tips along the rail
+    for i in 0..7u8 {
+        let nx = stage_x(i);
+        let is_active = i == active_idx;
+        let is_passed = i < active_idx;
+        let is_hov = hovered_idx == Some(i);
+
+        if !compact {
+            painter.line_segment(
+                [egui::pos2(nx, cy + 6.0), egui::pos2(nx, cy + 10.0)],
+                Stroke::new(
+                    1.0,
+                    if is_active {
+                        accent
+                    } else {
+                        theme::p().border_strong
+                    },
+                ),
+            );
+        }
+
+        if is_hov && !is_active {
+            painter.circle_stroke(
+                egui::pos2(nx, cy),
+                6.5,
+                Stroke::new(1.2, accent.gamma_multiply(0.55)),
+            );
+        }
+
+        let dot_r = if is_active { 3.5 } else { 2.8 };
+        let dot_col = if is_passed || is_active {
+            accent
+        } else {
+            theme::p().text_muted
+        };
+        painter.circle_filled(egui::pos2(nx, cy), dot_r, dot_col);
+    }
+
+    // Smoothly snapped magnetic thumb with outer ring
+    let thumb_r = if resp.dragged() || resp.hovered() { 7.0 } else { 6.0 };
+    painter.circle_filled(
+        egui::pos2(thumb_x, cy),
+        thumb_r + 2.5,
+        accent.gamma_multiply(0.22),
+    );
+    painter.circle_filled(egui::pos2(thumb_x, cy), thumb_r, theme::p().bg_panel);
+    painter.circle_stroke(egui::pos2(thumb_x, cy), thumb_r, Stroke::new(2.0, accent));
+    painter.circle_filled(egui::pos2(thumb_x, cy), 2.4, accent);
+
+    let tip_stage = hovered_idx
+        .map(ResponseDepthLevel::from_index)
+        .unwrap_or(*depth);
+    resp.on_hover_text(format!(
+        "Stage {}/7: {} ({})\nAsks the model to adjust response length & variety via prompt — never truncates mid-sentence.",
+        tip_stage.index() + 1,
+        tip_stage.label(),
+        tip_stage.target_hint()
+    ));
+
+    if !compact {
+        ui.horizontal(|ui| {
+            let step_w = (total_w / 7.0).max(24.0);
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for lvl in ResponseDepthLevel::ALL {
+                let sel = lvl == *depth;
+                let col = if sel { accent } else { theme::p().text_muted };
+                let btn = egui::Button::new(
+                    RichText::new(lvl.short_label())
+                        .size(10.0)
+                        .color(col)
+                        .strong(),
+                )
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::NONE);
+                if ui
+                    .add_sized([step_w, 16.0], btn)
+                    .on_hover_text(format!("{}: {}", lvl.label(), lvl.target_hint()))
+                    .clicked()
+                    && !sel
+                {
+                    *depth = lvl;
+                    changed = true;
+                    committed = true;
+                }
+            }
+        });
+    }
+
+    (changed, committed)
 }
 
 fn render_chat_composer(
@@ -3054,5 +3336,50 @@ mod tests {
             "Single click on Thinking header must minimize the thinking block"
         );
         assert!(st.editing_msg.is_none(), "Minimizing Thinking must not open inline editor");
+    }
+
+    #[test]
+    fn magnetic_depth_slider_drags_smoothly_across_all_7_stages_without_oscillation() {
+        let ctx = egui::Context::default();
+        let mut depth = ResponseDepthLevel::Minimal;
+        let mut slider_rect = egui::Rect::NOTHING;
+
+        let mut out0 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let r0 = ui.cursor().min;
+                let _ = render_magnetic_depth_slider_ex(ui, &mut depth, true, 210.0);
+                slider_rect = egui::Rect::from_min_size(r0, vec2(210.0, 22.0));
+            });
+        });
+        out0.textures_delta.clear();
+
+        let left_x = slider_rect.left() + 10.0;
+        let span = (slider_rect.width() - 20.0).max(1.0);
+        let cy = slider_rect.center().y;
+
+        for target in 0..7u8 {
+            let px = left_x + span * (target as f32 / 6.0);
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::PointerMoved(egui::pos2(px, cy)));
+            if target == 0 {
+                input.events.push(egui::Event::PointerButton {
+                    pos: egui::pos2(px, cy),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = render_magnetic_depth_slider_ex(ui, &mut depth, true, 210.0);
+                });
+            });
+            out.textures_delta.clear();
+            assert_eq!(
+                depth.index(),
+                target,
+                "expected magnetic snap to stage {target}"
+            );
+        }
     }
 }

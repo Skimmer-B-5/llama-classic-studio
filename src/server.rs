@@ -167,12 +167,104 @@ impl ServerHandle {
             let _ = c.kill();
             let _ = c.wait();
         }
+        // Automatically purge HorizonKV session .blk files whenever a server session closes
+        let _ = clear_hkv_disk_cache();
         self.status = ServerStatus::Stopped;
         self.loaded_model_path.clear();
         self.loaded_model_name.clear();
         self.last_error = None;
         self.loading_stage = None;
     }
+}
+
+impl Drop for ServerHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub fn hkv_cache_dir() -> PathBuf {
+    app_data_dir().join("hkv_cache")
+}
+
+pub fn hkv_disk_cache_bytes() -> u64 {
+    let dir = hkv_cache_dir();
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum()
+}
+
+/// Computes the pinned attention-sink size for HorizonKV so long character role cards /
+/// system prompts are NEVER evicted into cold blocks (preventing role amnesia & hallucination).
+pub fn effective_hkv_sink(load: &LoadParams, effective_sys_prompt: &str) -> u32 {
+    let sys_toks = if effective_sys_prompt.trim().is_empty() {
+        0
+    } else {
+        estimate_tokens(effective_sys_prompt) as u32
+    };
+    let needed = if sys_toks > 0 {
+        sys_toks.saturating_add(64)
+    } else {
+        0
+    };
+    load.hkv_sink.max(needed).clamp(128, 1024)
+}
+
+pub fn clear_hkv_disk_cache() -> (usize, u64) {
+    let dir = hkv_cache_dir();
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return (0, 0);
+    };
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+            && std::fs::remove_file(&p).is_ok()
+        {
+            removed += 1;
+            freed += meta.len();
+        }
+    }
+    (removed, freed)
+}
+
+pub fn resolve_hkv_backend_exe(kind: BackendKind, custom_path: &str) -> Option<PathBuf> {
+    if kind == BackendKind::Custom {
+        let p = PathBuf::from(custom_path.trim());
+        return p.exists().then_some(p);
+    }
+
+    let mut search_roots = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        search_roots.push(dir.to_path_buf());
+        if let Some(p1) = dir.parent() {
+            search_roots.push(p1.to_path_buf());
+            if let Some(p2) = p1.parent() {
+                search_roots.push(p2.to_path_buf());
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        search_roots.push(cwd);
+    }
+    search_roots.push(crate::storage::app_data_dir());
+
+    for root in search_roots {
+        let cand = root.join("backends").join("vulkan-hkv").join("llama-server.exe");
+        if cand.exists() {
+            return Some(cand);
+        }
+    }
+    None
 }
 
 pub fn resolve_backend_exe(kind: BackendKind, custom_path: &str) -> Option<PathBuf> {
@@ -239,6 +331,23 @@ pub fn build_server_args(
     port: u16,
     cors: bool,
 ) -> Vec<String> {
+    let use_hkv = load.kv_cache_mode == KvCacheMode::HorizonKv;
+    let eff_fa = if use_hkv {
+        FlashAttnMode::On
+    } else {
+        load.flash_attn
+    };
+    let eff_kv_k = if use_hkv && matches!(load.cache_type_k, KvCacheType::F16 | KvCacheType::F32) {
+        KvCacheType::Q8_0
+    } else {
+        load.cache_type_k
+    };
+    let eff_kv_v = if use_hkv && matches!(load.cache_type_v, KvCacheType::F16 | KvCacheType::F32) {
+        KvCacheType::Q8_0
+    } else {
+        load.cache_type_v
+    };
+
     let mut args = vec![
         "-m".to_string(),
         model.path.clone(),
@@ -261,11 +370,11 @@ pub fn build_server_args(
         "-fit".to_string(),
         "off".to_string(),
         "--flash-attn".to_string(),
-        load.flash_attn.as_cli().to_string(),
+        eff_fa.as_cli().to_string(),
         "--cache-type-k".to_string(),
-        load.cache_type_k.as_cli().to_string(),
+        eff_kv_k.as_cli().to_string(),
         "--cache-type-v".to_string(),
-        load.cache_type_v.as_cli().to_string(),
+        eff_kv_v.as_cli().to_string(),
     ];
 
     let ngl = if load.backend_kind == BackendKind::Cpu || !load.gpu_offload_enabled {
@@ -290,14 +399,38 @@ pub fn build_server_args(
     } else {
         args.push("--no-cont-batching".to_string());
     }
-    if load.context_shift {
-        args.push("--context-shift".to_string());
+    if use_hkv {
+        // Mutually exclusive HorizonKV O(1) sparse paging mode (disables standard KV shift/reuse)
+        args.push("--hkv".to_string());
+        if load.hkv_use_disk {
+            let dir = hkv_cache_dir();
+            args.push("--hkv-dir".to_string());
+            args.push(dir.to_string_lossy().to_string());
+        }
+        args.push("--hkv-sink".to_string());
+        args.push(load.hkv_sink.max(16).to_string());
+        args.push("--hkv-hot".to_string());
+        args.push(load.hkv_hot.max(128).to_string());
+        args.push("--hkv-ret".to_string());
+        args.push(load.hkv_ret.max(128).to_string());
+        args.push("--hkv-block-size".to_string());
+        args.push("16".to_string());
+        args.push("--hkv-ram-mb".to_string());
+        args.push(load.hkv_ram_mb.clamp(32, 4096).to_string());
+        args.push("--hkv-refresh-n".to_string());
+        args.push(load.hkv_refresh_n.clamp(1, 16).to_string());
+        args.push("--hkv-drift-tau".to_string());
+        args.push(format!("{:.2}", load.hkv_drift_tau.clamp(0.05, 0.95)));
     } else {
-        args.push("--no-context-shift".to_string());
-    }
-    if load.cache_reuse > 0 {
-        args.push("--cache-reuse".to_string());
-        args.push(load.cache_reuse.to_string());
+        if load.context_shift {
+            args.push("--context-shift".to_string());
+        } else {
+            args.push("--no-context-shift".to_string());
+        }
+        if load.cache_reuse > 0 {
+            args.push("--cache-reuse".to_string());
+            args.push(load.cache_reuse.to_string());
+        }
     }
     let slots_dir = app_data_dir().join("slots");
     args.push("--slot-save-path".to_string());
@@ -364,23 +497,41 @@ pub fn launch_server(
     port: u16,
     cors: bool,
 ) {
-    let exe_opt = resolve_backend_exe(load.backend_kind, &load.custom_server_path);
+    let use_hkv = load.kv_cache_mode == KvCacheMode::HorizonKv;
+    let exe_opt = if use_hkv {
+        resolve_hkv_backend_exe(load.backend_kind, &load.custom_server_path)
+    } else {
+        resolve_backend_exe(load.backend_kind, &load.custom_server_path)
+    };
     let Some(exe) = exe_opt else {
         let mut g = handle.lock();
         g.status = ServerStatus::Error;
-        g.last_error = Some(format!(
-            "Could not locate llama-server.exe for {:?}. Check backends/ folder or set Custom Binary path.",
-            load.backend_kind
-        ));
+        g.last_error = Some(if use_hkv {
+            "Could not locate HorizonKV llama-server.exe in backends/vulkan-hkv/. Switch back to Standard KV or restore backends/vulkan-hkv/.".to_string()
+        } else {
+            format!(
+                "Could not locate llama-server.exe for {:?}. Check backends/ folder or set Custom Binary path.",
+                load.backend_kind
+            )
+        });
         return;
     };
+
+    if use_hkv && load.hkv_use_disk {
+        let _ = std::fs::create_dir_all(hkv_cache_dir());
+        let _ = clear_hkv_disk_cache();
+    }
 
     let args = build_server_args(&model, &load, &inf, &host, port, cors);
     {
         let mut g = handle.lock();
         g.stop();
         g.status = ServerStatus::Starting;
-        g.loading_stage = Some("Starting llama-server...".to_string());
+        g.loading_stage = Some(if use_hkv {
+            "Starting HorizonKV (Rust O(1)) llama-server...".to_string()
+        } else {
+            "Starting llama-server...".to_string()
+        });
         g.loaded_model_path = model.path.clone();
         g.loaded_model_name = model.display_name.clone();
         g.port = port;
@@ -392,6 +543,9 @@ pub fn launch_server(
     let mut cmd = Command::new(&exe);
     if let Some(dir) = exe.parent() {
         cmd.current_dir(dir);
+    }
+    if use_hkv {
+        cmd.env("LLAMA_HKV_ENGINE", "rust");
     }
     cmd.args(&args)
         .stdout(Stdio::piped())
@@ -612,22 +766,38 @@ fn trim_messages_for_policy(
     }
 }
 
+/// Gently modulates temperature according to the 7-stage magnetic Response Depth slider
+/// so minimal levels stay focused while higher levels offer richer expressive variety
+/// (preserves exact greedy decoding when `inf.temp <= 0.0`).
+pub fn effective_temperature(inf: &InferenceParams) -> f32 {
+    if inf.temp <= 0.0 {
+        return 0.0;
+    }
+    (inf.temp + inf.response_depth.temperature_delta()).clamp(0.05, 1.5)
+}
+
 /// Formats conversation messages into a single raw prompt string using the chat's template prefixes/suffixes.
 pub fn effective_system_prompt(chat: &ChatSession) -> String {
     let base = chat.system_prompt.trim();
     let cont = chat.continuation_context.trim();
-    if cont.is_empty() {
-        return chat.system_prompt.clone();
+    let mut parts: Vec<String> = Vec::new();
+    if !base.is_empty() {
+        parts.push(base.to_string());
     }
-    let cont_block = format!(
-        "[STORY CONTINUATION BACKGROUND]\n\
+    if let Some(style_dir) = chat.inference_params.response_depth.prompt_directive() {
+        parts.push(format!("[RESPONSE STYLE]\n{style_dir}"));
+    }
+    if !cont.is_empty() {
+        parts.push(format!(
+            "[STORY CONTINUATION BACKGROUND]\n\
 The following summary captures the established story canon, characters, writing style, and exact pause point from the previous conversation. Continue the story naturally from the CURRENT SCENE — CONTINUATION POINT without repeating the summary or concluding unresolved conflicts.\n\n\
 {cont}"
-    );
-    if base.is_empty() {
-        cont_block
+        ));
+    }
+    if parts.is_empty() {
+        chat.system_prompt.clone()
     } else {
-        format!("{base}\n\n{cont_block}")
+        parts.join("\n\n")
     }
 }
 
@@ -793,7 +963,7 @@ pub fn build_chat_api_payload(
         "messages": payload_msgs,
         "stream": true,
         "stream_options": { "include_usage": true },
-        "temperature": inf.temp,
+        "temperature": effective_temperature(inf),
         "top_k": inf.top_k,
         "max_tokens": if inf.n_predict <= 0 { Value::Null } else { json!(inf.n_predict) },
         "presence_penalty": inf.presence_penalty,
@@ -942,6 +1112,36 @@ pub fn stream_chat_completion(
         chat,
         target_msg_id,
         continue_last,
+        false,
+        None,
+        stream_id,
+        cancel,
+        tx,
+    )
+}
+
+/// Same as `stream_chat_completion`, but disables KV prefix reuse (`cache_prompt: false`) when
+/// HorizonKV is active so mid-conversation regenerations never hit a cold-block straddle hole.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_chat_completion_fresh(
+    rt: &tokio::runtime::Runtime,
+    host: String,
+    port: u16,
+    chat: ChatSession,
+    target_msg_id: u64,
+    continue_last: bool,
+    stream_id: u64,
+    cancel: StreamCancelHandle,
+    tx: mpsc::UnboundedSender<StreamEvent>,
+) -> tokio::task::AbortHandle {
+    stream_prepared_completion(
+        rt,
+        host,
+        port,
+        chat,
+        target_msg_id,
+        continue_last,
+        true,
         None,
         stream_id,
         cancel,
@@ -978,6 +1178,7 @@ pub fn stream_rewrite_completion(
         chat,
         target_msg_id,
         false,
+        true,
         Some(prepared),
         stream_id,
         cancel,
@@ -993,6 +1194,7 @@ fn stream_prepared_completion(
     chat: ChatSession,
     target_msg_id: u64,
     continue_last: bool,
+    force_fresh_cache: bool,
     explicit_messages: Option<Result<Vec<(Role, String, Vec<ChatAttachment>)>, String>>,
     stream_id: u64,
     cancel: StreamCancelHandle,
@@ -1034,6 +1236,8 @@ fn stream_prepared_completion(
         let has_images = trimmed.iter().any(|(_, _, att)| !att.is_empty());
         let use_raw_completion = !chat.load_params.jinja_auto && !has_images;
         let inf = &chat.inference_params;
+        let disable_prefix_cache =
+            force_fresh_cache && chat.load_params.kv_cache_mode == KvCacheMode::HorizonKv;
         let client = reqwest::Client::new();
 
         let (url, body) = if use_raw_completion {
@@ -1041,7 +1245,7 @@ fn stream_prepared_completion(
             let mut b = json!({
                 "prompt": prompt,
                 "stream": true,
-                "temperature": inf.temp,
+                "temperature": effective_temperature(inf),
                 "top_k": inf.top_k,
                 "n_predict": inf.n_predict,
                 "presence_penalty": inf.presence_penalty,
@@ -1052,6 +1256,9 @@ fn stream_prepared_completion(
                 "repeat_last_n": inf.repeat_last_n,
             });
             if let Some(obj) = b.as_object_mut() {
+                if disable_prefix_cache {
+                    obj.insert("cache_prompt".to_string(), json!(false));
+                }
                 if inf.dry_multiplier > 0.0 {
                     obj.insert("dry_multiplier".to_string(), json!(inf.dry_multiplier));
                 }
@@ -1068,7 +1275,12 @@ fn stream_prepared_completion(
             }
             (format!("http://{host}:{port}/completion"), b)
         } else {
-            let b = build_chat_api_payload(&chat, &trimmed, continue_last);
+            let mut b = build_chat_api_payload(&chat, &trimmed, continue_last);
+            if disable_prefix_cache
+                && let Some(obj) = b.as_object_mut()
+            {
+                obj.insert("cache_prompt".to_string(), json!(false));
+            }
             (format!("http://{host}:{port}/v1/chat/completions"), b)
         };
 
@@ -1769,5 +1981,99 @@ mod tests {
         let expected = format!("{}:0.750", load.active_lora_path);
         assert!(args.windows(2).any(|w| w[0] == "--lora-scaled" && w[1] == expected));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn kv_cache_modes_are_strictly_mutually_exclusive() {
+        let model = LocalModelInfo {
+            id: "m".into(),
+            display_name: "qwen".into(),
+            repo_tag: "qwen".into(),
+            file_name: "qwen.gguf".into(),
+            path: "C:\\models\\qwen.gguf".into(),
+            shard_paths: vec![],
+            size_bytes: 1000,
+            modified_secs: 0,
+            arch: "Qwen".into(),
+            quant: "IQ4_NL".into(),
+            is_embedding: false,
+            is_vision: false,
+            is_mmproj: false,
+            mmproj_candidates: vec![],
+            fit_status: FitStatus::FullGpuOffload,
+            gguf: GgufSummary::default(),
+            default_preset: "Auto (GGUF Jinja)".into(),
+        };
+
+        // 1. Standard KV mode: zero --hkv flags, classic shift/reuse enabled
+        let mut std_load = LoadParams::default();
+        std_load.kv_cache_mode = KvCacheMode::Standard;
+        let std_args = build_server_args(&model, &std_load, &InferenceParams::default(), "127.0.0.1", 1234, false);
+        assert!(!std_args.iter().any(|a| a.starts_with("--hkv")));
+        assert!(std_args.iter().any(|a| a == "--context-shift"));
+
+        // 2. HorizonKV mode: --hkv flags present, standard --context-shift / --cache-reuse omitted, FA forced on
+        let mut hkv_load = LoadParams::default();
+        hkv_load.kv_cache_mode = KvCacheMode::HorizonKv;
+        hkv_load.flash_attn = FlashAttnMode::Off;
+        hkv_load.cache_type_k = KvCacheType::F16;
+        let hkv_args = build_server_args(&model, &hkv_load, &InferenceParams::default(), "127.0.0.1", 1234, false);
+        assert!(hkv_args.iter().any(|a| a == "--hkv"));
+        assert!(hkv_args.windows(2).any(|w| w[0] == "--flash-attn" && w[1] == "on"));
+        assert!(hkv_args.windows(2).any(|w| w[0] == "--cache-type-k" && w[1] == "q8_0"));
+        assert!(!hkv_args.iter().any(|a| a == "--context-shift" || a == "--cache-reuse"));
+    }
+
+    #[test]
+    fn seven_stage_response_depth_guides_via_prompt_without_truncating_max_tokens() {
+        assert_eq!(ResponseDepthLevel::ALL.len(), 7);
+        for (i, &lvl) in ResponseDepthLevel::ALL.iter().enumerate() {
+            assert_eq!(lvl.index() as usize, i);
+            assert_eq!(ResponseDepthLevel::from_index(i as u8), lvl);
+        }
+
+        let mut chat = ChatSession::default();
+        chat.inference_params.n_predict = 1024;
+        chat.inference_params.temp = 0.8;
+
+        // Minimal asks the model to be brief via system directive while keeping max_tokens intact
+        chat.inference_params.response_depth = ResponseDepthLevel::Minimal;
+        let sys_min = effective_system_prompt(&chat);
+        assert!(sys_min.contains("[RESPONSE STYLE]"));
+        assert!(sys_min.contains("minimal"));
+        let payload_min = build_chat_api_payload(&chat, &[(Role::User, "hi".into(), vec![])], false);
+        assert_eq!(payload_min["max_tokens"], 1024);
+        let t_min = payload_min["temperature"].as_f64().unwrap();
+
+        // Balanced adds zero extra style block and keeps exact temperature
+        chat.inference_params.response_depth = ResponseDepthLevel::Balanced;
+        assert!(!effective_system_prompt(&chat).contains("[RESPONSE STYLE]"));
+        let payload_bal = build_chat_api_payload(&chat, &[(Role::User, "hi".into(), vec![])], false);
+        let t_bal = payload_bal["temperature"].as_f64().unwrap();
+
+        // Maximum boosts variety (temperature) and injects deep-dive prompt directive
+        chat.inference_params.response_depth = ResponseDepthLevel::Maximum;
+        assert!(effective_system_prompt(&chat).contains("high-variety deep-dive"));
+        let payload_max = build_chat_api_payload(&chat, &[(Role::User, "hi".into(), vec![])], false);
+        let t_max = payload_max["temperature"].as_f64().unwrap();
+
+        assert!(t_min < t_bal && t_bal < t_max);
+
+        // Greedy temp=0.0 stays strictly 0.0 at every level
+        chat.inference_params.temp = 0.0;
+        assert_eq!(effective_temperature(&chat.inference_params), 0.0);
+    }
+
+    #[test]
+    fn effective_hkv_sink_pins_long_character_role_cards() {
+        let lp = LoadParams::default();
+        assert_eq!(effective_hkv_sink(&lp, "Short prompt"), 128);
+        let long_role = "You are Captain Helena Vance, Chief Archivist of Sector 7. ".repeat(30);
+        let sink = effective_hkv_sink(&lp, &long_role);
+        assert!(
+            sink >= (estimate_tokens(&long_role) as u32) + 64,
+            "sink {sink} must pin full role card"
+        );
+        assert!(sink <= 1024);
     }
 }
